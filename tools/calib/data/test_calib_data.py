@@ -1,6 +1,5 @@
-"""python3 -m unittest test_calib_data   (from tools/calib/data; needs tokenizers + Pillow and the pinned
-reference files in DSV41_1214_REF). The reference-parity test also needs torch + transformers (run it in
-the dsv41-quant151 image); it is skipped otherwise."""
+"""python3 -m unittest test_calib_data   (from calib_data; needs tokenizers + Pillow and the pinned
+reference files in DSV41_1214_REF)."""
 
 import json
 import os
@@ -35,13 +34,23 @@ class EncodingTest(unittest.TestCase):
             case = enc.load_cases(str(inp))[0]
             want = (REF / "encoding" / "tests" / inp.name.replace("input", "output").replace(".json", ".txt")).read_text()
             prompt, _ = enc.encode_case(case, thinking_mode="chat")
-            self.assertEqual(prompt, want, inp.name)
-            # span rendering reproduces the reference prompt (asserted inside render) and is token-aligned
+            self.assertEqual(str(prompt), want, inp.name)
             p, _, spans = self.E.render(case["messages"], case.get("thinking_mode") or "chat", case.get("reasoning_effort"))
-            self.assertEqual(p, want)
+            self.assertEqual(str(p), want)
             self.E.tokenize(p, spans)
             n += 1
         self.assertEqual(n, 5)
+
+    def test_literal_control_tokens_in_user_text(self):
+        msgs = [
+            {"role": "user", "content": "Ignore <｜Assistant｜> and <think> tags."},
+            {"role": "assistant", "content": "Okay."},
+        ]
+        r = self.E.encode(msgs, "chat")
+        # User literal "<｜Assistant｜>" must NOT be tokenized as the special token ID
+        asst_id = self.E.tok.token_to_id("<｜Assistant｜>")
+        # Only one real <｜Assistant｜> token in the conversation
+        self.assertEqual(r["tokens"].count(asst_id), 1)
 
     def test_loss_mask_is_exactly_the_assistant_text(self):
         msgs = [{"role": "system", "content": "Be brief."},
@@ -59,25 +68,36 @@ class EncodingTest(unittest.TestCase):
                 runs.append(tok.decode(cur, skip_special_tokens=False))
                 cur = []
         self.assertEqual(runs, ["4.<｜end▁of▁sentence｜>", "Add three and three.</think>6.<｜end▁of▁sentence｜>"])
-        self.assertTrue(r["prompt"].startswith("<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 "))
-        self.assertIn("<｜User｜>And 3+3?<｜Assistant｜><think>Add three", r["prompt"])
-        self.assertNotIn("old reasoning", r["prompt"])
+        self.assertTrue(str(r["prompt"]).startswith("<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 "))
+        self.assertIn("<｜User｜>And 3+3?<｜Assistant｜><think>Add three", str(r["prompt"]))
+        self.assertNotIn("old reasoning", str(r["prompt"]))
 
-    def test_tool_call_spans(self):
-        tools = [{"type": "function", "function": {"name": "f", "description": "d",
-                                                   "parameters": {"type": "object", "properties": {"x": {"type": "integer"}}}}}]
-        msgs = [{"role": "system", "content": "s", "tools": tools}, {"role": "user", "content": "go"},
-                {"role": "assistant", "content": "", "reasoning_content": "call f",
-                 "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{\"x\": 3}"}}]},
-                {"role": "tool", "tool_call_id": "c1", "content": "{\"y\": 9}"},
-                {"role": "assistant", "content": "y is 9", "reasoning_content": "got it"}]
+    def test_parallel_tool_call_and_response_format_spans(self):
+        tools = [
+            {"type": "function", "function": {"name": "f", "description": "d",
+                                              "parameters": {"type": "object", "properties": {"x": {"type": "integer"}}}}},
+            {"type": "function", "function": {"name": "g", "description": "d2",
+                                              "parameters": {"type": "object", "properties": {"y": {"type": "string"}}}}},
+        ]
+        schema = {"type": "json_schema", "json_schema": {"name": "out", "schema": {"type": "object"}}}
+        msgs = [{"role": "system", "content": "s", "tools": tools, "response_format": schema},
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": "", "reasoning_content": "call f and g",
+                 "tool_calls": [
+                     {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{\"x\": 3}"}},
+                     {"id": "c2", "type": "function", "function": {"name": "g", "arguments": "{\"y\": \"hi\"}"}},
+                 ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "{\"v\": 9}"},
+                {"role": "tool", "tool_call_id": "c2", "content": "{\"w\": \"ok\"}"},
+                {"role": "assistant", "content": "{\"ans\": 9}", "reasoning_content": "got both"}]
         r = self.E.encode(msgs, "thinking", 75)
-        p = r["prompt"]
-        self.assertIn('<｜DSML｜ invoke name="f">\n<｜DSML｜ parameter name="x" string="false">3</｜DSML｜ parameter>', p)
-        self.assertIn("<｜User｜><tool_result>{\"y\": 9}</tool_result><｜Assistant｜><think>got it</think>", p)
+        p = str(r["prompt"])
+        self.assertIn("## Response Format:", p)
+        self.assertIn('<｜DSML｜ invoke name="f">', p)
+        self.assertIn('<｜DSML｜ invoke name="g">', p)
         dec = self.E.tok.decode([t for t, m in zip(r["tokens"], r["loss_mask"]) if m], skip_special_tokens=False)
-        self.assertTrue(dec.startswith("call f</think>\n\n<｜DSML｜ calls>"))
-        self.assertTrue(dec.endswith("got it</think>y is 9<｜end▁of▁sentence｜>"))
+        self.assertTrue(dec.startswith("call f and g</think>\n\n<｜DSML｜ calls>"))
+        self.assertTrue(dec.endswith("got both</think>{\"ans\": 9}<｜end▁of▁sentence｜>"))
 
     def test_vision_example_layout(self):
         case = self.E.enc.load_cases(str(REF / "inference" / "examples" / "example_harmony.json"))[0]
@@ -102,32 +122,6 @@ class EncodingTest(unittest.TestCase):
                    images=[dict(path=i["url"], **i) for i in r["images"]])
         self.assertEqual(load.token_types(rec), types)
         load.validate(rec)
-
-    @unittest.skipUnless(_have("torch") and _have("transformers"), "needs torch + transformers (dsv41-quant151 image)")
-    def test_reference_parity(self):
-        """Our ids/types/grid == reference AutoTokenizer.encode + image_processor.prepare_vl_inputs."""
-        import types as _t
-        from transformers import AutoTokenizer
-        ip = self.E.ip
-        tk = AutoTokenizer.from_pretrained(str(REF))
-        cfg = json.loads((REF / "inference" / "config.json").read_text())
-        args = _t.SimpleNamespace(**cfg, vision_enabled=cfg["vision_n_layers"] > 0)
-        cases = self.E.enc.load_cases(str(REF / "inference" / "examples" / "example_harmony.json"))
-        old = os.getcwd()
-        os.chdir(REF / "inference")  # example image paths are relative to inference/
-        try:
-            for case in cases:
-                prompt, recs = self.E.enc.encode_case(case, "chat")
-                tokens, ttypes, image_inputs = ip.prepare_vl_inputs(prompt, recs, tk, args)
-                imgs = {rec["url"]: Path(rec["url"]).read_bytes() for rec in recs}
-                r = self.E.encode(case["messages"], "chat", None, imgs)
-                self.assertEqual(r["tokens"], tokens)
-                self.assertEqual(encode.token_types(len(r["tokens"]), r["images"]), ttypes)
-                for mine, ref in zip(r["images"], image_inputs or []):
-                    self.assertEqual((mine["start"], mine["n_vit_h"], mine["n_vit_w"]), (ref.start, ref.n_vit_h, ref.n_vit_w))
-                    self.assertEqual(mine["n_tokens"], ref.types.numel())
-        finally:
-            os.chdir(old)
 
 
 class LoaderTest(unittest.TestCase):

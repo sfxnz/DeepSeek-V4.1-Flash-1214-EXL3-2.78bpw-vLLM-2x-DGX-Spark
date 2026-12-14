@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Build the disjoint CALIB (~400K tokens) and PANEL (~150K tokens) sets for DeepSeek-V4.1-Flash-1214.
+"""Build the disjoint CALIB (~520K tokens) and PANEL (~180K tokens) sets for DeepSeek-V4.1-Flash-1214.
 
-    python build.py [--out /home/sfxnz/projects/data/dsv41-1214/calib] [--seed 1017]
+    python build.py [--out /home/sfxnz/projects/data/dsv41-1214/calib] [--seed 1214]
 
 Needs tokenizers, pyarrow, Pillow (see README in the output dir for the venv used). Network: HF Hub.
-Each prompt key (and each image) is used at most once across both sets, so the sets are disjoint by
-construction; check.py verifies it on the written files.
+Each prompt key, token sequence SHA-256, first user message, and image is used at most once across both
+sets, so the sets are strictly disjoint by construction; check.py verifies it on the written files.
 """
 
 from __future__ import annotations
@@ -24,23 +24,45 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import encode as E  # noqa: E402
 import sources as S  # noqa: E402
 
-SET_TOKENS = {"calib": 400_000, "panel": 150_000}
-DOMAIN_SHARE = {"chat": .20, "code": .20, "math": .15, "tool": .10, "multilingual": .10, "long": .10,
-                "encyclopedic": .05, "image": .10}
-MAX_LEN = {"chat": 8192, "code": 8192, "math": 8192, "tool": 8192, "multilingual": 8192,
-           "encyclopedic": 8192, "image": 6144}
+SET_TOKENS = {"calib": 520_000, "panel": 180_000}
+DOMAIN_SHARE = {
+    "chat": .14,
+    "code": .20,
+    "math": .16,
+    "tool": .14,
+    "structured": .06,
+    "multilingual": .10,
+    "long": .08,
+    "encyclopedic": .04,
+    "image": .08,
+}
+MAX_LEN = {
+    "chat": 8192,
+    "code": 8192,
+    "math": 8192,
+    "tool": 8192,
+    "structured": 8192,
+    "multilingual": 8192,
+    "encyclopedic": 8192,
+    "image": 6144,
+}
 MIN_LEN = 160
 # (domain, name, generator, share within domain)
 PLAN = [
     ("chat", "llama-nemotron-chat", S.llama_nemotron("SFT/chat/chat.jsonl", "chat/llama-nemotron"), .60),
     ("chat", "smoltalk-magpie-ultra", S.smoltalk, .40),
-    ("code", "llama-nemotron-code", S.llama_nemotron("SFT/code/code_v1.1.jsonl", "code/llama-nemotron", thinking_only=True), .35),
-    ("code", "opc-mceval", S.opc_mceval, .25),
-    ("code", "swe-smith", S.swe_smith, .40),
-    ("math", "nemotron-math", S.nemotron("math", "math/nemotron-r1", thinking_only=True), .60),
-    ("math", "nemotron-stem", S.nemotron("stem", "math/stem-nemotron-r1", thinking_only=True), .40),
-    ("tool", "nemotron-tool", S.nemotron("tool", "tool/nemotron"), .60),
-    ("tool", "hermes-fc", S.hermes, .40),
+    ("code", "llama-nemotron-code", S.llama_nemotron("SFT/code/code_v1.1.jsonl", "code/llama-nemotron", thinking_only=True), .25),
+    ("code", "opc-mceval", S.opc_mceval, .15),
+    ("code", "swe-smith", S.swe_smith, .35),
+    ("code", "nemotron-interactive-agent", S.nemotron_agentic("data/interactive_agent.jsonl", "code/interactive-agent"), .25),
+    ("math", "nemotron-math", S.nemotron("math", "math/nemotron-r1", thinking_only=True), .40),
+    ("math", "nemotron-stem", S.nemotron("stem", "math/stem-nemotron-r1", thinking_only=True), .25),
+    ("math", "openr1-math", S.openr1_math, .35),
+    ("tool", "nemotron-agentic-parallel", S.nemotron_agentic("data/tool_calling.jsonl", "tool/parallel-agentic", parallel_only=True), .45),
+    ("tool", "nemotron-agentic-tool", S.nemotron_agentic("data/tool_calling.jsonl", "tool/agentic"), .20),
+    ("tool", "nemotron-tool", S.nemotron("tool", "tool/nemotron"), .15),
+    ("tool", "hermes-fc", S.hermes, .20),
+    ("structured", "structured-json", S.structured_json, 1.0),
     ("multilingual", "zh-r1", S.zh_r1, .25),
     ("multilingual", "lightblue-r1", S.lightblue, .35),
     ("multilingual", "aya", S.aya, .40),
@@ -61,12 +83,17 @@ def tokens_sha(ids):
     return hashlib.sha256(struct.pack(f"<{len(ids)}i", *ids)).hexdigest()
 
 
+def _first_user_key(messages):
+    return json.dumps(next((m["content"] for m in messages if m["role"] == "user"), ""), ensure_ascii=False)
+
+
 class Builder:
     def __init__(self, out: Path, seed: int):
         self.out, self.seed = out, seed
         self.enc = E.Encoder()
         self.records = {"calib": [], "panel": []}
         self.used_keys, self.used_images = set(), set()
+        self.used_tokens_sha, self.used_first_user = set(), set()
         self.images = {}  # url -> bytes (only for kept records)
         (out / "logs").mkdir(parents=True, exist_ok=True)
         self.logf = open(out / "logs" / f"build-{time.strftime('%Y%m%dT%H%M%S')}.log", "w")
@@ -103,8 +130,19 @@ class Builder:
             r = best[1]
         return r
 
+    def is_duplicate(self, c, ids):
+        if c["key"] in self.used_keys or any(h in self.used_images for h in c.get("image_sha", [])):
+            return True
+        if tokens_sha(ids) in self.used_tokens_sha:
+            return True
+        if _first_user_key(c["messages"]) in self.used_first_user:
+            return True
+        return False
+
     def add(self, set_name, domain, c, r):
         ids = r["tokens"]
+        tsha = tokens_sha(ids)
+        fu = _first_user_key(c["messages"])
         spans, a = [], None
         for t, m in enumerate(r["loss_mask"] + [0]):
             if m and a is None:
@@ -116,11 +154,13 @@ class Builder:
                    thinking_mode=c["thinking_mode"], reasoning_effort=c["reasoning_effort"],
                    n_tokens=len(ids), tokens=ids, loss_spans=spans,
                    images=[dict(path=im["url"], **{k: v for k, v in im.items() if k != "url"}) for im in r["images"]],
-                   messages=c["messages"], source=c["source"], tokens_sha256=tokens_sha(ids), key=c["key"])
+                   messages=c["messages"], source=c["source"], tokens_sha256=tsha, key=c["key"])
         if c.get("truncated_at_message"):
             rec["source"] = dict(rec["source"], truncated_to_messages=c["truncated_at_message"])
         self.records[set_name].append(rec)
         self.used_keys.add(c["key"])
+        self.used_tokens_sha.add(tsha)
+        self.used_first_user.add(fu)
         for im in r["images"]:
             self.used_images.add(im["sha256"])
             self.images[im["url"]] = c["image_bytes"][im["url"]]
@@ -143,6 +183,8 @@ class Builder:
                     n = len(r["tokens"])
                     if not (16_000 <= n <= 32_768):
                         self.log(f"  long {kind}: {n} tokens out of range, skipped")
+                        continue
+                    if self.is_duplicate(c, r["tokens"]):
                         continue
                     self.add(set_name, "long", c, r)
                     done.append((set_name, kind, n))
@@ -224,6 +266,8 @@ class Builder:
                     if r is None or not (MIN_LEN <= len(r["tokens"]) <= MAX_LEN[domain]) or not any(r["loss_mask"]):
                         skipped_len += 1
                         continue
+                    if self.is_duplicate(c, r["tokens"]):
+                        continue
                     # Fill the set that is furthest from its target, without overshooting a set by more than
                     # max(1000, 15%) tokens; a set within 3% of its target counts as full.
                     n = len(r["tokens"])
@@ -270,7 +314,7 @@ class Builder:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, default=Path("/home/sfxnz/projects/data/dsv41-1214/calib"))
-    ap.add_argument("--seed", type=int, default=1017)
+    ap.add_argument("--seed", type=int, default=1214)
     ap.add_argument("--scale", type=float, default=1.0, help="debug: scale token budgets")
     ap.add_argument("--only", default="", help="debug: comma list of PLAN names (and 'long')")
     args = ap.parse_args()

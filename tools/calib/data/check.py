@@ -5,8 +5,8 @@
 
 Checks: record structure (load.validate); re-encoding every record from its stored messages with the
 reference encoder reproduces its tokens exactly (images read back from disk, sha256 verified);
-disjointness of calib vs panel by prompt key, token-sequence hash, image hash and assistant-text 32-gram
-overlap; per-domain token counts. Exits non-zero on any failure.
+disjointness of calib vs panel by prompt key, token-sequence hash, image hash, first user text, and
+assistant-text 32-gram overlap; per-domain token counts. Exits non-zero on any failure.
 """
 
 from __future__ import annotations
@@ -55,8 +55,8 @@ def main():
         recs = load.load_set(name, root)
         sets[name] = recs
         st = dict(n_seq=0, n_tokens=0, n_loss_tokens=0, n_image_tokens=0, n_images=0, domains={}, subdomains={},
-                  thinking_mode=collections.Counter(), lang=collections.Counter(), length_hist=collections.Counter(),
-                  max_len=0)
+                  thinking_mode=collections.Counter(), reasoning_effort=collections.Counter(),
+                  lang=collections.Counter(), length_hist=collections.Counter(), max_len=0)
         grams = set()
         shown = set()
         for rec in recs:
@@ -95,6 +95,8 @@ def main():
             sd[0] += 1
             sd[1] += n
             st["thinking_mode"][rec["thinking_mode"]] += n
+            if rec.get("reasoning_effort") is not None:
+                st["reasoning_effort"][str(rec["reasoning_effort"])] += 1
             st["lang"][rec["lang"]] += n
             st["length_hist"]["<1K" if n < 1024 else "1-2K" if n < 2048 else "2-4K" if n < 4096 else
                               "4-8K" if n < 8192 else "8-16K" if n < 16384 else "16-32K"] += 1
@@ -161,11 +163,12 @@ def main():
         return o
     info = json.loads((root / "build_info.json").read_text()) if (root / "build_info.json").exists() else {}
     manifest = dict(
-        description="DeepSeek-V4.1-Flash-1214 calibration (calib) and held-out (panel) token sets; see README.md",
+        description="DeepSeek-V4.1-Flash-1214 calibration (calib) and held-out (panel) token sets",
         model=dict(repo="deepseek-ai/DeepSeek-V4.1-Flash-1214", revision=E.REVISION,
                    tokenizer_json_sha256=sha_file(enc.ref_dir / "tokenizer.json"),
                    encoding_py_sha256=sha_file(enc.ref_dir / "encoding" / "encoding.py"),
                    image_processor_py_sha256=sha_file(enc.ref_dir / "inference" / "image_processor.py"),
+                   chat_template_sha256=sha_file(enc.ref_dir / "chat_template.jinja"),
                    image_token_id=E.IMAGE_TOKEN_ID),
         files={n: dict(path=f"{n}.jsonl", sha256=sha_file(root / f"{n}.jsonl")) for n in ("calib", "panel")},
         n_image_files=len(list((root / "images").glob("*"))),

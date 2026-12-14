@@ -20,16 +20,18 @@ import re
 
 import hub
 
-# Pinned revisions (resolved 2026-10-17 via the HF API).
+# Pinned revisions (verified via HF API).
 REV = {
     "nvidia/Nemotron-Post-Training-Dataset-v1": "74e23eb6f830fef4a9e96a92f6f6262214cbb9a8",
     "nvidia/Llama-Nemotron-Post-Training-Dataset": "ab2a40d258a6a4d9d4c277d702aeea445081766c",
+    "nvidia/Nemotron-Agentic-v1": "ea36074628ef1a48692015d15980d3b9525d0b46",
     "HuggingFaceTB/smoltalk": "5feaf2fd3ffca7c237fc38d1861bc30365d48ffa",
     "OpenCoder-LLM/opc-sft-stage2": "7d28f40d579edd7c24402d17d0c7639f991e6f8d",
     "SWE-bench/SWE-smith-trajectories": "08e109b4a59eaeebf80e4675cd125d42e7ac99a4",
     "NousResearch/hermes-function-calling-v1": "dae3e1d28cfbcf4b915c04ea1e072030529b4bda",
-    # parquet-converter commit of refs/convert/parquet, resolved 2026-10-17 (pinned so rebuilds cannot drift)
-    "Congliu/Chinese-DeepSeek-R1-Distill-data-110k": "ebbde07b432b436f441b810fd302297867800bab",
+    "open-r1/OpenR1-Math-220k": "e4e141ec9dea9f8326f4d347be56105859b2bd68",
+    # parquet-converter commit of refs/convert/parquet (pinned so rebuilds cannot drift)
+    "Congliu/Chinese-DeepSeek-R1-Distill-data-110k": "a9a407db674367aefac9cd5400b0614771d584fc",
     "lightblue/reasoning-multilingual-R1-Llama-70B-train": "242ea5e1d94e47357b3bd756175e277d16996202",
     "CohereLabs/aya_dataset": "f9ea04583f02a8f86404ff6c58bf75fe637df8a2",
     "emozilla/pg19": "c021754c8e01c5b1cc83a1f549c1f97fbbb756b8",
@@ -41,10 +43,12 @@ REV = {
 LICENSE = {
     "nvidia/Nemotron-Post-Training-Dataset-v1": "cc-by-4.0",
     "nvidia/Llama-Nemotron-Post-Training-Dataset": "cc-by-4.0",
+    "nvidia/Nemotron-Agentic-v1": "cc-by-4.0",
     "HuggingFaceTB/smoltalk": "apache-2.0 (smol-magpie-ultra)",
     "OpenCoder-LLM/opc-sft-stage2": "mit",
     "SWE-bench/SWE-smith-trajectories": "mit",
     "NousResearch/hermes-function-calling-v1": "apache-2.0",
+    "open-r1/OpenR1-Math-220k": "apache-2.0",
     "Congliu/Chinese-DeepSeek-R1-Distill-data-110k": "apache-2.0",
     "lightblue/reasoning-multilingual-R1-Llama-70B-train": "apache-2.0",
     "CohereLabs/aya_dataset": "apache-2.0",
@@ -62,9 +66,9 @@ def sha(s):
 
 
 def effort(rng):
-    """Reasoning effort mix: high 55%, max 20%, low 13%, any 1-100 12%."""
+    """1214 reasoning effort mix across exact 50/75/100 tiers: low(50) 25%, high(75) 45%, max(100) 30%."""
     r = rng.random()
-    return 75 if r < .55 else 100 if r < .75 else 50 if r < .88 else rng.randint(1, 100)
+    return 75 if r < .45 else 100 if r < .75 else 50
 
 
 def split_think(text):
@@ -129,6 +133,12 @@ def _files(repo, prefix, ctx, pattern=None):
     return fs
 
 
+def _norm_tc_args(args):
+    if isinstance(args, str):
+        return args
+    return json.dumps(args if args is not None else {}, ensure_ascii=False)
+
+
 # ------------------------------------------------------------------ Nemotron v1 (R1-0528 / Qwen3-235B)
 def nemotron(split, subdomain, thinking_only=False):
     repo = "nvidia/Nemotron-Post-Training-Dataset-v1"
@@ -160,11 +170,16 @@ def nemotron(split, subdomain, thinking_only=False):
                     if m.get("tool_calls"):
                         a["tool_calls"] = [{"id": tc.get("id") or "", "type": "function",
                                             "function": {"name": tc["function"]["name"],
-                                                         "arguments": tc["function"]["arguments"]}}
+                                                         "arguments": _norm_tc_args(tc["function"]["arguments"])}}
                                            for tc in m["tool_calls"]]
                     out.append(a)
-                elif m["role"] in ("user", "system", "tool"):
+                elif m["role"] in ("user", "system"):
                     out.append({"role": m["role"], "content": m["content"] or ""})
+                elif m["role"] == "tool":
+                    tm = {"role": "tool", "content": m["content"] or ""}
+                    if m.get("tool_call_id"):
+                        tm["tool_call_id"] = m["tool_call_id"]
+                    out.append(tm)
                 else:
                     ok = False
             if not ok or out[-1]["role"] != "assistant":
@@ -175,6 +190,166 @@ def nemotron(split, subdomain, thinking_only=False):
                        reasoning_effort=effort(rng) if think else None, image_bytes={},
                        source=_src(repo, f, rg, i, r["generator"], uuid=r["uuid"]))
     return gen
+
+
+# ------------------------------------------------------------------ Nemotron-Agentic-v1 (parallel tool calls & interactive agent)
+def nemotron_agentic(path, subdomain, parallel_only=False):
+    repo = "nvidia/Nemotron-Agentic-v1"
+
+    def gen(rng, ctx):
+        for f, off, j, r in jsonl_rows(repo, path, rng, ctx, chunk=2_000_000, max_chunks=250, per_window=10):
+            msgs = r.get("messages") or []
+            tools = r.get("tools") or []
+            if not msgs or not tools:
+                continue
+            out = []
+            has_sys = msgs[0].get("role") == "system"
+            if not has_sys:
+                out.append({"role": "system", "content": DEFAULT_SYSTEM, "tools": tools})
+            ok = True
+            has_parallel = False
+            think_any = False
+            for idx, m in enumerate(msgs):
+                role = m.get("role")
+                if role == "system":
+                    sm = {"role": "system", "content": m.get("content") or DEFAULT_SYSTEM}
+                    if idx == 0:
+                        sm["tools"] = tools
+                    out.append(sm)
+                elif role == "user":
+                    c = (m.get("content") or "").strip()
+                    if not c:
+                        ok = False
+                        break
+                    out.append({"role": "user", "content": c})
+                elif role == "assistant":
+                    rc, content = split_think(m.get("content") or "")
+                    if rc is not None:
+                        think_any = True
+                    a = {"role": "assistant", "content": content}
+                    if rc is not None:
+                        a["reasoning_content"] = rc
+                    tcs = m.get("tool_calls") or []
+                    if tcs:
+                        if len(tcs) >= 2:
+                            has_parallel = True
+                        a["tool_calls"] = [{"id": tc.get("id") or f"call_{idx}_{k}", "type": "function",
+                                            "function": {"name": tc["function"]["name"],
+                                                         "arguments": _norm_tc_args(tc["function"].get("arguments"))}}
+                                           for k, tc in enumerate(tcs)]
+                    out.append(a)
+                elif role == "tool":
+                    tm = {"role": "tool", "content": m.get("content") or ""}
+                    if m.get("tool_call_id"):
+                        tm["tool_call_id"] = m["tool_call_id"]
+                    out.append(tm)
+                else:
+                    ok = False
+                    break
+            if not ok or not out or out[-1]["role"] != "assistant":
+                continue
+            if parallel_only and not has_parallel:
+                continue
+            if not any(m["role"] == "tool" for m in out) or not any(m["role"] == "user" for m in out):
+                continue
+            # Ensure every assistant turn in thinking_mode="thinking" has reasoning_content if think_any
+            if think_any and any(m["role"] == "assistant" and "reasoning_content" not in m for m in out):
+                think_any = False
+                for m in out:
+                    if m["role"] == "assistant":
+                        m.pop("reasoning_content", None)
+            first_user = next(m["content"] for m in out if m["role"] == "user")
+            yield dict(key=sha(repo + "\0" + path + "\0" + first_user), subdomain=subdomain, lang="en", messages=out,
+                       thinking_mode="thinking" if think_any else "chat",
+                       reasoning_effort=effort(rng) if think_any else None, image_bytes={},
+                       truncatable=True,
+                       source=_src(repo, f, None, None, "Nemotron-Agentic-v1", byte_offset=off, line_in_window=j, uuid=r.get("uuid")))
+    return gen
+
+
+def structured_json(rng, ctx):
+    """Structured JSON with 1214 response_format from NousResearch/hermes-function-calling-v1 (apache-2.0)."""
+    repo = "NousResearch/hermes-function-calling-v1"
+    all_rows = []
+    for fn in ("json-mode-agentic.json", "json-mode-singleturn.json"):
+        path = ctx["raw"] / "hermes" / fn
+        hub.download(repo, REV[repo], fn, path)
+        for idx, r in enumerate(json.loads(path.read_text())):
+            all_rows.append((fn, idx, r))
+    rng.shuffle(all_rows)
+    for fn, idx, r in all_rows:
+        conv = r.get("conversations") or []
+        if not conv:
+            continue
+        raw_schema = r.get("schema")
+        try:
+            schema_obj = json.loads(raw_schema) if isinstance(raw_schema, str) else raw_schema
+        except Exception:
+            schema_obj = None
+        if not isinstance(schema_obj, dict):
+            continue
+        resp_fmt = {"type": "json_schema", "json_schema": {"name": "structured_output", "strict": True, "schema": schema_obj}}
+        out = [{"role": "system", "content": DEFAULT_SYSTEM, "response_format": resp_fmt}]
+        ok = True
+        for c in conv:
+            frm, val = c.get("from"), (c.get("value") or "").strip()
+            if frm == "system":
+                continue
+            elif frm == "human":
+                if not val:
+                    ok = False
+                    break
+                out.append({"role": "user", "content": val})
+            elif frm == "gpt":
+                if not val:
+                    ok = False
+                    break
+                out.append({"role": "assistant", "content": val})
+            else:
+                ok = False
+                break
+        if not ok or len(out) < 3 or out[-1]["role"] != "assistant":
+            continue
+        try:
+            json.loads(out[-1]["content"])
+        except Exception:
+            continue
+        first_user = next(m["content"] for m in out if m["role"] == "user")
+        yield dict(key=sha(repo + "\0" + fn + "\0" + first_user), subdomain=f"structured/{r.get('category', 'json-schema')}",
+                   lang="en", messages=out, thinking_mode="chat", reasoning_effort=None, image_bytes={},
+                   source=_src(repo, fn, None, idx, "hermes-function-calling-v1", id=r.get("id")))
+
+
+# ------------------------------------------------------------------ OpenR1-Math-220k (hard math reasoning)
+def openr1_math(rng, ctx):
+    repo = "open-r1/OpenR1-Math-220k"
+    files = _files(repo, "all", ctx)
+    cols = ["problem", "uuid", "is_reasoning_complete", "generations", "correctness_math_verify"]
+    for f, rg, i, r in parquet_rows(repo, files, rng, cols, ctx=ctx, per_group=10):
+        prob = (r.get("problem") or "").strip()
+        if len(prob) < 20:
+            continue
+        gens = r.get("generations") or []
+        comp = r.get("is_reasoning_complete") or []
+        corr = r.get("correctness_math_verify") or []
+        chosen = None
+        for idx, g in enumerate(gens):
+            if idx < len(comp) and not comp[idx]:
+                continue
+            if idx < len(corr) and not corr[idx]:
+                continue
+            rc, content = split_think(g or "")
+            if rc and content.strip():
+                chosen = (rc, content.strip())
+                break
+        if chosen is None:
+            continue
+        rc, content = chosen
+        msgs = [{"role": "user", "content": prob},
+                {"role": "assistant", "content": content, "reasoning_content": rc}]
+        yield dict(key=sha(repo + "\0" + prob), subdomain="math/openr1-r1", lang="en", messages=msgs,
+                   thinking_mode="thinking", reasoning_effort=effort(rng), image_bytes={},
+                   source=_src(repo, f, rg, i, "DeepSeek-R1", uuid=r.get("uuid")))
 
 
 # ------------------------------------------------------------------ Llama-Nemotron SFT (DeepSeek-R1 "on" / Llama-Nemotron "off")
@@ -302,7 +477,7 @@ def swe_smith(rng, ctx):
                 if tcs:
                     a["tool_calls"] = [{"id": tc.get("id", ""), "type": "function",
                                         "function": {"name": tc["function"]["name"],
-                                                     "arguments": tc["function"]["arguments"]}} for tc in tcs]
+                                                     "arguments": _norm_tc_args(tc["function"]["arguments"])}} for tc in tcs]
                 msgs.append(a)
             elif role == "tool":
                 ids = _pyval(m.get("tool_call_ids")) or [""]
@@ -334,6 +509,7 @@ def hermes(rng, ctx):
         if not tools:
             continue
         msgs, ok, n_call = [{"role": "system", "content": DEFAULT_SYSTEM, "tools": tools}], True, 0
+        pending_ids = []
         for c in conv:
             frm, v = c["from"], c["value"]
             if frm == "system":
@@ -346,6 +522,7 @@ def hermes(rng, ctx):
                 a = {"role": "assistant", "content": text}
                 if calls:
                     tcs = []
+                    pending_ids = []
                     for j, cj in enumerate(calls):
                         try:
                             d = json.loads(cj)
@@ -356,13 +533,19 @@ def hermes(rng, ctx):
                                 ok = False
                                 break
                         n_call += 1
-                        tcs.append({"id": f"call_{n_call}", "type": "function",
+                        cid = f"call_{n_call}"
+                        pending_ids.append(cid)
+                        tcs.append({"id": cid, "type": "function",
                                     "function": {"name": d["name"], "arguments": json.dumps(d.get("arguments", {}), ensure_ascii=False)}})
                     a["tool_calls"] = tcs
                 msgs.append(a)
             elif frm == "tool":
                 for k, resp in enumerate(re.findall(r"<tool_response>\s*(.*?)\s*</tool_response>", v, re.S) or [v]):
-                    msgs.append({"role": "tool", "content": resp})
+                    tm = {"role": "tool", "content": resp}
+                    if k < len(pending_ids):
+                        tm["tool_call_id"] = pending_ids[k]
+                    msgs.append(tm)
+                pending_ids = []
             else:
                 ok = False
         if not ok or msgs[-1]["role"] != "assistant" or not any(m["role"] == "tool" for m in msgs):
@@ -394,7 +577,7 @@ LB_LANG = {"Japanese": "ja", "Russian": "ru", "Arabic": "ar", "Korean": "ko", "G
            "Swedish": "sv", "Hungarian": "hu", "Finnish": "fi", "Romanian": "ro", "Malay": "ms", "Amharic": "am"}
 
 
-CORE_LANGS = ["es", "de", "fr", "ja", "ru", "ar", "ko", "pt", "it", "tr", "vi", "hi", "id", "pl", "nl", "uk", "fa", "he", "th"]
+CORE_LANGS = ["ja", "ko", "de", "fr", "es", "ru", "ar", "pt", "it", "tr", "vi", "hi", "id", "pl", "nl", "uk", "fa", "he", "th"]
 
 
 def _round_robin(buckets, rng, order):
