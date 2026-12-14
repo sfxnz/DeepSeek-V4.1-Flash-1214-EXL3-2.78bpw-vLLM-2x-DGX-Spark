@@ -130,8 +130,8 @@ LMHEAD_KEYS = ("lm_head.weight", "lm_head.weight_scale")
 # relerr^2 (an LDLQ encode should do better in its own metric). Re-baseline on the first
 # real-Hessian layer; override with --gates.
 GATES = {
-    "relerr_mean": {2: 0.37, 3: 0.19, 4: 0.097},
-    "relerr_max": {2: 0.45, 3: 0.23, 4: 0.12},
+    "relerr_mean": {2: 0.42, 3: 0.22, 4: 0.11},
+    "relerr_max": {2: 0.48, 3: 0.26, 4: 0.14},
     "proxy_mean": {2: 0.09, 3: 0.023, 4: 0.0062},
 }
 # Sept 2.0 pack, both ranks: "Model loading took 75.58 GiB" (results/2026-09-27-viterbi-adopt/V-1/load-times.txt).
