@@ -1,0 +1,36 @@
+# e23-1214 (DeepSeek-V4.1-Flash-1214 2.780 bpw per-expert mixed-K MCG + Qwen4 wins): e22-perf7 +
+# - Per-expert mixed-K (K_gu(L,e), K_d(L,e) in {2,3,4}, MCG):
+#     * widen_p2b_rmix.py: p2b_coop_df_kernel_rmix<1> (__launch_bounds__(256, 2), switch(k[src]))
+#     * moe_prefill_tc_rmix_buckets.cuh: 3-bucket worklist_kernel_rmix -> stock gu_kernel_fp8<K>/dn_kernel_fp8<K>
+#     * pool_loader_patch.py: zero-padding flat 1D int16 pool DirectSlotOp mapper
+# - lm_head toggle: source BF16 head.weight on disk; DSV41_LMHEAD_MXFP8=0 (BF16) or =1 (online MXFP8, -305.8 MiB/rank)
+# - Post-Dec-4 Qwen4 2x-Spark wins:
+#     * In-CUDA-graph Engram AIO overlap (engram_cg_wait.cu + engram_cg_overlap.py, cudaHostAllocMapped + ld.acquire.sys)
+#     * NCCL 2.31.2 support in nccl_eager_twin.py (_NcclConfig23100)
+#     * Rank != 0 --mm-processor-cache-gb 0 (+256 MiB spark2) + DSV41_ASYNC_SCHEDULING=0 A/B toggle (uma_rank_env.py)
+#
+# Build only after Phase C releases /tmp/inference-hillclimb.lock:
+#   flock /tmp/inference-hillclimb.lock docker build --memory 24g --memory-swap 24g \
+#     -f docker/Dockerfile.e23 -t dsv41-flash-exl3-sm121:e23-1214 docker
+FROM dsv41-flash-exl3-sm121:e22-perf7
+
+COPY patch /opt/dsv41-patch
+
+# 1. Install updated sitecustomize.py & compile all Python patch modules.
+RUN cp /opt/dsv41-patch/sitecustomize.py /usr/lib/python3.12/sitecustomize.py \
+ && python3 -m py_compile /usr/lib/python3.12/sitecustomize.py /opt/dsv41-patch/*.py
+
+# 2. Prebuild engram_cg_wait.cu (ld.acquire.sys wait-copy kernel) via nvcc into /opt/dsv41-engram-cg/.
+RUN mkdir -p /opt/dsv41-engram-cg \
+ && nvcc -O3 -std=c++20 -gencode=arch=compute_121a,code=sm_121a --cubin \
+      /opt/dsv41-patch/engram_cg_wait.cu -o /opt/dsv41-engram-cg/engram_cg_wait.cubin
+
+# 3. Verify prebuilt moe_prefill_tc, engram_native, direct_loader C++17, and mla_prefill_fused_f8 extensions.
+RUN DSV41_SKIP_SITECUSTOMIZE=1 python3 -c "import sys; sys.path.insert(0, '/opt/dsv41-patch'); import moe_prefill_tc as m; assert m._load_prebuilt(m.source_tag()) is not None" \
+ && DSV41_SKIP_SITECUSTOMIZE=1 python3 /opt/dsv41-patch/engram_native_stage.py --prebuild /opt/dsv41-engram-native \
+ && DSV41_SKIP_SITECUSTOMIZE=1 python3 /opt/dsv41-patch/startup_fast_load.py --prebuild /opt/dsv41-direct-loader
+
+LABEL dsv41.recipe.patches="e22_perf7,per_expert_rmix_k,moe_prefill_3bucket,pool_loader,lmhead_online_mxfp8,engram_cg_overlap,nccl_2312_twin,uma_rank_env"
+ARG DSV41_GIT_REV=unknown
+ARG DSV41_TREE_DIFF=unknown
+LABEL dsv41.recipe.git_rev="$DSV41_GIT_REV" dsv41.recipe.tree_diff_sha256="$DSV41_TREE_DIFF"

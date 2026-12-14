@@ -347,9 +347,40 @@ def install() -> bool:
                 return
             snap = _model_snapshot_dir(model_config)
             if snap is None or not snapshot_has_lmhead_mxfp8(snap):
+                # 1214 keeps source BF16 head.weight on disk; when DSV41_LMHEAD_MXFP8=1,
+                # quantize BF16 -> MXFP8 online inside process_weights_after_loading.
+                orig_qm = lm_head.quant_method
+                orig_pwl = getattr(orig_qm, "process_weights_after_loading", None)
+
+                class _OnlineMxfp8Wrap:
+                    def __getattr__(self, name):
+                        return getattr(orig_qm, name)
+
+                    def create_weights(self, *a, **k):
+                        return orig_qm.create_weights(*a, **k)
+
+                    def apply(self, layer, x, bias=None):
+                        return orig_qm.apply(layer, x, bias)
+
+                    def process_weights_after_loading(self, layer) -> None:
+                        if callable(orig_pwl):
+                            orig_pwl(layer)
+                        w_bf16 = layer.weight.data
+                        N, K = w_bf16.shape
+                        q_w, sc_2d = quantize_weight_mxfp8(w_bf16)
+                        layer.weight = Parameter(q_w.contiguous(), requires_grad=False)
+                        layer.weight_scale = Parameter(
+                            swizzle_mxfp8_scale(sc_2d, M=N, K=K).contiguous(),
+                            requires_grad=False,
+                        )
+                        mxfp8_qm = Mxfp8LMHeadMethod()
+                        layer.quant_method = mxfp8_qm
+                        if _gemv_prepare is not None:
+                            _gemv_prepare(mxfp8_qm, layer, sc_2d)
+
+                lm_head.quant_method = _OnlineMxfp8Wrap()
                 print(
-                    "dsv41: lm_head mxfp8 self-disarmed "
-                    f"(no {CKPT_SCALE_KEY} under {snap})",
+                    f"dsv41: lm_head mxfp8 enabled (online BF16->MXFP8, b12x, {tuple(lm_head.weight.shape)})",
                     flush=True,
                 )
                 return
