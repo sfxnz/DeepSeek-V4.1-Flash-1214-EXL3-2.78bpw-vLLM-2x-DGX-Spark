@@ -351,7 +351,7 @@ def wrap_init(orig_init, pynccl_cls, capturing, log=print):
         grp = self.cpu_group if tcp is None else tcp
         twin = pynccl_cls(group=grp, device=self.device)
         if getattr(twin, "disabled", True):
-            raise RuntimeError(f"qwen4: nccl eager twin DISARMED: eager twin for {name} came up disabled")
+            raise RuntimeError(f"dsv41: nccl eager twin DISARMED: eager twin for {name} came up disabled")
         ctas = _graph_max_ctas()
         ctas_note = ""
         if ctas > 0:
@@ -359,7 +359,7 @@ def wrap_init(orig_init, pynccl_cls, capturing, log=print):
             ctas_note = f", graph maxCTAs={ctas}"
         self.pynccl_comm = GraphEagerRouter(comm, twin, capturing, name, positions, log)
         log(
-            f"{LOG_ENGAGED} on {name}: captured collectives -> stock comm{ctas_note}, "
+            f"dsv41: nccl eager twin engaged on {name}: captured collectives -> stock comm{ctas_note}, "
             f"eager -> twin; {MIXING_ENV}={os.environ.get(MIXING_ENV)} (nccl={ver})"
         )
 
@@ -392,7 +392,7 @@ def install(env=None, log=print, version=None) -> str:
     except Exception as exc:
         if env.get(MIXING_ENV) == "0":
             env[MIXING_ENV] = "1"
-        say(f"qwen4: nccl eager twin DISARMED: {exc!r}; NCCL graph mixing stays on")
+        say(f"dsv41: nccl eager twin DISARMED: {exc!r}; NCCL graph mixing stays on")
         return "disarmed"
     env[MIXING_ENV] = "0"
     return "armed"
