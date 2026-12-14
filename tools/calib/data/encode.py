@@ -1,7 +1,7 @@
 """Encode a conversation into DeepSeek-V4.1-Flash-1214 token ids, exactly as the reference does.
 
 The prompt string comes from the official `encoding/encoding.py` (HF deepseek-ai/DeepSeek-V4.1-Flash-1214
-@ 8108c1f477ea07125394e8be34696f6f9b13cfe). Token ids come from `encoding.tokenize_prompt` using that
+@ 8108c1f477ea07125394e8be834696f6f9b13cfe). Token ids come from `encoding.tokenize_prompt` using that
 revision's tokenizer.json, which preserves template control tokens while encoding special-token spellings
 in user text and tool results as ordinary text. Each `<｜deepseek_image｜>` is expanded into the span that
 `inference/image_processor.prepare_vl_inputs` builds, with the grid from the reference `plan_image_grid`.
@@ -23,7 +23,7 @@ import sys
 import types
 from pathlib import Path
 
-REVISION = "8108c1f477ea07125394e8be34696f6f9b13cfe"
+REVISION = "8108c1f477ea07125394e8be834696f6f9b13cfe"
 REF_DIR = Path(os.environ.get("DSV41_1214_REF", "/home/sfxnz/projects/data/dsv41-1214/calib/ref"))
 IMAGE_TOKEN_ID = 129264
 TEXT, IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = -1, 0, 1, 2, 3

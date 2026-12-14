@@ -31,7 +31,7 @@ FIX = ROOT / "tests/fixtures"
 ENC_PIN = FIX / "dsv41_tokenizer_encoding_e14.pin.py"
 TOK_PIN = FIX / "dsv41_tokenizer_e14.pin.py"
 VECTORS = (Path.home() / ".cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots"
-           / "8108c1f477ea07125394e8be34696f6f9b13cfe/encoding/tests")
+           / "8108c1f477ea07125394e8be834696f6f9b13cfe/encoding/tests")
 IMAGE = os.environ.get("DSV41_IMAGE", "dsv41-flash-exl3-sm121:e15-kbits")
 
 

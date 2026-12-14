@@ -7,7 +7,7 @@ third-party components and upstream contributions:
 
 1. DeepSeek-V4.1-Flash-1214 (source model weights and encoding reference)
    - Source: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214
-   - Pinned revision: 8108c1f477ea07125394e8be34696f6f9b13cfe
+   - Pinned revision: 8108c1f477ea07125394e8be834696f6f9b13cfe
    - License: MIT License (Copyright (c) DeepSeek)
 
 2. DeepSeek-V4.1-Flash-1214-EXL3 (quantized EXL3 pack)

@@ -40,7 +40,7 @@ CODEBOOKS = {
 DEFAULT_CODEBOOK = "mul1"
 # 1214 pins. SERVE_REVISION is the published serve revision.
 SOURCE_REPO = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
-SOURCE_REVISION = "8108c1f477ea07125394e8be34696f6f9b13cfe"
+SOURCE_REVISION = "8108c1f477ea07125394e8be834696f6f9b13cfe"
 SOURCE_SNAPSHOT_REL = (
     "models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/" + SOURCE_REVISION
 )

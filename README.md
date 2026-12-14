@@ -198,7 +198,7 @@ python3 tools/build_pack_1214.py plan --alloc tools/calib/alloc/expert_bits_2.70
 python3 tools/phase_c.py split --alloc tools/calib/alloc/expert_bits_2.70.json
 # Run phase_c.py run on spark1 and spark2, then assemble:
 python3 tools/build_pack_1214.py assemble --node spark1 --out <out dir> \
-  --src ~/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/8108c1f477ea07125394e8be34696f6f9b13cfe
+  --src ~/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/8108c1f477ea07125394e8be834696f6f9b13cfe
 ```
 
 </details>
@@ -210,7 +210,7 @@ See [NOTICE](NOTICE) for full third-party attribution and upstream license notic
 | Component | Source / Pin | License |
 |---|---|---|
 | Recipe scripts, patches, harnesses | This repository (`LICENSE`) | MIT |
-| Source model weights | [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) @ `8108c1f477ea07125394e8be34696f6f9b13cfe` | MIT |
+| Source model weights | [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) @ `8108c1f477ea07125394e8be834696f6f9b13cfe` | MIT |
 | EXL3 weight pack | [sfxnz/DeepSeek-V4.1-Flash-1214-EXL3](https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3) @ `main` | MIT |
 | Base container & vLLM backports | `vllm/vllm-openai:deepseekv41-flash-0909` (`sha256:d84a1232...`, `v0.1.dev20904+g179dd0fa9`); [vllm-project/vllm](https://github.com/vllm-project/vllm) PR #60996, PR #74276 (`3c1f1a8afc`), v0.32rc1, CED replay, `fused_inv_rope_fp8_quant.py` | Apache-2.0 (vLLM) + NVIDIA CUDA EULA |
 | `vllm-exl3` plugin & p2b kernels | [vcruz305/vllm-exl3](https://github.com/vcruz305/vllm-exl3) @ `d3cfd394920360d69f820d2dc96f8292a9e10283` | AGPL-3.0-only (network-serving source obligation applies to patched builds) |

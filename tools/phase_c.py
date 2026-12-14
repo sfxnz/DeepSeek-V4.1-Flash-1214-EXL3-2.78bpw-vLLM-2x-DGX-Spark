@@ -55,7 +55,7 @@ import build_pack_1214 as B  # noqa: E402
 
 DATA = Path("/home/sfxnz/projects/data/dsv41-1214")
 SNAP = Path("/home/sfxnz/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/"
-            "8108c1f477ea07125394e8be34696f6f9b13cfe")
+            "8108c1f477ea07125394e8be834696f6f9b13cfe")
 CKPT_BYTES = 20e9  # full-calib stream checkpoint (measured 16.98 GB), used until a real one exists
 
 

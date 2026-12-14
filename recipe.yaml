@@ -4,7 +4,7 @@ model:
   revision: &revision main
   served_name: &served_name deepseek-ai/DeepSeek-V4.1-Flash-1214
   family: DeepSeek-V4.1-Flash-1214
-  source: deepseek-ai/DeepSeek-V4.1-Flash-1214@8108c1f477ea07125394e8be34696f6f9b13cfe
+  source: deepseek-ai/DeepSeek-V4.1-Flash-1214@8108c1f477ea07125394e8be834696f6f9b13cfe
   params: 552B backbone / 8B prefill / 16B decode, plus 196B Engram
   quant: EXL3 2.70 bpw routed experts (MCG, K in {2,3,4} per layer and projection group from tools/calib/alloc/expert_bits_2.70.json, Viterbi encode with real activation Hessians), source MXFP8/MXFP4 elsewhere (DSpark/MTP experts MXFP4), lm_head MXFP8, Engram on NVMe
 

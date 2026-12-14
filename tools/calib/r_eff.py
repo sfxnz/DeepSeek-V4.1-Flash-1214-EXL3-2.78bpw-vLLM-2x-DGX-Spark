@@ -46,7 +46,7 @@ import refkernel as rk  # noqa: E402
 from native import Cfg, Harness, Variant  # noqa: E402
 
 SNAP = Path("/home/sfxnz/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/"
-            "8108c1f477ea07125394e8be34696f6f9b13cfe")
+            "8108c1f477ea07125394e8be834696f6f9b13cfe")
 
 
 def log(*a):

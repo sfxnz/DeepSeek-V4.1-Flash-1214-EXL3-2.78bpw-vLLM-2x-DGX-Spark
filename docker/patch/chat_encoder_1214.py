@@ -2,7 +2,7 @@
 
 Extends the 1017 parity patch on vllm/tokenizers/deepseek_v41_encoding.py and
 vllm/tokenizers/deepseek_v41.py with 1214's span-aware prompt tokenization
-(encoding/encoding.py @ 8108c1f477ea07125394e8be34696f6f9b13cfe):
+(encoding/encoding.py @ 8108c1f477ea07125394e8be834696f6f9b13cfe):
 
 1. Template control tokens (BOS, EOS, <think>, </think>, <｜User｜>,
    <｜Assistant｜>, <｜System｜>, <｜latest_reminder｜>, task tokens, DSML

@@ -33,7 +33,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native import D, GU, Harness, Head, Row, Variant  # noqa: E402
 
-SNAP = Path.home() / ".cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/8108c1f477ea07125394e8be34696f6f9b13cfe"
+SNAP = Path.home() / ".cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/8108c1f477ea07125394e8be834696f6f9b13cfe"
 PASSAGES = Path(__file__).resolve().parents[2] / "tests/quality/nll_passages.jsonl"
 
 

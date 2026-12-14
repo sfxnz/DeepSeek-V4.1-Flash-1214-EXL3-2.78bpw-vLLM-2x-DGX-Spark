@@ -14,7 +14,7 @@ os.environ.pop("HF_HUB_DISABLE_XET", None)
 os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
 
 REPO = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
-REV = "8108c1f477ea07125394e8be34696f6f9b13cfe"
+REV = "8108c1f477ea07125394e8be834696f6f9b13cfe"
 
 
 def main() -> int:

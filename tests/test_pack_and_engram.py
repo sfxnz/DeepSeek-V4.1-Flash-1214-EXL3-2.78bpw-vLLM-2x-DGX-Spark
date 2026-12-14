@@ -281,7 +281,7 @@ class DownloadOfficialTests(unittest.TestCase):
     def test_enables_xet_and_pins_revision(self) -> None:
         src = (ROOT / "tools/download_official.py").read_text()
         self.assertIn('os.environ.pop("HF_HUB_DISABLE_XET", None)', src)
-        self.assertIn("8108c1f477ea07125394e8be34696f6f9b13cfe", src)
+        self.assertIn("8108c1f477ea07125394e8be834696f6f9b13cfe", src)
         self.assertIn('"deepseek-ai/DeepSeek-V4.1-Flash-1214"', src)
         self.assertIn("snapshot_download", src)
 

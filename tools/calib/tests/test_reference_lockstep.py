@@ -27,7 +27,7 @@ import torch.nn.functional as F
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-SNAP = Path(os.environ.get("CALIB_SNAP", Path.home() / ".cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/8108c1f477ea07125394e8be34696f6f9b13cfe"))
+SNAP = Path(os.environ.get("CALIB_SNAP", Path.home() / ".cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/8108c1f477ea07125394e8be834696f6f9b13cfe"))
 PASSAGES = Path(__file__).resolve().parents[3] / "tests/quality/nll_passages.jsonl"
 N_LAYERS = int(os.environ.get("CALIB_LOCKSTEP_LAYERS", "40"))
 OVR = json.loads(os.environ.get("CALIB_CFG_OVERRIDE", "{}"))

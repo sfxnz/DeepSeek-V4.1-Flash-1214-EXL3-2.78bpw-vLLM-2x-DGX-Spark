@@ -104,7 +104,7 @@ class AllocTests(unittest.TestCase):
         self.assertNotIn("expert_bits", pack_meta.build_quantization_config())
 
     def test_pins(self) -> None:
-        self.assertEqual(pack_meta.SOURCE_REVISION, "8108c1f477ea07125394e8be34696f6f9b13cfe")
+        self.assertEqual(pack_meta.SOURCE_REVISION, "8108c1f477ea07125394e8be834696f6f9b13cfe")
         self.assertEqual(pack_meta.PACK_REPO, "sfxnz/DeepSeek-V4.1-Flash-1214-EXL3")
         self.assertTrue(pack_meta.SOURCE_SNAPSHOT_REL.startswith("models--deepseek-ai--DeepSeek-V4.1-Flash-1214/"))
         self.assertEqual(bp.PACK_DIR, "models--sfxnz--DeepSeek-V4.1-Flash-1214-EXL3")
