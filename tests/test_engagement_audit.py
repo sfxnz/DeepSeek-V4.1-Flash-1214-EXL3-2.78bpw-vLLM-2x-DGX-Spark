@@ -203,6 +203,15 @@ class KAwareTests(unittest.TestCase):
         eb = ea.pack_k_layers(_pack(layer_bits={"0": 4}, expert_bits={str(n): [3, 2] for n in range(40)}))
         self.assertEqual(eb, {(3, 2): list(range(40))})
 
+    def test_pack_k_layers_supports_expert_bits_per_expert(self) -> None:
+        ebpe = ea.pack_k_layers(_pack(expert_bits_per_expert={
+            "0": {"gu": [2, 3, 4], "d": [2, 2, 3]},
+        }))
+        self.assertIn(0, ebpe[(2, 2)])
+        self.assertIn(0, ebpe[(3, 2)])
+        self.assertIn(0, ebpe[(4, 3)])
+        self.assertEqual(ebpe[(2, 2)], list(range(40)))
+
     def test_k2_pack_on_the_k2_patch_set_is_covered(self) -> None:
         # widen_p2b_kbits.py's per-layer plugin line (LOG_ENGAGED_K) is the only per-K expectation.
         boot = [("p2b dataflow K", t.format(kgu=2, kd=2)) for t in ea.dataflow_support()["engaged_k"]]

@@ -122,8 +122,12 @@ WORKER_ONLY_PATCHES = frozenset({
 DATAFLOW_GATE = {"DSV41_P2B_COOP": "2"}
 DATAFLOW_K_DEFAULT = (2,)  # widen_p2b_dataflow.py: K = 2 MCG only
 # Patch file present in docker/patch -> (K it adds to the dataflow kernel, K_gu != K_d support).
-# widen_p2b_kbits.py (image e15-kbits): every MCG K in {2, 3, 4}, uniform or per projection.
-DATAFLOW_K_BY_PATCH = {"widen_p2b_kbits.py": ((2, 3, 4), True)}
+# widen_p2b_kbits.py (image e15-kbits) and widen_p2b_rmix.py (per-expert mixed-K):
+# every MCG K in {2, 3, 4}, uniform or per projection / per expert.
+DATAFLOW_K_BY_PATCH = {
+    "widen_p2b_kbits.py": ((2, 3, 4), True),
+    "widen_p2b_rmix.py": ((2, 3, 4), True),
+}
 BACKBONE_LAYERS = 40
 # vLLM's own line (vllm/compilation/breakable_cudagraph.py:290 in the pinned image).
 BREAKABLE_CUDAGRAPH = "Breakable CUDA graph enabled"
@@ -176,15 +180,21 @@ def dataflow_support(patch_dir: Path | None = None) -> dict:
 
 
 def pack_k_layers(config: dict) -> dict[tuple[int, int], list[int]]:
-    """(K_gu, K_d) -> backbone layers, from quantization_config expert_bits / layer_bits / bits."""
+    """(K_gu, K_d) -> backbone layers, from expert_bits_per_expert / expert_bits / layer_bits / bits."""
     q = config.get("quantization_config") or {}
     bits = int(q.get("bits", 2))
     lb = {int(k): int(v) for k, v in (q.get("layer_bits") or {}).items()}
     eb = {int(k): tuple(int(x) for x in v) for k, v in (q.get("expert_bits") or {}).items()}
+    ebpe = {int(k): v for k, v in (q.get("expert_bits_per_expert") or {}).items()}
     out: dict[tuple[int, int], list[int]] = {}
     for layer in range(BACKBONE_LAYERS):
-        pair = eb.get(layer) or (lb.get(layer, bits),) * 2
-        out.setdefault(pair, []).append(layer)
+        if layer in ebpe:
+            pairs = sorted({(int(g), int(d)) for g, d in zip(ebpe[layer]["gu"], ebpe[layer]["d"])})
+            for pair in pairs:
+                out.setdefault(pair, []).append(layer)
+        else:
+            pair = eb.get(layer) or (lb.get(layer, bits),) * 2
+            out.setdefault(pair, []).append(layer)
     return out
 
 

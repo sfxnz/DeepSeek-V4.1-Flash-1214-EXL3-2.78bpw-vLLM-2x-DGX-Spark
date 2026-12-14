@@ -205,21 +205,69 @@ def args_match(got: dict, want: dict, ignore=()) -> bool:
     return set(got) == set(want) and all(values_equal(got[k], want[k]) for k in want)
 
 
+PARALLEL_TOOL_ITEMS = [
+    {
+        "id": "parallel_weather_two_cities",
+        "prompt": "Get the current weather in Celsius for both Tokyo and Paris in parallel tool calls.",
+        "tools": ["get_weather"],
+        "expect": [
+            {"name": "get_weather", "args": {"city": "Tokyo", "unit": "c"}},
+            {"name": "get_weather", "args": {"city": "Paris", "unit": "c"}},
+        ],
+    },
+    {
+        "id": "parallel_weather_and_stock",
+        "prompt": "In parallel, check the weather in London in Celsius and look up the stock price for NVDA.",
+        "tools": ["get_weather", "lookup_stock_price"],
+        "expect": [
+            {"name": "get_weather", "args": {"city": "London", "unit": "c"}},
+            {"name": "lookup_stock_price", "args": {"ticker": "NVDA"}},
+        ],
+    },
+]
+
+
 def score_tool_item(item: dict, msg: dict) -> dict:
     calls = msg.get("tool_calls") or []
     row = {"id": item["id"], "n_calls": len(calls)}
     expect = item["expect"]
-    if calls:
-        fn = calls[0].get("function") or {}
-        row["name"] = fn.get("name")
+    parsed = []
+    all_json_valid = bool(calls)
+    for call in calls:
+        fn = call.get("function") or {}
+        name = fn.get("name")
         try:
             args = json.loads(fn.get("arguments") or "")
-            row["json_valid"] = isinstance(args, dict)
+            valid = isinstance(args, dict)
         except (TypeError, ValueError):
-            args, row["json_valid"] = None, False
-        row["args"] = args if row["json_valid"] else fn.get("arguments")
+            args, valid = None, False
+        all_json_valid = all_json_valid and valid
+        parsed.append((name, args if valid else fn.get("arguments"), valid))
+    if parsed:
+        row["name"], row["args"], _ = parsed[0]
+        row["json_valid"] = all_json_valid
     if expect is None:
         row["no_call_ok"] = not calls
+        return row
+    if isinstance(expect, list):
+        ignore = item.get("ignore", ())
+        remaining = list(parsed)
+        matched = len(parsed) == len(expect) and all_json_valid
+        if matched:
+            for exp in expect:
+                idx = next(
+                    (
+                        i for i, (n, a, ok) in enumerate(remaining)
+                        if ok and n == exp["name"] and args_match(a, exp["args"], ignore)
+                    ),
+                    None,
+                )
+                if idx is None:
+                    matched = False
+                    break
+                remaining.pop(idx)
+        row["exact"] = matched
+        row["parallel_calls"] = [{"name": n, "args": a} for n, a, _ in parsed]
         return row
     row["exact"] = bool(calls and row["json_valid"]
                         and row["name"] == expect["name"]
@@ -521,7 +569,7 @@ def run_tools(c: Client) -> dict:
                      tools=[spec["tools"][t] for t in item["tools"]])
         return score_tool_item(item, out["choices"][0]["message"])
 
-    return summarize_tools(_pmap(one, spec["items"]))
+    return summarize_tools(_pmap(one, spec["items"] + PARALLEL_TOOL_ITEMS))
 
 
 def run_needle(c: Client, lengths, nonce: str) -> dict:

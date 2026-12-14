@@ -6,15 +6,15 @@ model:
   family: DeepSeek-V4.1-Flash-1214
   source: deepseek-ai/DeepSeek-V4.1-Flash-1214@8108c1f477ea07125394e8be834696f6f9b13cfe
   params: 552B backbone / 8B prefill / 16B decode, plus 196B Engram
-  quant: EXL3 2.70 bpw routed experts (MCG, K in {2,3,4} per layer and projection group from tools/calib/alloc/expert_bits_2.70.json, Viterbi encode with real activation Hessians), source MXFP8/MXFP4 elsewhere (DSpark/MTP experts MXFP4), lm_head MXFP8, Engram on NVMe
+  quant: EXL3 2.780 bpw per-expert mixed-K routed experts (MCG, K in {2,3,4} per (layer, expert, group) from alloc_expert_2.780.json, Viterbi encode with ExLlamaV3 v1.7.4 scaled_hessian=True sigma_reg=0.010 and on-manifold L10..39 Hessians), source BF16 lm_head (toggleable online MXFP8 via DSV41_LMHEAD_MXFP8), source MXFP8/MXFP4 elsewhere (DSpark/MTP experts MXFP4), Engram on NVMe
 
 image:
   base: vllm/vllm-openai:deepseekv41-flash-0909
   digest: sha256:d84a123255b822fc22508635218000187221794f59c0694c33b0650d1e377d58
-  # Kernel image e22-perf7 (perf7 frontier campaign): docker/Dockerfile
-  # (from scratch) or docker/Dockerfile.e22 (layered on e21-perf6).
-  local_tag: &image dsv41-flash-exl3-sm121:e22-perf7
-  build: docker/Dockerfile
+  # Kernel image e23-1214 (per-expert mixed-K + in-CG Engram AIO + NCCL 2.31.2):
+  # docker/Dockerfile.e23 (layered on e22-perf7).
+  local_tag: &image dsv41-flash-exl3-sm121:e23-1214
+  build: docker/Dockerfile.e23
 
 engine:
   name: vllm
@@ -92,7 +92,7 @@ serve:
     DSV41_ENGRAM_WILLNEED: 1
     DSV41_ENGRAM_PREFILL_AHEAD: 1
     DSV41_ENGRAM_PREFILL_DIRECT: 1
-    DSV41_LMHEAD_MXFP8: 1
+    DSV41_LMHEAD_MXFP8: 0
     DSV41_STREAM_FEED: 1
     DSV41_ODIRECT_LOAD: 1
     DSV41_ODIRECT_COLOAD: 1
@@ -151,6 +151,8 @@ serve:
     DSV41_POST_LOAD_TRIM: 1
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: 256
     VLLM_MAX_STOP_STRINGS: 16
+    DSV41_ENGRAM_CG_OVERLAP: 1
+    ASYNC_SCHEDULING: 1
 
 readme:
   defaults:
@@ -171,7 +173,8 @@ readme:
     - CUDA graphs: "`FULL_AND_PIECEWISE`, capture sizes {1} ∪ {s·k, s·(k+1)} plus optional short-prompt graph `DSV41_SHORT_PROMPT_GRAPH_SIZE={DSV41_SHORT_PROMPT_GRAPH_SIZE}` (`[1,5,6,10,12,15,18,20,24]` at uniform k=5, `s <= --max-num-seqs`; 4 target FULL sizes `{6,12,18,24}`, routing `T >= 25` to eager `moe_prefill_tc_fp8`), or {1} ∪ {s·K} ∪ {s·(k_c+1) : s ≤ c} when per-batch tiers are set (`ENFORCE_EAGER={ENFORCE_EAGER}`, `DSV41_ALLOW_CUDA_GRAPHS={DSV41_ALLOW_CUDA_GRAPHS}`)"
     - Engram prefetch / census / gather: "`DSV41_ENGRAM_PREFETCH={DSV41_ENGRAM_PREFETCH}` `DSV41_ENGRAM_CENSUS={DSV41_ENGRAM_CENSUS}` `DSV41_ENGRAM_GATHER_V2={DSV41_ENGRAM_GATHER_V2}`"
     - Engram prefill read-ahead: "`DSV41_ENGRAM_WILLNEED={DSV41_ENGRAM_WILLNEED}` (gv2 calls with >= 512 rows fadvise their pages before the preadv loop) `DSV41_ENGRAM_PREFILL_AHEAD={DSV41_ENGRAM_PREFILL_AHEAD}` (the next chunk's rows are read on 8 threads while the current chunk computes, and used only where they match the GPU's hash ids; `DSV41_ENGRAM_ASYNC_CHUNK0=1` default overlaps uncovered chunk-0 Table 0 with Layer 0 and Table 1 with Layers 0..13) `DSV41_ENGRAM_PREFILL_DIRECT={DSV41_ENGRAM_PREFILL_DIRECT}` (512B O_DIRECT + Linux AIO QD=64 + in-block dedup for cold prefill rows, leaving page cache untouched; `0` restores buffered RWF_NOWAIT+DONTNEED)"
-    - lm_head: "MXFP8 (`DSV41_LMHEAD_MXFP8={DSV41_LMHEAD_MXFP8}`), needs an lm_head-MXFP8 pack (`{SNAPSHOT_SHA}` is one: `tools/build_pack_1214.py` converts source shard 43); self-disarms on a bf16-head pack"
+    - lm_head: "BF16 default (`DSV41_LMHEAD_MXFP8={DSV41_LMHEAD_MXFP8}`), or online-quantized MXFP8 when `DSV41_LMHEAD_MXFP8=1` on source BF16 `head.weight`"
+    - Post-Dec-4 Qwen4 ports: "`DSV41_ENGRAM_CG_OVERLAP={DSV41_ENGRAM_CG_OVERLAP}` (in-CUDA-graph Engram AIO wait-copy), `ASYNC_SCHEDULING={ASYNC_SCHEDULING}` (A/B toggle), NCCL 2.31.2 (`_NcclConfig23100`), `--mm-processor-cache-gb 0` on rank != 0 (`+256 MiB` spark2)"
     - Weight-load stream feed: "`DSV41_STREAM_FEED={DSV41_STREAM_FEED}` `DSV41_ODIRECT_LOAD={DSV41_ODIRECT_LOAD}` `DSV41_ODIRECT_COLOAD={DSV41_ODIRECT_COLOAD}` `DSV41_FAST_LOAD=1` `DSV41_DIRECT_LOADER=1` (striped 2-node 4K-aligned pinned 128 MiB O_DIRECT + direct-CUDA RoCE co-load with C++17 direct-slot EXL3 scatter: 18.87 GB/s = 99.3% of 19.0 GB/s SOL, 0 safe_open fallbacks; `DSV41_ODIRECT_COLOAD=0` reads every shard locally)"
     - Decode levers: "`DSV41_WOA_PREPACK={DSV41_WOA_PREPACK}` (needs the `{IMAGE}` o_proj stage) `DSV41_DSPARK_SPARSE_MARKOV={DSV41_DSPARK_SPARSE_MARKOV}` `DSV41_DSPARK_SPARSE_MARKOV_TOPK={DSV41_DSPARK_SPARSE_MARKOV_TOPK}` `DSV41_DSPARK_MXFP4_GEMV={DSV41_DSPARK_MXFP4_GEMV}` `DSV41_DSPARK_PER_BATCH_DRAFT={DSV41_DSPARK_PER_BATCH_DRAFT}`"
     - Round-3 kernel bundle: "`DSV41_P2B_COOP={DSV41_P2B_COOP}` (coop dataflow MoE kernel widened to `P2B_WIDE_ROWS=32` in `{IMAGE}`) `DSV41_DENSE_GEMV={DSV41_DENSE_GEMV}` (`engram_wkv_tp`, `wo_b`, `wo_a M<=20`, `shared_down M<=24`) `DSV41_MHC_DET_SPLITS={DSV41_MHC_DET_SPLITS}` (`T<=32`) `DSV41_ENGRAM_NATIVE_STAGE={DSV41_ENGRAM_NATIVE_STAGE}` (`DSV41_ENGRAM_NATIVE_MAX_TOKENS={DSV41_ENGRAM_NATIVE_MAX_TOKENS}`, threaded for `n>=16`) `DSV41_ENGRAM_EARLY_HASH={DSV41_ENGRAM_EARLY_HASH}` `DSV41_ATTN_T2R_DEDUP={DSV41_ATTN_T2R_DEDUP}` `DSV41_SWA_META_FUSED={DSV41_SWA_META_FUSED}` `DSV41_SWA_META_BATCHED={DSV41_SWA_META_BATCHED}` `DSV41_MOE_PREP_FUSED={DSV41_MOE_PREP_FUSED}` `DSV41_CANDIDATE_MASK_BOUNDED={DSV41_CANDIDATE_MASK_BOUNDED}` `DSV41_INDEXER_WP_GEMV={DSV41_INDEXER_WP_GEMV}` (set one to `0` to turn it off)"
