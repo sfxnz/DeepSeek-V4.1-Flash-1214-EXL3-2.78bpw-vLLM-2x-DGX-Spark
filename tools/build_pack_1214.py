@@ -107,10 +107,12 @@ from requant_full import (  # noqa: E402
 
 OUT = Path("/home/sfxnz/projects/data/dsv41-1214/pack-build")
 PACK_DIR = "models--" + PACK_REPO.replace("/", "--")
-IMAGE = "dsv41-quant151"
+IMAGE = "dsv41-quant174"
 CONTAINER_PREFIX = "dsv41-1214-build"
 STATE_HOST = "spark1"
 CODEBOOK = "mcg"
+SIGMA_REG = 0.010
+SCALED_HESSIAN = True
 TILE_CHUNK = 4608
 HESSIAN_FORMAT = "dsv41-hessian-v1"
 HESSIAN_KEYS = {"gu": "w13_in", "d": "w2_in"}
@@ -160,12 +162,15 @@ def group_of(proj: str) -> str:
 
 
 def expert_k(name: str, alloc: dict) -> int:
-    layer, _, proj = parse_expert(name)
-    k_gu, k_d = alloc[str(layer)]
+    layer, exp_id, proj = parse_expert(name)
+    entry = alloc[str(layer)]
+    if isinstance(entry, dict):
+        return entry["d" if proj == "w2" else "gu"][exp_id]
+    k_gu, k_d = entry
     return k_d if proj == "w2" else k_gu
 
 
-def plan_units(weight_map: dict[str, str]) -> dict[str, dict]:
+def plan_units(weight_map: dict[str, str], *, include_lmhead: bool = True) -> dict[str, dict]:
     """unit ('00003') -> {"file", "kind": experts|lmhead, "layer"} from the source index."""
     files: dict[str, set[int]] = {}
     for name, fname in weight_map.items():
@@ -176,12 +181,13 @@ def plan_units(weight_map: dict[str, str]) -> dict[str, dict]:
         if len(layers) != 1:
             raise ValueError(f"{fname} holds routed experts of layers {sorted(layers)}")
         units[_unit_of(fname)] = {"file": fname, "kind": "experts", "layer": layers.pop()}
-    head = weight_map.get(LMHEAD_SRC_KEY)
-    if head is None:
-        raise ValueError(f"source index has no {LMHEAD_SRC_KEY}")
-    if _unit_of(head) in units:
-        raise ValueError(f"{head} holds both experts and {LMHEAD_SRC_KEY}")
-    units[_unit_of(head)] = {"file": head, "kind": "lmhead", "layer": None}
+    if include_lmhead:
+        head = weight_map.get(LMHEAD_SRC_KEY)
+        if head is None:
+            raise ValueError(f"source index has no {LMHEAD_SRC_KEY}")
+        if _unit_of(head) in units:
+            raise ValueError(f"{head} holds both experts and {LMHEAD_SRC_KEY}")
+        units[_unit_of(head)] = {"file": head, "kind": "lmhead", "layer": None}
     layers = sorted(u["layer"] for u in units.values() if u["kind"] == "experts")
     if layers != list(range(BACKBONE_LAYERS)):
         raise ValueError(f"routed-expert layers {layers[:3]}..{layers[-3:]} != 0..{BACKBONE_LAYERS - 1}")
@@ -305,7 +311,7 @@ def build_plan(src_hdrs: dict[str, dict], weight_map: dict, alloc: dict, sec_per
             n = sum(1 for k in hdr if is_routed_expert_weight(k))
         src_size = sum(tensor_bytes(m["dtype"], m["shape"]) for k, m in hdr.items() if k != "__metadata__")
         rows[u] = {"file": info["file"], "kind": info["kind"], "layer": info["layer"],
-                   "k": alloc[str(info["layer"])] if info["kind"] == "experts" else None,
+                   "k": alloc[str(info["layer"])] if (info["kind"] == "experts" and not isinstance(alloc[str(info["layer"])], dict)) else ("mixed" if info["kind"] == "experts" else None),
                    "tensors": n, "bytes": shard_bytes(entries), "src_bytes": src_size}
         cost[u] = n * sec_per_tensor if info["kind"] == "experts" else 180.0
     split = node_split(units, cost)
@@ -363,26 +369,53 @@ def format_plan(plan: dict, free_bytes: int | None = None) -> str:
     return "\n".join(lines)
 
 
-def gate_unit(rows: list[dict], alloc_k: list[int], gates: dict, hessian: bool) -> dict:
-    """Per projection group: finite, mean/max relerr and (real H) mean proxy within the K's limits."""
+def gate_unit(rows: list[dict], alloc_k, gates: dict, hessian: bool) -> dict:
+    """Per (projection group, K): finite, mean/max relerr and (real H) mean proxy within the K's limits."""
     out = {"ok": bool(rows), "groups": {}}
-    for g, k in zip(("gu", "d"), alloc_k):
-        sub = [r for r in rows if r["group"] == g]
-        rel = [r["relerr"] for r in sub]
-        prx = [r["proxy"] for r in sub if r.get("proxy") is not None]
-        finite = all(math.isfinite(x) for x in rel + prx)
-        st = {"k": k, "n": len(sub), "finite": finite,
-              "relerr_mean": sum(rel) / len(rel) if rel else None, "relerr_max": max(rel) if rel else None,
-              "relerr_mean_limit": gates["relerr_mean"][k], "relerr_max_limit": gates["relerr_max"][k]}
-        ok = bool(sub) and finite and st["relerr_mean"] <= st["relerr_mean_limit"] \
-            and st["relerr_max"] <= st["relerr_max_limit"]
-        if hessian:
-            st["proxy_mean"] = sum(prx) / len(prx) if prx else None
-            st["proxy_mean_limit"] = gates["proxy_mean"][k]
-            ok = ok and len(prx) == len(sub) and st["proxy_mean"] <= st["proxy_mean_limit"]
-        st["ok"] = ok
-        out["groups"][g] = st
-        out["ok"] = out["ok"] and ok
+    for g in ("gu", "d"):
+        g_rows = [r for r in rows if r["group"] == g]
+        ks = sorted({r["k"] for r in g_rows}) or ([alloc_k[0 if g == "gu" else 1]] if isinstance(alloc_k, list) else [])
+        rel_all = [r["relerr"] for r in g_rows]
+        prx_all = [r["proxy"] for r in g_rows if r.get("proxy") is not None]
+        finite = all(math.isfinite(x) for x in rel_all + prx_all)
+        ok_g = bool(g_rows) and finite
+        by_k = {}
+        for k in ks:
+            sub = [r for r in g_rows if r["k"] == k]
+            rel = [r["relerr"] for r in sub]
+            prx = [r["proxy"] for r in sub if r.get("proxy") is not None]
+            st = {"k": k, "n": len(sub), "finite": finite,
+                  "relerr_mean": sum(rel) / len(rel) if rel else None,
+                  "relerr_max": max(rel) if rel else None,
+                  "relerr_mean_limit": gates["relerr_mean"][k], "relerr_max_limit": gates["relerr_max"][k]}
+            ok_k = bool(sub) and finite and st["relerr_mean"] <= st["relerr_mean_limit"] and st["relerr_max"] <= st["relerr_max_limit"]
+            if hessian:
+                st["proxy_mean"] = sum(prx) / len(prx) if prx else None
+                st["proxy_mean_limit"] = gates["proxy_mean"][k]
+                ok_k = ok_k and len(prx) == len(sub) and st["proxy_mean"] <= st["proxy_mean_limit"]
+            st["ok"] = ok_k
+            ok_g = ok_g and ok_k
+            by_k[str(k)] = st
+        st_g = {
+            "k": ks[0] if len(ks) == 1 else ks,
+            "n": len(g_rows),
+            "finite": finite,
+            "relerr_mean": sum(rel_all) / len(rel_all) if rel_all else None,
+            "relerr_max": max(rel_all) if rel_all else None,
+            "ok": ok_g,
+            "by_k": by_k,
+        }
+        if len(ks) == 1:
+            k0 = ks[0]
+            st_g["relerr_mean_limit"] = gates["relerr_mean"][k0]
+            st_g["relerr_max_limit"] = gates["relerr_max"][k0]
+            if hessian:
+                st_g["proxy_mean"] = sum(prx_all) / len(prx_all) if prx_all else None
+                st_g["proxy_mean_limit"] = gates["proxy_mean"][k0]
+        elif hessian:
+            st_g["proxy_mean"] = sum(prx_all) / len(prx_all) if prx_all else None
+        out["groups"][g] = st_g
+        out["ok"] = out["ok"] and ok_g
     return out
 
 
@@ -495,7 +528,7 @@ def build_index(snap: Path) -> dict:
     return {"metadata": {"total_size": total}, "weight_map": dict(sorted(wm.items()))}
 
 
-def expected_pack_names(src_map: dict) -> set[str]:
+def expected_pack_names(src_map: dict, *, include_lmhead: bool = True) -> set[str]:
     """Tensor names the assembled pack must hold, derived from the source index."""
     out = set()
     for name in src_map:
@@ -504,7 +537,7 @@ def expected_pack_names(src_map: dict) -> set[str]:
             out.update(stem + s for s in EXPERT_SUFFIXES)
         elif is_routed_expert_tensor(name):
             continue
-        elif name == LMHEAD_SRC_KEY:
+        elif name == LMHEAD_SRC_KEY and include_lmhead:
             out.update(LMHEAD_KEYS)
         else:
             out.add(name)
@@ -607,6 +640,8 @@ def encode_hessian(ws: list, hs: list, stems: list[str], k: int, device: str) ->
     qas = []
     for stem in stems:
         qa = quant_args_for(k, device, CODEBOOK)
+        qa["sigma_reg"] = SIGMA_REG
+        qa["scaled_hessian"] = SCALED_HESSIAN
         qa["seed"] = tensor_seed(stem)
         qas.append(qa)
     res = quantize_exl3_batch(list(ws), records, qas)
@@ -633,7 +668,9 @@ def encode_experts_unit(u: str, info: dict, srcs: list[Path], alloc: dict, out: 
     from requant_probe import package_version, relerr
 
     fname, layer = info["file"], info["layer"]
-    k_gu, k_d = alloc[str(layer)]
+    layer_alloc = alloc[str(layer)]
+    is_pe = isinstance(layer_alloc, dict)
+    k_label = "mixed" if is_pe else f"{layer_alloc[0]}/{layer_alloc[1]}"
     src_file = find_src(srcs, fname)
     if src_file is None:
         raise FileNotFoundError(f"no source {fname} under {srcs}")
@@ -665,35 +702,38 @@ def encode_experts_unit(u: str, info: dict, srcs: list[Path], alloc: dict, out: 
         for b0 in range(0, len(experts), batch):
             chunk = experts[b0:b0 + batch]
             for group, projs in GROUPS.items():
-                k = k_gu if group == "gu" else k_d
-                stems = [f"layers.{layer}.ffn.experts.{e}.{p}" for e in chunk for p in projs]
-                ta = time.time()
-                ws = [_dequant_t(fh.get_tensor(s + ".weight"), fh.get_tensor(s + ".scale"), device) for s in stems]
-                hs = None
-                if mode == "real":
-                    per_expert = {e: load_hessian(hessians, layer, e, group, ws[i * len(projs)].shape[0])
-                                  for i, e in enumerate(chunk)}
-                    hs = [per_expert[e] for e in chunk for _ in projs]
-                    encs = encode_hessian(ws, hs, stems, k, device)
-                else:
-                    encs = [encode_identity(w.to(dev), s, k, device, h_cache, tile_chunk, recon)
-                            for w, s in zip(ws, stems)]
-                t_enc = (time.time() - ta) / len(stems)
-                for i, (stem, (enc, extra)) in enumerate(zip(stems, encs)):
-                    w = ws[i].to(dev)
-                    q = recon(enc["trellis"], enc["suh"], enc["svh"], w.shape, k).float()
-                    row = {"tensor": stem, "group": group, "k": k, "relerr": relerr(q, w), **extra}
-                    if hs is not None:
-                        row["proxy"] = proxy_error(w, q, hs[i].to(dev))
-                    row["t_enc"] = t_enc
-                    rows.append(row)
-                    for suf, val in enc.items():
-                        tensors[f"{stem}.{suf}"] = val
-                    del w, q
-                del ws, encs, hs
+                by_k: dict[int, list[int]] = {}
+                for e in chunk:
+                    k_e = layer_alloc["d" if group == "d" else "gu"][e] if is_pe else (k_d if group == "d" else k_gu)
+                    by_k.setdefault(k_e, []).append(e)
+                for k, k_chunk in sorted(by_k.items()):
+                    stems = [f"layers.{layer}.ffn.experts.{e}.{p}" for e in k_chunk for p in projs]
+                    ta = time.time()
+                    ws = [_dequant_t(fh.get_tensor(s + ".weight"), fh.get_tensor(s + ".scale"), device) for s in stems]
+                    hs = None
+                    if mode == "real":
+                        per_expert = {e: load_hessian(hessians, layer, e, group, ws[0].shape[0]) for e in k_chunk}
+                        hs = [per_expert[e] for e in k_chunk for _ in projs]
+                        encs = encode_hessian(ws, hs, stems, k, device)
+                    else:
+                        encs = [encode_identity(w.to(dev), s, k, device, h_cache, tile_chunk, recon)
+                                for w, s in zip(ws, stems)]
+                    t_enc = (time.time() - ta) / len(stems)
+                    for i, (stem, (enc, extra)) in enumerate(zip(stems, encs)):
+                        w = ws[i].to(dev)
+                        q = recon(enc["trellis"], enc["suh"], enc["svh"], w.shape, k).float()
+                        row = {"tensor": stem, "group": group, "k": k, "relerr": relerr(q, w), **extra}
+                        if hs is not None:
+                            row["proxy"] = proxy_error(w, q, hs[i].to(dev))
+                        row["t_enc"] = t_enc
+                        rows.append(row)
+                        for suf, val in enc.items():
+                            tensors[f"{stem}.{suf}"] = val
+                        del w, q
+                    del ws, encs, hs
             kdone = len(rows)
             spt = (time.time() - t0) / kdone
-            log(f"unit {u} L{layer} K{k_gu}/{k_d} {kdone}/{n_total} {spt:.3f} s/tensor "
+            log(f"unit {u} L{layer} K={k_label} {kdone}/{n_total} {spt:.3f} s/tensor "
                 f"relerr gu {_mean(rows, 'gu', 'relerr'):.4f} d {_mean(rows, 'd', 'relerr'):.4f}"
                 + (f" proxy gu {_mean(rows, 'gu', 'proxy'):.5f} d {_mean(rows, 'd', 'proxy'):.5f}"
                    if mode == "real" else "")
@@ -701,8 +741,8 @@ def encode_experts_unit(u: str, info: dict, srcs: list[Path], alloc: dict, out: 
             if heartbeat is not None:
                 heartbeat({"time": utcnow(), "tensors_done": kdone, "tensors": n_total, "sec_per_tensor": spt})
     encode_s = time.time() - t0
-    gate = gate_unit(rows, [k_gu, k_d], gates, mode == "real")
-    rec = {"unit": u, "file": fname, "kind": "experts", "layer": layer, "k": [k_gu, k_d], "mode": mode,
+    gate = gate_unit(rows, layer_alloc, gates, mode == "real")
+    rec = {"unit": u, "file": fname, "kind": "experts", "layer": layer, "k": layer_alloc, "mode": mode,
            "tensors": len(rows), "gate": gate, "stats": {g: {"relerr": summarize(r["relerr"] for r in rows if r["group"] == g),
                                                               "proxy": summarize(r["proxy"] for r in rows if r["group"] == g and "proxy" in r)}
                                                          for g in GROUPS},
@@ -851,6 +891,8 @@ def _gates(args) -> dict:
 
 def build_settings(args, alloc) -> dict:
     return {"revision": args.revision, "hessian_mode": args.hessian_mode, "codebook": CODEBOOK,
+            "sigma_reg": SIGMA_REG, "scaled_hessian": SCALED_HESSIAN,
+            "keep_lmhead_bf16": bool(getattr(args, "keep_lmhead_bf16", False)),
             "batch": args.batch, "tile_chunk": args.tile_chunk, "gates": {k: {str(x): y for x, y in v.items()}
                                                                          for k, v in _gates(args).items()},
             "routed_bpw": routed_bpw(alloc)}
@@ -902,7 +944,7 @@ def cmd_run(args) -> int:
         (out / "state").mkdir(exist_ok=True)
     store = make_store(args)
     srcs = [Path(s) for s in args.src]
-    units = plan_units(_source_index(srcs))
+    units = plan_units(_source_index(srcs), include_lmhead=not getattr(args, "keep_lmhead_bf16", False))
     alloc = load_alloc(args.alloc)
     build = build_settings(args, alloc)
     init_state(store, units)
@@ -977,7 +1019,7 @@ def cmd_run(args) -> int:
 
 def cmd_encode(args) -> int:
     srcs = [Path(s) for s in args.src]
-    units = plan_units(_source_index(srcs))
+    units = plan_units(_source_index(srcs), include_lmhead=not getattr(args, "keep_lmhead_bf16", False))
     info = units[args.unit]
     if info["kind"] == "lmhead":
         rec = encode_lmhead_unit(args.unit, info, srcs, Path(args.out), log=Log(None))
@@ -1087,12 +1129,14 @@ def cmd_assemble(args) -> int:
             print(f"{link_file(src / f, dst, args.allow_copy)} {f} (1214 source)", flush=True)
     copy_sidecars(src, snap)
     cfg = json.loads((src / "config.json").read_text())
-    quant = build_quantization_config(bits=2, codebook=CODEBOOK, expert_bits=alloc)
+    quant = build_quantization_config(bits=3 if isinstance(next(iter(alloc.values())), dict) else 2,
+                                      codebook=CODEBOOK, expert_bits=alloc)
     (snap / "config.json").write_text(json.dumps(apply_pack_config(cfg, quant), indent=2) + "\n")
     idx = build_index(snap)
-    if set(idx["weight_map"]) != expected_pack_names(src_map):
-        miss = sorted(expected_pack_names(src_map) - set(idx["weight_map"]))
-        extra = sorted(set(idx["weight_map"]) - expected_pack_names(src_map))
+    inc_lm = not build.get("keep_lmhead_bf16", False)
+    if set(idx["weight_map"]) != expected_pack_names(src_map, include_lmhead=inc_lm):
+        miss = sorted(expected_pack_names(src_map, include_lmhead=inc_lm) - set(idx["weight_map"]))
+        extra = sorted(set(idx["weight_map"]) - expected_pack_names(src_map, include_lmhead=inc_lm))
         raise SystemExit(f"pack tensors != source-derived names: missing {miss[:3]} extra {extra[:3]}")
     (snap / "model.safetensors.index.json").write_text(json.dumps(idx, indent=2) + "\n")
     for rec in done.values():
@@ -1144,6 +1188,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--wait-hessians", action="store_true", help="poll while layers wait for their Hessians")
     p.add_argument("--layers", default=None, help="only the expert units of these layers, e.g. 1,3,5-9 (phase C)")
     p.add_argument("--lmhead", action="store_true", help="with --layers: also the lm_head unit")
+    p.add_argument("--keep-lmhead-bf16", action="store_true", help="skip lm_head MXFP8 unit (hard-link source BF16)")
     p.add_argument("--limit", type=int, default=None,
                    help="test: first N experts per unit, partial records only (nothing recorded as done)")
     p = sub.add_parser("encode")

@@ -260,6 +260,7 @@ def main(argv=None):
     ap.add_argument("--stop-after", type=int, default=None, help="last layer to run (default: max of --layers)")
     ap.add_argument("--no-save", action="store_true", help="do not write a checkpoint at the end")
     ap.add_argument("--allow-code-change", action="store_true")
+    ap.add_argument("--on-manifold-pack", default=None, help="EXL3 shards dir for already-encoded layers")
     ap.add_argument("--summary", help="JSON summary path")
     a = ap.parse_args(argv)
     log("argv", sys.argv)
@@ -310,11 +311,55 @@ def main(argv=None):
                 hz.dom_ids.setdefault(r.domain, len(hz.dom_ids))
             hz.domains = list(hz.dom_ids)
             fan.begin(hz, rows)
+        exl3_shards = {}
+        if a.on_manifold_pack:
+            from safetensors import safe_open
+            from exllamav3.ext import exllamav3_ext as ext
+            pdir = Path(a.on_manifold_pack)
+            for sf in sorted(pdir.glob("model-*-of-*.safetensors")):
+                with safe_open(str(sf), framework="pt") as fh:
+                    ks = fh.keys()
+                    for k in ks:
+                        if k.endswith(".ffn.experts.0.w1.trellis"):
+                            L_num = int(k.split(".")[1])
+                            exl3_shards[L_num] = sf
+                            break
+            cur_exl3 = {}
+            orig_ew = hz.expert_weights
+
+            def on_manifold_ew(W: dict, e: int, dtype=torch.bfloat16):
+                if cur_exl3.get("fh") is None:
+                    return orig_ew(W, e, dtype)
+                fh = cur_exl3["fh"]
+                L = cur_exl3["layer"]
+                recs = []
+                for p in ("w1", "w3", "w2"):
+                    stem = f"layers.{L}.ffn.experts.{e}.{p}"
+                    tr = fh.get_tensor(stem + ".trellis").to(hz.dev)
+                    suh = fh.get_tensor(stem + ".suh").to(hz.dev).half()
+                    svh = fh.get_tensor(stem + ".svh").to(hz.dev).half()
+                    k_bits = tr.shape[2] // 16
+                    in_f, out_f = tr.shape[0] * 16, tr.shape[1] * 16
+                    o = torch.empty((in_f, out_f), dtype=torch.half, device=hz.dev)
+                    ext.reconstruct_had_slice(o, tr, suh, svh, k_bits, True, False, 0)
+                    recs.append(o.t().to(dtype).contiguous())
+                return torch.cat(recs[:2]), recs[2]
+
+            hz.expert_weights = on_manifold_ew
+            log(f"on-manifold EXL3 shards loaded for layers: {sorted(exl3_shards)}")
+
         per_layer = {}
         for layer in range(start, stop + 1):
             tl = time.time()
             W = hz.load_layer(layer)
-            hz.layer_forward(layer, W, rows, fan)
+            if a.on_manifold_pack and layer in exl3_shards and layer not in layers:
+                with safe_open(str(exl3_shards[layer]), framework="pt") as fh_exl3:
+                    cur_exl3["fh"] = fh_exl3
+                    cur_exl3["layer"] = layer
+                    hz.layer_forward(layer, W, rows, fan)
+                cur_exl3["fh"] = None
+            else:
+                hz.layer_forward(layer, W, rows, fan)
             del W
             per_layer[layer] = {"s": round(time.time() - tl, 1), "mem_avail_gib": round(mem_available_gib(), 1),
                                 "peak_gpu_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2)}

@@ -79,19 +79,45 @@ def is_routed_expert_weight(name: str) -> bool:
     return is_routed_expert_tensor(name) and name.endswith(".weight")
 
 
-def validate_expert_bits(expert_bits: dict) -> dict[str, list[int]]:
-    """Normalize {"<layer>": [K_gu, K_d]} over backbone layers 0..39 (all required)."""
-    out: dict[str, list[int]] = {}
-    for key, pair in expert_bits.items():
+def is_per_expert_alloc(alloc: dict) -> bool:
+    """True when alloc maps '<layer>' -> {'gu': [...], 'd': [...]} instead of [K_gu, K_d]."""
+    if "expert_bits_per_expert" in alloc:
+        return True
+    first = next(iter(alloc.values()), None)
+    return isinstance(first, dict) and "gu" in first and "d" in first
+
+
+def validate_expert_bits(expert_bits: dict) -> dict[str, Any]:
+    """Normalize per-layer [K_gu, K_d] or per-expert {'gu': [...], 'd': [...]} over layers 0..39."""
+    if "expert_bits_per_expert" in expert_bits:
+        expert_bits = expert_bits["expert_bits_per_expert"]
+    elif "expert_bits" in expert_bits:
+        expert_bits = expert_bits["expert_bits"]
+    out: dict[str, Any] = {}
+    per_expert = is_per_expert_alloc(expert_bits)
+    for key, val in expert_bits.items():
         layer = int(key)
         if not 0 <= layer < BACKBONE_LAYERS or str(layer) != str(key).strip():
             raise ValueError(f"expert_bits: bad layer key {key!r}")
-        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
-            raise ValueError(f"expert_bits[{key}]: want [K_gu, K_d], got {pair!r}")
-        ks = [int(k) for k in pair]
-        if any(k != v or k not in EXPERT_K for k, v in zip(ks, pair)):
-            raise ValueError(f"expert_bits[{key}]: K must be in {EXPERT_K}, got {pair!r}")
-        out[str(layer)] = ks
+        if per_expert:
+            if not isinstance(val, dict) or "gu" not in val or "d" not in val:
+                raise ValueError(f"expert_bits[{key}]: want {{'gu': [...], 'd': [...]}}, got {type(val).__name__}")
+            gu = [int(k) for k in val["gu"]]
+            d = [int(k) for k in val["d"]]
+            if len(gu) != len(d) or not gu:
+                raise ValueError(f"expert_bits[{key}]: gu len {len(gu)} != d len {len(d)}")
+            if any(k != v or k not in EXPERT_K for k, v in zip(gu, val["gu"])) or any(
+                k != v or k not in EXPERT_K for k, v in zip(d, val["d"])
+            ):
+                raise ValueError(f"expert_bits[{key}]: all K must be in {EXPERT_K}")
+            out[str(layer)] = {"gu": gu, "d": d}
+        else:
+            if not isinstance(val, (list, tuple)) or len(val) != 2:
+                raise ValueError(f"expert_bits[{key}]: want [K_gu, K_d], got {val!r}")
+            ks = [int(k) for k in val]
+            if any(k != v or k not in EXPERT_K for k, v in zip(ks, val)):
+                raise ValueError(f"expert_bits[{key}]: K must be in {EXPERT_K}, got {val!r}")
+            out[str(layer)] = ks
     missing = [str(n) for n in range(BACKBONE_LAYERS) if str(n) not in out]
     if missing:
         raise ValueError(f"expert_bits: missing layers {missing[:8]}")
@@ -106,6 +132,10 @@ def layer_bpw(k_gu: int, k_d: int) -> float:
 def routed_bpw(expert_bits: dict) -> float:
     """Param-weighted mean trellis bpw over the backbone's routed experts."""
     eb = validate_expert_bits(expert_bits)
+    if is_per_expert_alloc(eb):
+        tot = sum(2 * sum(eb[str(n)]["gu"]) + sum(eb[str(n)]["d"]) for n in range(BACKBONE_LAYERS))
+        cnt = sum(3 * len(eb[str(n)]["gu"]) for n in range(BACKBONE_LAYERS))
+        return tot / cnt
     return sum(layer_bpw(*eb[str(n)]) for n in range(BACKBONE_LAYERS)) / BACKBONE_LAYERS
 
 
@@ -143,14 +173,17 @@ def build_quantization_config(
         cfg["layer_bits"] = {str(k): int(v) for k, v in layer_bits.items()}
     if expert_bits is not None:
         eb = validate_expert_bits(expert_bits)
-        cfg["expert_bits"] = eb
-        # Fallback for a loader without expert_bits: uniform layers only. A
-        # K_gu != K_d layer is left to `bits`, which then fails the loader's
-        # shape check loudly instead of serving the wrong K.
-        lb = dict(cfg.get("layer_bits") or {})
-        lb.update({k: v[0] for k, v in eb.items() if v[0] == v[1]})
-        if lb:
-            cfg["layer_bits"] = {k: lb[k] for k in sorted(lb, key=int)}
+        if is_per_expert_alloc(eb):
+            cfg["expert_bits_per_expert"] = eb
+        else:
+            cfg["expert_bits"] = eb
+            # Fallback for a loader without expert_bits: uniform layers only. A
+            # K_gu != K_d layer is left to `bits`, which then fails the loader's
+            # shape check loudly instead of serving the wrong K.
+            lb = dict(cfg.get("layer_bits") or {})
+            lb.update({k: v[0] for k, v in eb.items() if v[0] == v[1]})
+            if lb:
+                cfg["layer_bits"] = {k: lb[k] for k in sorted(lb, key=int)}
         cfg["routed_bpw"] = round(routed_bpw(eb), 6)
     return cfg
 

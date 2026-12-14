@@ -202,8 +202,10 @@ class Driver:
                 shutil.rmtree(d)
         argv = ["tools/calib/capture_h.py", "--ckpt", str(self.src), "--calib", self.a.calib,
                 "--out", str(self.hess), "--state", str(self.stream), "--layers", ",".join(map(str, seg)),
-                "--stop-after", str(max(seg)), "--experts", self.a.experts,
+                "--stop-after", str(max(seg)), "--experts", self.a.experts, "--attn-chunk", str(self.a.attn_chunk),
                 "--summary", str(self.logs / f"capture-{min(seg):02d}-{max(seg):02d}.json"), *fresh]
+        if self.a.on_manifold_pack:
+            argv += ["--on-manifold-pack", self.a.on_manifold_pack]
         if self.a.calib_limit:
             argv += ["--limit", str(self.a.calib_limit)]
         step = f"cap{min(seg):02d}-{max(seg):02d}"
@@ -218,6 +220,8 @@ class Driver:
                 "--out", str(self.out), "--src", str(self.src), "--alloc", str(self.a.alloc),
                 "--hessian-mode", "real", "--hessians", str(self.hess), "--layers", ",".join(map(str, ready)),
                 "--batch", str(self.a.batch)]
+        if self.a.keep_lmhead_bf16:
+            argv += ["--keep-lmhead-bf16"]
         if self.a.gates:
             argv += ["--gates", self.a.gates]
         if self.a.revision:
@@ -313,7 +317,10 @@ SEC_PER_TENSOR = {"gu": {2: 2.69, 3: 1.72, 4: 1.70}, "d": {2: 2.32, 3: 1.44, 4: 
 
 def layer_cost(alloc: dict, L: int, spt=SEC_PER_TENSOR, experts: int = 384) -> float:
     """Encode seconds of one layer: 2 GU tensors + 1 D tensor per expert at that layer's K."""
-    k_gu, k_d = alloc[str(L)]
+    entry = alloc[str(L)]
+    if isinstance(entry, dict):
+        return sum(2 * spt["gu"][k] for k in entry["gu"]) + sum(spt["d"][k] for k in entry["d"])
+    k_gu, k_d = entry
     return experts * (2 * spt["gu"][k_gu] + spt["d"][k_d])
 
 
@@ -382,7 +389,10 @@ def main(argv=None) -> int:
         p.add_argument("--batch", type=int, default=8)
         p.add_argument("--gates", default=None)
         p.add_argument("--revision", default=None)
-        p.add_argument("--image", default="dsv41-quant151")
+        p.add_argument("--image", default="dsv41-quant174")
+        p.add_argument("--attn-chunk", type=int, default=128)
+        p.add_argument("--keep-lmhead-bf16", action="store_true", default=True)
+        p.add_argument("--on-manifold-pack", default=None, help="Stage 2: EXL3 shards dir for encoded L0..19")
         p.add_argument("--capture-mem", default="110g")
         p.add_argument("--encode-mem", default="48g")
         p.add_argument("--reserve-gb", type=float, default=25.0)
