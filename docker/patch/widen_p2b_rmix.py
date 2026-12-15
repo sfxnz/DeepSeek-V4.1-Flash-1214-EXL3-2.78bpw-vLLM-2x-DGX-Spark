@@ -609,7 +609,7 @@ def patch_py(src: str) -> str:
         "        wo.append(c2); c2 += ew\n"
         "    return _RmixLayout(k_gu, k_d, tuple(go), tuple(uo), tuple(wo), c13, c2)\n"
     )
-    return _sub1(out, "class Exl3Config", helpers_code + "\nclass Exl3Config", "exl3.py helpers")
+    return _sub1(out, '@register_quantization_config("exl3")', helpers_code + '\n@register_quantization_config("exl3")', "exl3.py helpers")
 
 
 def apply(root_path) -> None:

@@ -935,6 +935,16 @@ start_local() {
   if [[ "$kv_dtype_arg" == fp8_e4m3 ]]; then
     kv_dtype_arg=fp8
   fi
+  local entry_args=(--entrypoint vllm)
+  local cmd_args=(serve)
+  if [[ "${DSV41_NSYS:-0}" == "1" && "$rank" == "0" ]]; then
+    local nsys_dir="${DSV41_NSYS_DIR:-/tmp/dsv41_nsys}"
+    mkdir -p "$nsys_dir"
+    vol_args+=(-v /opt/nvidia/nsight-systems/2025.3.2:/opt/nsys:ro -v "$nsys_dir:/traces")
+    extra_args+=()
+    entry_args=(--entrypoint /opt/nsys/target-linux-sbsa-armv8/nsys)
+    cmd_args=(profile --trace=cuda,nvtx,osrt --cuda-graph-trace=node --delay=95 --duration=45 --force-overwrite=true -o "/traces/${DSV41_NSYS_NAME:-dsv41_day1}" vllm serve)
+  fi
 
   log "Starting $CONTAINER_NAME rank=$rank model=$serve_model ctx=$MAX_MODEL_LEN quant=$QUANTIZATION engram_disk=$DSV41_ENGRAM_DISK"
   docker run -d \
@@ -951,9 +961,9 @@ start_local() {
     --ulimit memlock=-1:-1 \
     "${vol_args[@]}" \
     "${env_args[@]}" \
-    --entrypoint vllm \
+    "${entry_args[@]}" \
     "$IMAGE" \
-    serve \
+    "${cmd_args[@]}" \
     "$serve_model" \
     --tensor-parallel-size "$TP" \
     --nnodes "$NNODES" \

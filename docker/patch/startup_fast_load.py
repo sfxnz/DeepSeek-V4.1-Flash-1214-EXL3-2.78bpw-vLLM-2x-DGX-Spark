@@ -977,13 +977,22 @@ def install_exl3_fast_load() -> str:
                 dest.zero_()
             return True if return_success else None
 
+        _rmix_offs = getattr(param, "_exl3_rmix_offsets", None)
         if shard_id in ("w1", "w3"):
             shard_idx = 0 if shard_id == "w1" else 1
             sharded = exl3_mod.shard_exl3_col(loaded, suffix, tp_rank, tp_size)
-            dest = param.data[expert_id, shard_idx]
+            if _rmix_offs is not None:
+                _off = _rmix_offs[shard_idx][expert_id]
+                dest = param.data[_off : _off + sharded.numel()].view(sharded.shape)
+            else:
+                dest = param.data[expert_id, shard_idx]
         elif shard_id == "w2":
             sharded = exl3_mod.shard_exl3_row(loaded, suffix, tp_rank, tp_size)
-            dest = param.data[expert_id]
+            if _rmix_offs is not None:
+                _off = _rmix_offs[0][expert_id]
+                dest = param.data[_off : _off + sharded.numel()].view(sharded.shape)
+            else:
+                dest = param.data[expert_id]
         else:
             raise ValueError(f"unknown EXL3 shard_id={shard_id}")
 

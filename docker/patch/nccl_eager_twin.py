@@ -43,7 +43,6 @@ ROUTED = (
     "reduce_scatterv",
     "reduce",
     "scatter",
-    "all_to_all_single",
     "send",
     "recv",
     "broadcast",
