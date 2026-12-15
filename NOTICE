@@ -12,7 +12,7 @@ third-party components and upstream contributions:
 
 2. DeepSeek-V4.1-Flash-1214-EXL3 (quantized 2.780 bpw per-expert mixed-K pack)
    - Source: https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3
-   - Pinned revision: main
+   - Pinned revision: 72eafca558ce82ae241ee81e9937a64e843ce26c (main)
    - License: MIT License
 
 3. vLLM base container and upstream vLLM backports

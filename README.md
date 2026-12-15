@@ -2,7 +2,7 @@
 
 Serve [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) across two NVIDIA DGX Spark (GB10) nodes at tensor-parallel 2 using vLLM, DSpark speculative decoding, and the full DeepSeek API gateway (Chat Completions, Anthropic Messages, OpenAI Responses, tool calls, vision, reasoning).
 
-- **Weight pack:** [sfxnz/DeepSeek-V4.1-Flash-1214-EXL3](https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3) @ `main` (2.780 bpw per-expert mixed-K {2,3,4} EXL3 MCG routed experts via ExLlamaV3 v1.7.4 `scaled_hessian=True` + on-manifold L10..39 Hessians, source BF16 `lm_head` with online MXFP8 toggle, NVMe Engram)
+- **Weight pack:** [sfxnz/DeepSeek-V4.1-Flash-1214-EXL3](https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3) @ `72eafca558ce82ae241ee81e9937a64e843ce26c` (`main`, 2.780 bpw per-expert mixed-K {2,3,4} EXL3 MCG routed experts via ExLlamaV3 v1.7.4 `scaled_hessian=True` + on-manifold L10..39 Hessians, source BF16 `lm_head` with online MXFP8 toggle, NVMe Engram)
 - **Image:** `dsv41-flash-exl3-sm121:e23-1214` | **Served model:** `deepseek-ai/DeepSeek-V4.1-Flash-1214`
 - **Headline (`e23-1214`):** **2.28M lossless FP8 KV tokens** (`6.0 GiB`, `4.56x` @ 500K, `4x256K` soak PASS, `0 B` `spark2` swap) | **2,711 / 3,721 / 4,273-4,407 tok/s** cold prefill (4K / 16K / 64K) | **49.28 / 122.84 tok/s** C1 greedy (**42.74** L.A.I.L, **67.19** code) | **100.41 / 288.71 tok/s** C4 aggregate (prose / structured) | **80.1 ms** short TTFT (`:8000`) | **95.5 s / 100.1 s** cold startup | **9/9 smoke / 0 API violations / served_kl 0.0181 (top1 95.98%)**
 
@@ -11,8 +11,8 @@ Serve [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/
 Clone on the head node (`spark1`) and run `./run.sh`. The default branch is `main`.
 
 ```bash
-git clone https://github.com/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-vLLM-2x-DGX-Spark.git
-cd DeepSeek-V4.1-Flash-1214-EXL3-vLLM-2x-DGX-Spark
+git clone https://github.com/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark.git
+cd DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark
 ./run.sh
 ```
 
@@ -115,7 +115,7 @@ If you prefer to pre-stage the pack or image manually instead of letting `./run.
 # 1. Download the 2.780 bpw pack (~383 GiB; keep xet enabled)
 unset HF_HUB_DISABLE_XET
 export HF_XET_HIGH_PERFORMANCE=1
-hf download sfxnz/DeepSeek-V4.1-Flash-1214-EXL3
+hf download sfxnz/DeepSeek-V4.1-Flash-1214-EXL3 --revision 72eafca558ce82ae241ee81e9937a64e843ce26c
 
 # 2. Build the full image from scratch (or layer Dockerfile.e23 on e22-perf7)
 docker pull vllm/vllm-openai:deepseekv41-flash-0909@sha256:d84a123255b822fc22508635218000187221794f59c0694c33b0650d1e377d58
@@ -146,7 +146,7 @@ benches/micro.sh --contexts 4096 16384 65536 --runs 2
 | Setting | Value |
 |---|---|
 | Image | `dsv41-flash-exl3-sm121:e23-1214` |
-| Model | `sfxnz/DeepSeek-V4.1-Flash-1214-EXL3` revision `main` |
+| Model | `sfxnz/DeepSeek-V4.1-Flash-1214-EXL3` revision `72eafca558ce82ae241ee81e9937a64e843ce26c` |
 | `--tensor-parallel-size` / `--nnodes` | 2 / 2 |
 | `--max-model-len` | 500000 |
 | `--max-num-seqs` | 4 |
@@ -227,7 +227,7 @@ See [NOTICE](NOTICE) for full third-party attribution and upstream license notic
 |---|---|---|
 | Recipe scripts, patches, harnesses | This repository (`LICENSE`) | MIT |
 | Source model weights | [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) @ `8108c1f477ea07125394e8be834696f6f9b13cfe` | MIT |
-| EXL3 weight pack | [sfxnz/DeepSeek-V4.1-Flash-1214-EXL3](https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3) @ `main` | MIT |
+| EXL3 weight pack | [sfxnz/DeepSeek-V4.1-Flash-1214-EXL3](https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3) @ `72eafca558ce82ae241ee81e9937a64e843ce26c` | MIT |
 | Base container & vLLM backports | `vllm/vllm-openai:deepseekv41-flash-0909` (`sha256:d84a1232...`, `v0.1.dev20904+g179dd0fa9`); [vllm-project/vllm](https://github.com/vllm-project/vllm) PR #60996, PR #74276 (`3c1f1a8afc`), v0.32rc1, CED replay, `fused_inv_rope_fp8_quant.py` | Apache-2.0 (vLLM) + NVIDIA CUDA EULA |
 | `vllm-exl3` plugin & p2b kernels | [vcruz305/vllm-exl3](https://github.com/vcruz305/vllm-exl3) @ `d3cfd394920360d69f820d2dc96f8292a9e10283` | AGPL-3.0-only (network-serving source obligation applies to patched builds) |
 | `exllamav3` kernels & headers | [turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3) @ `5be886578ec80324c2c715269387be2058724b6e` (serve) / `813d9d3f13` (`v1.7.4` quant) | MIT (Copyright (c) 2025 Turboderp) |

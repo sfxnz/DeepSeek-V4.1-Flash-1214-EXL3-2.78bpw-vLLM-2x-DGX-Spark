@@ -1,7 +1,7 @@
 # Source of truth. Edit here, then `python3 kit/render.py`.
 model:
   id: &model sfxnz/DeepSeek-V4.1-Flash-1214-EXL3
-  revision: &revision main
+  revision: &revision 72eafca558ce82ae241ee81e9937a64e843ce26c
   served_name: &served_name deepseek-ai/DeepSeek-V4.1-Flash-1214
   family: DeepSeek-V4.1-Flash-1214
   source: deepseek-ai/DeepSeek-V4.1-Flash-1214@8108c1f477ea07125394e8be834696f6f9b13cfe
@@ -224,4 +224,4 @@ links:
   model: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214
   pack: https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3
   base_image: https://hub.docker.com/r/vllm/vllm-openai
-  repo: https://github.com/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-vLLM-2x-DGX-Spark
+  repo: https://github.com/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark
