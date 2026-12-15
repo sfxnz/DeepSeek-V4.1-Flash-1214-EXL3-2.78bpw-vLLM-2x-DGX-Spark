@@ -352,7 +352,7 @@ def install() -> bool:
                 orig_qm = lm_head.quant_method
                 orig_pwl = getattr(orig_qm, "process_weights_after_loading", None)
 
-                class _OnlineMxfp8Wrap:
+                class _OnlineMxfp8Wrap(QuantizeMethodBase):
                     def __getattr__(self, name):
                         return getattr(orig_qm, name)
 
@@ -375,6 +375,7 @@ def install() -> bool:
                         )
                         mxfp8_qm = Mxfp8LMHeadMethod()
                         layer.quant_method = mxfp8_qm
+                        print(f"dsv41: lm_head online BF16->MXFP8 quantized {tuple(q_w.shape)}", flush=True)
                         if _gemv_prepare is not None:
                             _gemv_prepare(mxfp8_qm, layer, sc_2d)
 
