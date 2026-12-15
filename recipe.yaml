@@ -12,9 +12,9 @@ image:
   base: vllm/vllm-openai:deepseekv41-flash-0909
   digest: sha256:d84a123255b822fc22508635218000187221794f59c0694c33b0650d1e377d58
   # Kernel image e23-1214 (per-expert mixed-K + in-CG Engram AIO + NCCL 2.31.2):
-  # docker/Dockerfile.e23 (layered on e22-perf7).
+  # docker/Dockerfile (from scratch) or docker/Dockerfile.e23 (layered on e22-perf7).
   local_tag: &image dsv41-flash-exl3-sm121:e23-1214
-  build: docker/Dockerfile.e23
+  build: docker/Dockerfile
 
 engine:
   name: vllm

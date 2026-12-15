@@ -112,27 +112,26 @@ Pareto options at the same `8.0 GiB` UMA budget (zero extra RAM): set `PREFIX_CA
 If you prefer to pre-stage the pack or image manually instead of letting `./run.sh` handle it:
 
 ```bash
-# 1. Download the 2.70 bpw pack (405.1 GB; keep xet enabled)
+# 1. Download the 2.780 bpw pack (~383 GiB; keep xet enabled)
 unset HF_HUB_DISABLE_XET
 export HF_XET_HIGH_PERFORMANCE=1
-hf download sfxnz/DeepSeek-V4.1-Flash-1017-EXL3 --revision 2.7bpw-mcg-hq
+hf download sfxnz/DeepSeek-V4.1-Flash-1214-EXL3
 
-# 2. Build the full image from scratch (or layer Dockerfile.e22 on e21-perf6)
+# 2. Build the full image from scratch (or layer Dockerfile.e23 on e22-perf7)
 docker pull vllm/vllm-openai:deepseekv41-flash-0909@sha256:d84a123255b822fc22508635218000187221794f59c0694c33b0650d1e377d58
-docker build -f docker/Dockerfile -t dsv41-flash-exl3-sm121:e22-perf7 docker
-# Layered upgrade from e21-perf6:
-# docker build -f docker/Dockerfile.e22 -t dsv41-flash-exl3-sm121:e22-perf7 docker
+docker build -f docker/Dockerfile -t dsv41-flash-exl3-sm121:e23-1214 docker
+# Layered upgrade from e22-perf7:
+# docker build -f docker/Dockerfile.e23 -t dsv41-flash-exl3-sm121:e23-1214 docker
 ```
 
 Quality and API parity gates:
 
 ```bash
 # Full quality eval against vLLM directly (port 8001)
-python3 tests/quality_eval.py --full --url http://127.0.0.1:8001 --out /tmp/q.json \
-  --baseline results/2026-10-18-1017/quality-baseline/full.json
+python3 tests/quality_eval.py --full --url http://127.0.0.1:8001 --out /tmp/q.json
 
 # DeepSeek API parity suite against gateway (port 8000)
-python3 tests/quality_eval.py --api --baseline results/2026-10-22-1017-api-parity/APIG/api.json
+python3 tests/quality_eval.py --api
 
 # Isolated prefill/decode micro-bench
 benches/micro.sh --contexts 4096 16384 65536 --runs 2
@@ -200,19 +199,19 @@ benches/micro.sh --contexts 4096 16384 65536 --runs 2
 </details>
 
 <details>
-<summary>How the 2.70 bpw pack was made & how to rebuild it</summary>
+<summary>How the 2.780 bpw pack was made & how to rebuild it</summary>
 
-Only the routed experts (40 layers × 384) are re-encoded from source MXFP4 to mixed-K EXL3 MCG trellis (`K ∈ {2, 3, 4}`, mean `2.70 bpw`, `tools/calib/alloc/expert_bits_2.70.json`) using ExLlamaV3 1.5.1 with real activation Hessians (`410,542` tokens). Dense/attention/shared/indexer weights stay source MXFP8, `lm_head` is MXFP8, DSpark drafter weights stay source MXFP4, and Engram tables stay FP8 on NVMe.
+Only the routed experts (40 layers x 384) are re-encoded from source MXFP4 to per-expert mixed-K EXL3 MCG trellis (`K in {2, 3, 4}`, mean `2.779991 bpw`) using ExLlamaV3 `v1.7.4` (`scaled_hessian=True`, `sigma_reg=0.010`) with 2-stage on-manifold activation Hessians (`534,456` calibration tokens). Dense/attention/shared/indexer weights stay source MXFP8, `head.weight` (`lm_head`) stays source BF16 on disk (with online MXFP8 toggle `DSV41_LMHEAD_MXFP8=1`), DSpark drafter weights stay source MXFP4, and Engram tables stay FP8 on NVMe.
 
-Served KL against the native unquantized 1017 model (`tools/served_kl.py`, 72 held-out rows / 92,818 tokens): **0.025 nats/token** overall (`95.3%` top-1 agreement; Code `0.008`, Tool calls `0.009`, Math `0.010`, Chat `0.022`).
+Served KL against the native unquantized 1214 model (`tools/served_kl.py`, `102,503` tokens): **0.018067 nats/token** overall (`95.98%` top-1 agreement; Math `0.00611`, Code `0.00698`, Tool calls `0.00586`, Structured `0.00136`).
 
-To rebuild the pack from scratch (~14 h on 2× Spark using `docker/Dockerfile.quant151`):
+To rebuild the pack from scratch (2x Spark using `quant174`):
 
 ```bash
 python3 tools/download_official.py
 python3 tools/calib/data/build.py --out <data dir>/calib
-python3 tools/build_pack_1214.py plan --alloc tools/calib/alloc/expert_bits_2.70.json --hessian-mode real
-python3 tools/phase_c.py split --alloc tools/calib/alloc/expert_bits_2.70.json
+python3 tools/build_pack_1214.py plan --alloc <alloc_expert_2.780.json> --hessian-mode real
+python3 tools/phase_c.py split --alloc <alloc_expert_2.780.json>
 # Run phase_c.py run on spark1 and spark2, then assemble:
 python3 tools/build_pack_1214.py assemble --node spark1 --out <out dir> \
   --src ~/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/8108c1f477ea07125394e8be834696f6f9b13cfe

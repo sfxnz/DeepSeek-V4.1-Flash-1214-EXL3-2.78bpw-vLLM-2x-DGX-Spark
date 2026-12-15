@@ -1,6 +1,6 @@
 ---
 license: mit
-base_model: deepseek-ai/DeepSeek-V4.1-Flash-1017
+base_model: deepseek-ai/DeepSeek-V4.1-Flash-1214
 base_model_relation: quantized
 library_name: vllm
 tags:
@@ -10,70 +10,55 @@ tags:
 pipeline_tag: image-text-to-text
 ---
 
-# DeepSeek-V4.1-Flash-1017 EXL3 2.7 bpw MCG (mixed K)
+# DeepSeek-V4.1-Flash-1214 EXL3 2.780 bpw MCG (per-expert mixed-K)
 
-EXL3 pack of [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017). Only the routed experts are re-encoded: EXL3 MCG trellis with an integer K in {2, 3, 4} per layer and projection group, exactly 2.70 bpw on average, encoded with real activation Hessians. K follows the measured sensitivity of the official 1017 model. The lm_head is MXFP8. The DSpark/MTP drafter experts and every other tensor keep the source dtypes. Engram tables stay on NVMe at serve time.
+EXL3 pack of [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) @ `8108c1f477ea07125394e8be34696f6f9b13cfe`. Only the routed MoE experts (backbone layers 0-39, 384 experts/layer) are re-encoded: EXL3 MCG (`cb=1`) trellis with per-expert integer `K in {2, 3, 4}` for `[K_gu(L,e), K_d(L,e)]`, averaging `2.779991 bpw` (`routed_bpw=2.780`), encoded with ExLlamaV3 `v1.7.4` (`scaled_hessian=True`, `sigma_reg=0.010`) using 2-stage on-manifold activation Hessians (Stage 2 layers 20-39 captured through Stage 1 quantized layers 0-19) on 534,456 calibration tokens. Source BF16 `head.weight` (`lm_head`) is preserved on disk (served as online-quantized MXFP8 by default via `DSV41_LMHEAD_MXFP8=1`, or lossless BF16 via `DSV41_LMHEAD_MXFP8=0`). DSpark/MTP drafter experts and all non-routed tensors keep their source MXFP8/MXFP4/BF16 dtypes, and Engram tables stay on NVMe at serve time.
 
-This pack exists so 2× NVIDIA DGX Spark (GB10) can serve the model at tensor-parallel 2. Native MXFP4/MXFP8 is about 510 GB and does not fit 2× Spark UMA.
+This pack exists so 2x NVIDIA DGX Spark (GB10) can serve DeepSeek-V4.1-Flash-1214 at tensor-parallel 2 with over 2.27M lossless FP8 KV cache tokens. Native MXFP4/MXFP8 is ~510.3 GB and does not fit 2x Spark UMA.
 
 ## Download
 
 ```bash
-hf download sfxnz/DeepSeek-V4.1-Flash-1017-EXL3 --revision 2.7bpw-mcg-hq
+hf download sfxnz/DeepSeek-V4.1-Flash-1214-EXL3
 ```
 
-The two Engram shards are about 95 GiB each. Keep Hugging Face xet enabled. Do not set `HF_HUB_DISABLE_XET`.
+The two Engram shards are ~95 GiB each. Keep Hugging Face xet enabled (`HF_XET_HIGH_PERFORMANCE=1`); do not set `HF_HUB_DISABLE_XET`.
 
 ## Serve
 
-The 2× DGX Spark recipe is [sfxnz/DeepSeek-V4.1-Flash-1017-EXL3-2.7bpw-vLLM-2x-DGX-Spark](https://github.com/sfxnz/DeepSeek-V4.1-Flash-1017-EXL3-2.7bpw-vLLM-2x-DGX-Spark). Clone it, download this revision on both nodes, build the image `dsv41-flash-exl3-sm121:e16-rows` on both nodes, then run `./run.sh` (and `./stop.sh` when done). Stock vLLM and ExLlamaV3 wheels do not load this model, and the earlier `canonical-e14` image cannot load mixed K. Each node needs about 450 GB free disk (pack plus image).
+The 2x DGX Spark recipe is [sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark](https://github.com/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark). Clone it, then run `./run.sh` on the head node (`spark1`; `./stop.sh` stops both nodes). `run.sh` builds the `dsv41-flash-exl3-sm121:e23-1214` image (`docker/Dockerfile`), downloads this pack on both nodes, and launches TP=2 vLLM + the DeepSeek API gateway. Stock vLLM and ExLlamaV3 wheels do not load per-expert mixed-K EXL3 packs. Each node needs ~450 GB free disk.
 
-## Results
+## Results (2x DGX Spark, `e23-1214`)
 
-Measured on 2× DGX Spark at the recipe's perf2 defaults (four sessions at a 500,000-token window, KV pool 3.875 GiB = 1,471,832 tokens with packed KV groups, DSpark verify k=5 at 1-2 sessions and k=3 at 3-4 with adaptive verify), boot FINAL, 2026-10-20, a plain `./run.sh` from the recipe's perf2 tip. The right column is the 2026-10-18 release defaults (DSpark k=3, `MAX_NUM_SEQS=2`, 1,048,576-token window), boot D1, kept as history. Evidence: the recipe's `results/2026-10-19-1017-perf2/FINAL/` and `results/2026-10-18-1017/`.
+Measured on `e23-1214` (`9d043e7`, `AUDIT=strict WARMUP=1 SKIP_DOWNLOAD=1 ./run.sh`, steady `2,177-2,184 MHz` host GPU clock lock, `KV_CACHE_MEMORY=6442450944` = `6.0 GiB`, `DSV41_LMHEAD_MXFP8=1`, `DSV41_VISION_RANK0_ONLY=0`):
 
-| Cell | perf2 defaults (FINAL) | release defaults (D1, history) |
-|---|---|---|
-| L.A.I.L prose c=1 (512 tokens, t=0.2) | 40.5 tok/s | 39.6 tok/s |
-| Greedy prose c=1 / structured c=1 (200 tokens, `ignore_eos`; the prose prompt stops naturally at 83) | 51.3 / 103.6 tok/s | 49.6 / 77.0 tok/s |
-| c=2 aggregate, prose / structured | 74.6 / 183.4 tok/s | 75.8 / 140.3 tok/s |
-| c=4 aggregate, four distinct prompts, prose / structured | 96.4 / 201.1 tok/s | - |
-| Prefill, novel text, 4k / 16k / 64k | 1,830 / 2,236 / 2,932 tok/s | 795 / 755 / 733 tok/s |
-| Teacher-forced NLL, 40 passages | 0.1458 nats/token | 0.1445 nats/token |
-| GSM8K-100 thinking off / GSM8K-40 thinking on | 98/100 / 38/40 | 97/100 / 39/40 |
-| MMLU 4×57 | 211/228 (92.5%) | 208/228 (91.2%) |
-| Tool calls | 22/22 exact args, 8/8 no-call | 22/22 exact args, 8/8 no-call |
-| Needle 8k / 32k / 128k × 3 depths | 9/9 | 9/9 |
-| Long needles, 3 depths each | 256k 3/3, 500k 3/3 | 256k 3/3, 1M 3/3 |
-| Served KL vs native unquantized 1017 (72 rows, 92,818 tokens) | 0.0253 nats/token, ΔNLL +0.58%, top-1 95.2% (encyclopedic worst: 0.112, 87.5%) | 0.025 nats/token, ΔNLL +0.63%, top-1 95.3% (encyclopedic worst: 0.114, 88.1%) |
-| Soak | 4 sessions of ~447K tokens resident, 0 preemptions, KV usage peak 0.876 | 60-minute c=2 mixed checked traffic: 4,296 requests, 0 errors, 4,295 correct |
-
-GSM8K-40 with thinking on scored 38/40 against the baseline's 39/40: inside the quality gate's Wilson bound, one problem below the baseline.
-
-The recipe's README has the full table, the memory notes and the quality baseline.
-
-## Pack
-
-| Field | Value |
+| Metric | `e23-1214` (2.780 bpw per-expert MCG) |
 |---|---|
-| Source | `deepseek-ai/DeepSeek-V4.1-Flash-1017` commit `1bae0e1088993b9b82de08f59de5be5a34e42170` |
-| Revision | `2.7bpw-mcg-hq` |
-| Quant | `quant_method=exl3`, codebook MCG. Routed experts (40 layers × 384, source MXFP4) at 2.70 bpw, K per layer and group in `quantization_config.expert_bits` = `{"<layer>": [K_gu, K_d]}` (GU = w1+w3, D = w2; layer bpw = (2·K_gu + K_d)/3) |
-| Allocation | Layers 0-6 2/2; 7-9 2/3; 10 3/3; 11 2/3; 12 3/3; 13 2/3; 14-15 3/3; 16 2/3; 17-18 3/3; 19 3/4; 20-33 3/3; 34 2/3; 35 3/3; 36 2/3; 37-39 3/3 |
-| Encoder | ExLlamaV3 1.5.1 tail-biting Viterbi + scale refit with real activation Hessians (`dsv41-hessian-v1`) |
-| Non-routed | Dense, attention, shared-expert and indexer weights: source MXFP8. lm_head: MXFP8 (source shard 43 converted). Embeddings and vision: source BF16. DSpark/MTP drafter experts: source MXFP4, never quantized. Engram tables: source FP8 (shards 47-48) |
-| Shards | `model-00001-of-00048.safetensors` through `model-00048-of-00048.safetensors`, plus sidecars |
-| Size on disk | 405.1 GB (377.2 GiB) |
-| Model memory | 97.73 GiB per TP=2 rank |
+| **C1 Prose Decode** (L.A.I.L 512 tok / greedy prose / prose_long) | **42.74 / 49.28 / 41.63 tok/s** (56.9 / 52.6 ms/step) |
+| **C1 Code / Structured** (`bench_decode.py`) | **67.19 / 122.84 tok/s** |
+| **C4 Aggregate** (4 distinct streams: prose / prose_long / code / structured) | **100.41 / 92.80 / 135.60 / 288.71 tok/s** (peaks 113.17 / 177.02) |
+| **Cold Prefill** (`WARMUP=1`, `pp_novel`, 4K / 16K / 64K) | **2,711.1 / 3,721.0 / 4,272.8 tok/s** (64K peak **4,407.1 tok/s**) |
+| **Short-Prompt Cold TTFT** (`:8000` gateway / `:8001` vLLM) | **80.1 ms / 83.5 ms** |
+| **KV Cache Capacity** (500K window, batch 8192) | **2,278,965 tokens** (`6.0 GiB` lossless FP8, `4.56x` @ 500K; `4x256K` soak PASS in `305.6 s`, `0 B` `spark2` swap, `MemAvailable` `4.6 / 4.8 GiB`) |
+| **Cold Startup** (`DROP_HOST_CACHES=1`) | **95.5 s** (`WARMUP=0`) / **100.1 s** (`WARMUP=1`; `20/20` O_DIRECT+RoCE co-load) |
+| **Quality & Smoke** | **9/9 smoke OK**, `--api` **PASS** (`0` violations), **MMLU 94.74%**, **GSM8K 97%**, **tools 24/24** (incl. parallel), **needle 9/9**, **vision Red** |
+| **Served KL vs native 1214** (`n=102,503`) | **0.018067 nats/token**, `dnll=+0.003078`, `top1=0.9598` (math `0.00611`, code `0.00698`, tool `0.00586`, struct `0.00136`) |
 
-Model weights are MIT from DeepSeek. `vllm-exl3` is AGPL-3.0. The recipe image clones it at build.
+### AIPerf SLO Curves (`512 -> 256`, 20 requests, `:8000` gateway)
 
-## How it was made
+| Concurrency | TTFT p50 / p95 / p99 | ITL p50 / p95 | Output Throughput | Request Rate |
+|---:|---|---|---:|---:|
+| **c=1** | 530.7 ms / 559.9 ms / 561.7 ms | 24.2 ms / 27.1 ms | 39.2 tok/s | 0.15 req/s |
+| **c=4** | 696.2 ms / 1515.5 ms / 1515.6 ms | 48.3 ms / 59.9 ms | 71.6 tok/s | 0.31 req/s |
+| **c=8** | 14152.5 ms / 16822.6 ms / 17717.8 ms | 50.7 ms / 66.1 ms | 71.1 tok/s | 0.30 req/s |
 
-The allocation comes from a native (unquantized) layer-streaming harness of the official 1017 model, in lockstep with the official `model.py` (NLL 0.64707 vs 0.64705). Per projection group it measured the KL from injected noise on a held-out panel of 8 domains (including images, tools, code, math and multilingual), with the noise calibrated to the real per-K error of real-Hessian encodes. An exact dynamic program chose K under the 2.70 bpw budget from an ensemble of 6 estimators (regret ≤ 2.6%; ≤ 4.6% under ±14% calibration jitter); two panels agree (Spearman 0.94).
+## Pack Layout
 
-Validated with every group perturbed at once (2 seeds), KL_eq was 0.050 / 0.049 for this allocation, 0.066 / 0.061 for a code-optimised one, 0.088 / 0.087 for uniform 3/2 (2.67 bpw) and 0.137 / 0.135 for uniform 2/2 (2.0 bpw).
+- `quantization_config.quant_method`: `"exl3"`, `codebook`: `"mcg"`, `routed_bpw`: `2.779991`, `expert_bits_per_expert`: `{"0": {"gu": [384 ints in {2,3,4}], "d": [384 ints in {2,3,4}]}, ..., "39": ...}`.
+- `head.weight`: source BF16 preserved on disk (served as online MXFP8 by default, or BF16 with `DSV41_LMHEAD_MXFP8=0`).
+- `config.json`, `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`, `encoding/`: copied from `deepseek-ai/DeepSeek-V4.1-Flash-1214` @ `8108c1f477ea07125394e8be34696f6f9b13cfe`.
 
-The Hessians were captured from the native 1017 stream on 410,542 calibration tokens (218 sequences of chat, code, math, tools, multilingual and images, disjoint from the panel): per expert, routed-weight-weighted over that expert's tokens and mixed with an all-token prior for cold experts. The encode took 13.9 h and 14.3 h on two Sparks in parallel. All 41 per-unit gates passed with no fallback. Mean relative weight error is 0.32-0.34 at K=2, 0.160-0.172 at K=3 and 0.087 at K=4 (down projection); the lm_head MXFP8 relative error is 0.027.
+## License & Attribution
 
-The recipe ships the tools to rebuild it: `tools/calib/` (Hessian capture and sensitivity allocation) and `tools/build_pack_1017.py` (`plan`, `run --alloc --hessian-mode real`, `assemble`), driven per node by `tools/phase_c.py`.
+- Model weights & pack: **MIT License** (source `deepseek-ai/DeepSeek-V4.1-Flash-1214` Copyright (c) DeepSeek; EXL3 quantization via `turboderp-org/exllamav3` v1.7.4 MIT).
+- Serving stack: **Apache-2.0** (`vllm-project/vllm`) + **AGPL-3.0-only** (`vcruz305/vllm-exl3` plugin and `p2b` kernels, patched in the recipe's `docker/patch/`; AGPL-3.0 source disclosure obligations apply when serving patched `vllm-exl3` over a network).

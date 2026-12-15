@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# DeepSeek-V4.1-Flash-1017 EXL3 (2.70 bpw mixed K) on 2x DGX Spark (GB10) - vLLM TP=2
+# DeepSeek-V4.1-Flash-1214 EXL3 (2.780 bpw per-expert mixed K) on 2x DGX Spark (GB10) - vLLM TP=2
 set -euo pipefail
 
 # BEGIN generated from recipe.yaml - edit recipe.yaml and run kit/render.py
@@ -623,7 +623,11 @@ ensure_image() {
   log "Ensuring image $IMAGE"
   if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     if [[ "${AUTO_BUILD_IMAGE:-1}" == "1" && "${ROLE:-}" != "worker" && -f "$SCRIPT_DIR/docker/Dockerfile" ]]; then
-      if [[ "$IMAGE" == "dsv41-flash-exl3-sm121:e22-perf7" && -f "$SCRIPT_DIR/docker/Dockerfile.e22" ]] \
+      if [[ "$IMAGE" == "dsv41-flash-exl3-sm121:e23-1214" && -f "$SCRIPT_DIR/docker/Dockerfile.e23" ]] \
+        && docker image inspect "dsv41-flash-exl3-sm121:e22-perf7" >/dev/null 2>&1; then
+        log "Building $IMAGE (layered on e22-perf7 via docker/Dockerfile.e23)"
+        docker build --memory 24g --memory-swap 24g -f "$SCRIPT_DIR/docker/Dockerfile.e23" -t "$IMAGE" "$SCRIPT_DIR/docker"
+      elif [[ "$IMAGE" == "dsv41-flash-exl3-sm121:e22-perf7" && -f "$SCRIPT_DIR/docker/Dockerfile.e22" ]] \
         && docker image inspect "dsv41-flash-exl3-sm121:e21-perf6" >/dev/null 2>&1; then
         log "Building $IMAGE (layered on e21-perf6 via docker/Dockerfile.e22)"
         docker build --memory 24g --memory-swap 24g -f "$SCRIPT_DIR/docker/Dockerfile.e22" -t "$IMAGE" "$SCRIPT_DIR/docker"

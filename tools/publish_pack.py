@@ -19,8 +19,8 @@ os.environ.pop("HF_HUB_DISABLE_XET", None)
 os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
 
 REPO = "sfxnz/DeepSeek-V4.1-Flash-1214-EXL3"
-REVISION = "2.7bpw-mcg-hq"  # tools/pack_meta.py SERVE_REVISION
-DEFAULT_SRC = Path.home() / ".cache/huggingface/hub/models--sfxnz--DeepSeek-V4.1-Flash-1214-EXL3/snapshots/2.7bpw-mcg-hq"
+REVISION = "main"  # tools/pack_meta.py SERVE_REVISION
+DEFAULT_SRC = Path.home() / ".cache/huggingface/hub/models--sfxnz--DeepSeek-V4.1-Flash-1214-EXL3/snapshots/main"
 ROOT = Path(__file__).resolve().parents[1]
 CARD = ROOT / "model-card.md"
 
@@ -29,6 +29,9 @@ ALLOW = [
     "config.json",
     "tokenizer.json",
     "tokenizer_config.json",
+    "chat_template.jinja",
+    "encoding/*",
+    "build-1214-manifest.json",
     "model.safetensors.index.json",
     "model-*-of-00048.safetensors",
     "LICENSE",
