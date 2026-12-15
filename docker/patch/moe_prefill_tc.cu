@@ -9,6 +9,7 @@
 #include <unordered_map>
 
 #include "moe_prefill_tc.cuh"
+#include "moe_prefill_tc_rmix_buckets.cuh"
 
 namespace {
 
@@ -368,12 +369,92 @@ void moe_prefill_tc_fp8(at::Tensor x, at::Tensor out, at::Tensor token_sorted, a
     check_cuda(cudaPeekAtLastError(), "down fp8 launch");
 }
 
+// Per-expert mixed-K FP8 prefill path using 3-way worklist_kernel_rmix + stock gu_kernel_fp8<K>/dn_kernel_fp8<K>.
+void moe_prefill_tc_fp8_rmix(
+    at::Tensor x, at::Tensor out, at::Tensor token_sorted, at::Tensor weight_sorted,
+    at::Tensor counts, at::Tensor gate_t, at::Tensor gate_suh, at::Tensor gate_svh,
+    at::Tensor up_t, at::Tensor up_suh, at::Tensor up_svh, at::Tensor down_t,
+    at::Tensor down_suh, at::Tensor down_svh, at::Tensor k_gu_arr, at::Tensor k_d_arr,
+    at::Tensor a2, at::Tensor a2_scale, at::Tensor items1, at::Tensor items2, at::Tensor ctrl,
+    double limit, int64_t fp8_mode)
+{
+    const at::cuda::OptionalCUDAGuard guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    TORCH_CHECK(fp8_mode == 1, "moe_prefill_tc_fp8_rmix: fp8_mode=1 only");
+    const int hidden = (int) x.size(1);
+    const int inter = (int) a2.size(1);
+    const int n_exp = (int) counts.size(0) - 1;
+    const int64_t slots = token_sorted.numel();
+    const int64_t stride1 = 4 * ((slots + kMt1Fp8 - 1) / kMt1Fp8 + n_exp);
+    const int64_t stride2 = 4 * ((slots + kMt2Fp8 - 1) / kMt2Fp8 + n_exp);
+    TORCH_CHECK(items1.numel() >= 3 * stride1 && items2.numel() >= 3 * stride2 && ctrl.numel() >= 12,
+                "moe_prefill_tc_fp8_rmix: worklist buffers too small");
+
+    Tables tb;
+    tb.gate_trellis = ptr_table<uint16_t>(gate_t);
+    tb.gate_suh = ptr_table<half>(gate_suh);
+    tb.gate_svh = ptr_table<half>(gate_svh);
+    tb.up_trellis = ptr_table<uint16_t>(up_t);
+    tb.up_suh = ptr_table<half>(up_suh);
+    tb.up_svh = ptr_table<half>(up_svh);
+    tb.down_trellis = ptr_table<uint16_t>(down_t);
+    tb.down_suh = ptr_table<half>(down_suh);
+    tb.down_svh = ptr_table<half>(down_svh);
+
+    int4* it1 = reinterpret_cast<int4*>(items1.data_ptr());
+    int4* it2 = reinterpret_cast<int4*>(items2.data_ptr());
+    int* cptr = ctrl.data_ptr<int>();
+    dsv41_tc_rmix::worklist_kernel_rmix<<<1, 1024, 0, stream>>>(
+        counts.data_ptr<int64_t>(), k_gu_arr.data_ptr<uint8_t>(), k_d_arr.data_ptr<uint8_t>(), n_exp,
+        it1, it1 + (stride1 / 4), it1 + 2 * (stride1 / 4),
+        it2, it2 + (stride2 / 4), it2 + 2 * (stride2 / 4), cptr);
+    check_cuda(cudaPeekAtLastError(), "worklist_rmix launch");
+
+    const int device = x.get_device();
+    const int* tok = token_sorted.data_ptr<int>();
+    const half* wp = reinterpret_cast<const half*>(weight_sorted.data_ptr());
+    void* a2p = a2.data_ptr();
+    float* a2s = a2_scale.data_ptr<float>();
+    const uint8_t* a2u = reinterpret_cast<const uint8_t*>(a2p);
+    void* op = out.data_ptr();
+    const void* xp = x.data_ptr();
+    const float lim = limit > 0.0 ? (float) limit : 0.0f;
+    const bool bf16 = x.scalar_type() == at::kBFloat16;
+    const bool bf16_out = out.scalar_type() == at::kBFloat16;
+
+    auto run_gu = [&](auto k_tag, int b) {
+        constexpr int K = decltype(k_tag)::value;
+        int4* ib = it1 + b * (stride1 / 4);
+        int* cb = cptr + b * 4;
+        if (bf16) launch_gu_fp8<K, true, true>(device, stream, xp, hidden, inter, (int) slots, tb, tok, ib, cb, a2p, a2s, lim);
+        else launch_gu_fp8<K, false, true>(device, stream, xp, hidden, inter, (int) slots, tb, tok, ib, cb, a2p, a2s, lim);
+    };
+    run_gu(std::integral_constant<int, 2>{}, 0);
+    run_gu(std::integral_constant<int, 3>{}, 1);
+    run_gu(std::integral_constant<int, 4>{}, 2);
+    check_cuda(cudaPeekAtLastError(), "gu_fp8_rmix launch");
+
+    auto run_dn = [&](auto k_tag, int b) {
+        constexpr int K = decltype(k_tag)::value;
+        int4* ib = it2 + b * (stride2 / 4);
+        int* cb = cptr + b * 4;
+        if (bf16_out) launch_dn_fp8<K, true>(device, stream, hidden, inter, (int) slots, tb, tok, wp, ib, cb, a2u, a2s, op);
+        else launch_dn_fp8<K, false>(device, stream, hidden, inter, (int) slots, tb, tok, wp, ib, cb, a2u, a2s, op);
+    };
+    run_dn(std::integral_constant<int, 2>{}, 0);
+    run_dn(std::integral_constant<int, 3>{}, 1);
+    run_dn(std::integral_constant<int, 4>{}, 2);
+    check_cuda(cudaPeekAtLastError(), "dn_fp8_rmix launch");
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
     m.def("moe_prefill_tc", &moe_prefill_tc,
           "routed-expert MoE prefill, EXL3 MCG decoded once per (expert, row chunk), mma.sync fp32 accumulate");
     m.def("moe_prefill_tc_fp8", &moe_prefill_tc_fp8,
           "routed-expert MoE prefill on sm_121a FP8 E4M3 m16n8k32 tensor cores (fp8_mode=1 gu+dn, 2 gu-only)");
+    m.def("moe_prefill_tc_fp8_rmix", &moe_prefill_tc_fp8_rmix,
+          "per-expert mixed-K routed-expert MoE prefill on sm_121a FP8 E4M3 tensor cores");
     m.attr("ABI") = 1;
     m.attr("MT1") = kMt1;
     m.attr("MT2") = kMt2;

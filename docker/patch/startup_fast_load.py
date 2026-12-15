@@ -220,8 +220,13 @@ class DirectExl3ChunkScatter:
 
         if shard_id in ("w1", "w3"):
             shard_idx = 0 if shard_id == "w1" else 1
-            dst_byte_off = local_id * slot.strides_bytes[0] + shard_idx * slot.strides_bytes[1]
-            dest_shape = slot.shape[2:]
+            _rmix_offs = getattr(slot.param, "_exl3_rmix_offsets", None)
+            if _rmix_offs is not None and slot.suffix == "trellis":
+                dst_byte_off = int(_rmix_offs[shard_idx][local_id]) * es
+                dest_shape = (s_tuple[0], s_tuple[1] // tp_size, s_tuple[2]) if tp_size > 0 else ()
+            else:
+                dst_byte_off = local_id * slot.strides_bytes[0] + shard_idx * slot.strides_bytes[1]
+                dest_shape = slot.shape[2:]
             if slot.suffix in ("mcg", "mul1"):
                 if es != 4 or nbytes < 4 or dest_shape != ():
                     return None, None, False
@@ -263,8 +268,13 @@ class DirectExl3ChunkScatter:
             else:
                 return None, None, False
         elif shard_id == "w2":
-            dst_byte_off = local_id * slot.strides_bytes[0]
-            dest_shape = slot.shape[1:]
+            _rmix_offs = getattr(slot.param, "_exl3_rmix_offsets", None)
+            if _rmix_offs is not None and slot.suffix == "trellis":
+                dst_byte_off = int(_rmix_offs[0][local_id]) * es
+                dest_shape = (s_tuple[0] // tp_size, s_tuple[1], s_tuple[2]) if tp_size > 0 else ()
+            else:
+                dst_byte_off = local_id * slot.strides_bytes[0]
+                dest_shape = slot.shape[1:]
             if slot.suffix in ("mcg", "mul1"):
                 if es != 4 or nbytes < 4 or dest_shape != ():
                     return None, None, False
@@ -558,14 +568,29 @@ def build_strided_exl3_ptrs(layer: Any, n_exp: int) -> dict[str, Any]:
             raise RuntimeError("w2 base pointer mismatch")
         return idx * step + base
 
+    _is_rmix = bool(getattr(layer, "_exl3_is_rmix", False))
+    if _is_rmix:
+        _lay = layer._exl3_pool_layout
+        _w13_base = int(layer.w13_trellis.data_ptr())
+        _w2_base = int(layer.w2_trellis.data_ptr())
+        _gt = _w13_base + torch.tensor(_lay.w13_gate_word_offsets, dtype=torch.int64, device=device) * 2
+        _ut = _w13_base + torch.tensor(_lay.w13_up_word_offsets, dtype=torch.int64, device=device) * 2
+        _dt = _w2_base + torch.tensor(_lay.w2_word_offsets, dtype=torch.int64, device=device) * 2
+        layer._exl3_k_gu_arr = torch.tensor(layer._exl3_k_gu_list, dtype=torch.uint8, device=device)
+        layer._exl3_k_d_arr = torch.tensor(layer._exl3_k_d_list, dtype=torch.uint8, device=device)
+    else:
+        _gt = _from_w13(layer.w13_trellis, 0)
+        _ut = _from_w13(layer.w13_trellis, 1)
+        _dt = _from_w2(layer.w2_trellis)
+
     ptrs = {
-        "gate_trellis": _from_w13(layer.w13_trellis, 0),
+        "gate_trellis": _gt,
         "gate_suh": _from_w13(layer.w13_suh, 0),
         "gate_svh": _from_w13(layer.w13_svh, 0),
-        "up_trellis": _from_w13(layer.w13_trellis, 1),
+        "up_trellis": _ut,
         "up_suh": _from_w13(layer.w13_suh, 1),
         "up_svh": _from_w13(layer.w13_svh, 1),
-        "down_trellis": _from_w2(layer.w2_trellis),
+        "down_trellis": _dt,
         "down_suh": _from_w2(layer.w2_suh),
         "down_svh": _from_w2(layer.w2_svh),
     }
@@ -989,7 +1014,7 @@ def install_exl3_fast_load() -> str:
         ):
             getattr(layer, pname)._exl3_owner = layer
 
-        n_exp = int(layer.w13_trellis.shape[0])
+        n_exp = len(layer._exl3_k_gu_list) if getattr(layer, "_exl3_is_rmix", False) else int(layer.w13_trellis.shape[0])
         flags = vectorized_codebook_flags(
             layer.w13_mcg,
             layer.w13_mul1,

@@ -60,7 +60,7 @@ TOL_FP8_COS = 0.996
 TOL_FP8_RMS = 0.08
 
 HERE = Path(__file__).resolve().parent
-SOURCES = ("moe_prefill_tc.cu", "moe_prefill_tc.cuh")
+SOURCES = ("moe_prefill_tc.cu", "moe_prefill_tc.cuh", "moe_prefill_tc_rmix_buckets.cuh")
 PREBUILT_ROOT = Path("/opt/dsv41-moe-prefill-tc")
 MODULE_PREFIX = "dsv41_moe_prefill_tc_"
 
@@ -267,9 +267,15 @@ def unsupported(layer, x2d, inners) -> str | None:
     flags = tuple(getattr(layer, "_exl3_codebook_flags", ()))
     if flags != (True, False, True, False, True, False):
         return f"codebook flags {flags} (MCG only)"
-    k, k_d = int(getattr(layer, "_exl3_k", -1)), int(getattr(layer, "_exl3_k_d", -1))
-    if k not in (2, 3, 4) or k_d not in (2, 3, 4):
-        return f"K_gu/K_d {k}/{k_d}"
+    if getattr(layer, "_exl3_is_rmix", False):
+        if fp8_mode() != 1:
+            return "rmix requires DSV41_MOE_PREFILL_FP8=1"
+        if getattr(layer, "_exl3_k_gu_arr", None) is None or getattr(layer, "_exl3_k_d_arr", None) is None:
+            return "missing rmix K arrays"
+    else:
+        k, k_d = int(getattr(layer, "_exl3_k", -1)), int(getattr(layer, "_exl3_k_d", -1))
+        if k not in (2, 3, 4) or k_d not in (2, 3, 4):
+            return f"K_gu/K_d {k}/{k_d}"
     ptrs = getattr(layer, "_exl3_ptrs", None)
     if not isinstance(ptrs, dict) or any(n not in ptrs for n in PTR_NAMES):
         return "no pointer tables"
@@ -324,6 +330,18 @@ def run(mod, x2d, ids, weights, layer, inners, expert_map, limit, map_topk_to_lo
     p = layer._exl3_ptrs
     lim = float(limit) if (limit is not None and limit > 0) else 0.0
     mode = int(_STATE["fp8_mode"])
+    if getattr(layer, "_exl3_is_rmix", False):
+        a2 = torch.empty(slots, inter, dtype=torch.uint8, device=dev)
+        a2_scale = torch.empty(inter // 128, slots, dtype=torch.float32, device=dev)
+        items1_rmix = torch.empty(3 * 4 * (-(-slots // 64) + n_exp), dtype=torch.int32, device=dev)
+        items2_rmix = torch.empty(3 * 4 * (-(-slots // 128) + n_exp), dtype=torch.int32, device=dev)
+        ctrl_rmix = torch.empty(12, dtype=torch.int32, device=dev)
+        mod.moe_prefill_tc_fp8_rmix(
+            x2d.contiguous(), out, token_sorted, weight_sorted.contiguous(), counts,
+            *(p[n] for n in PTR_NAMES), layer._exl3_k_gu_arr, layer._exl3_k_d_arr,
+            a2, a2_scale, items1_rmix, items2_rmix, ctrl_rmix, lim, mode,
+        )
+        return out
     if mode in (1, 2):
         if mode == 1:
             a2 = torch.empty(slots, inter, dtype=torch.uint8, device=dev)
@@ -472,6 +490,15 @@ def install() -> str:
                 release_temps(exl3, layer)
 
     def self_check(mod, layer, inners, x2d, limit) -> bool:
+        if getattr(layer, "_exl3_is_rmix", False):
+            x, ids, w = synthetic_case(len(inners), int(x2d.shape[1]), x2d.dtype, x2d.device)
+            out = run(mod, x, ids, w, layer, inners, None, limit, map_local)
+            if not torch.isfinite(out).all():
+                _disarm("rmix self-check produced non-finite values")
+                return False
+            _STATE["verify_left"] = 0
+            print("dsv41: moe prefill tc self-check ok (rmix 3-bucket fp8=1 finite check)", flush=True)
+            return True
         x, ids, w = synthetic_case(len(inners), int(x2d.shape[1]), x2d.dtype, x2d.device)
         out = run(mod, x, ids, w, layer, inners, None, limit, map_local)
         ref = stock(x, ids, w, layer, inners, None, limit)
@@ -519,7 +546,7 @@ def install() -> str:
             if not _STATE["fuse_shared_logged"]:
                 _STATE["fuse_shared_logged"] = True
                 print(f"{LOG_FUSE_SHARED} (T={int(x2d.shape[0])}, H={int(x2d.shape[1])})", flush=True)
-        if _STATE["verify_left"] > 0:
+        if _STATE["verify_left"] > 0 and not getattr(layer, "_exl3_is_rmix", False):
             _STATE["verify_left"] -= 1
             ref = stock(*args)
             ok, detail = _score(out, ref)

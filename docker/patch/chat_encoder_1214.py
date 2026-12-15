@@ -671,6 +671,25 @@ def patch_encoding_source(src: str) -> str:
     """vllm/tokenizers/deepseek_v41_encoding.py -> 1214 parity. Idempotent."""
     if MARK in src:
         return src
+    if "dsv41-chat-encoder-1017" in src:
+        # Reverse 1017-only markers when layered on top of e22-perf7
+        from chat_encoder_1017 import (
+            ENC_TOOL_OLD as _T1017_OLD, ENC_TOOL_NEW as _T1017_NEW,
+            ENC_USER_OLD as _U1017_OLD, ENC_USER_NEW as _U1017_NEW,
+            ENC_LAST_USER_OLD as _L1017_OLD, ENC_LAST_USER_NEW as _L1017_NEW,
+            ENC_ENCODE_OLD as _E1017_OLD, ENC_ENCODE_NEW as _E1017_NEW,
+            ENC_EFFORT_OLD as _F1017_OLD, ENC_EFFORT_NEW as _F1017_NEW,
+            ENC_VALIDATE_NEW as _V1017_NEW,
+        )
+        for o, n in (
+            (_V1017_NEW, ""),
+            (_F1017_NEW, _F1017_OLD),
+            (_E1017_NEW, _E1017_OLD),
+            (_L1017_NEW, _L1017_OLD),
+            (_U1017_NEW, _U1017_OLD),
+            (_T1017_NEW, _T1017_OLD),
+        ):
+            src = src.replace(o, n, 1)
     src = _sub(src, ENC_IMPORTS_OLD, ENC_IMPORTS_NEW, "encoding imports")
     src = _sub(src, ENC_TOKENS_OLD, ENC_TOKENS_NEW, "special tokens and _Prompt")
     src = _sub(src, ENC_TOOL_OLD, ENC_TOOL_NEW, "merge_tool_messages tool content")
@@ -690,6 +709,18 @@ def patch_tokenizer_source(src: str) -> str:
     """vllm/tokenizers/deepseek_v41.py -> validate request text and span-tokenize. Idempotent."""
     if MARK in src:
         return src
+    if "dsv41-chat-encoder-1017" in src:
+        from chat_encoder_1017 import (
+            TOK_IMPORT_OLD as _TI1017_OLD, TOK_IMPORT_NEW as _TI1017_NEW,
+            TOK_NORMALIZE_OLD as _TN1017_OLD, TOK_NORMALIZE_NEW as _TN1017_NEW,
+            TOK_EFFORT_MSG_OLD as _TE1017_OLD, TOK_EFFORT_MSG_NEW as _TE1017_NEW,
+        )
+        for o, n in (
+            (_TE1017_NEW, _TE1017_OLD),
+            (_TN1017_NEW, _TN1017_OLD),
+            (_TI1017_NEW, _TI1017_OLD),
+        ):
+            src = src.replace(o, n, 1)
     src = _sub(src, TOK_IMPORT_OLD, TOK_IMPORT_NEW, "encoder import")
     src = _sub(src, TOK_NORMALIZE_OLD, TOK_NORMALIZE_NEW, "_normalize_messages validation")
     src = _sub(src, TOK_EFFORT_MSG_OLD, TOK_EFFORT_MSG_NEW, "effort error message")

@@ -299,3 +299,336 @@ def compute_pool_layout(
         w13_total_words=w13_cursor,
         w2_total_words=w2_cursor,
     )
+
+
+# -----------------------------------------------------------------------------
+# vllm-exl3 build-time patcher (csrc/p2b_moe.cu, csrc/bindings.cpp, exl3.py)
+# -----------------------------------------------------------------------------
+
+MARK_RMIX = "// --- widen_p2b_rmix"
+
+CUDA_RMIX_WIDE_SUBS = (
+    ("void p2b_coop_df_kernel_rmix(", "void p2b_coop_dfw_kernel_rmix("),
+    ("p2b_df_chunk_smem_k<3>()", "p2b_dfw_chunk_smem<3>()"),
+    ("p2b_df_build_k<3>(ids, m * experts)", "p2b_dfw_build<3>(ids, m * experts)"),
+    ("p2b_df_sort_smem_k<3>()", "p2b_dfw_sort_smem<3>()"),
+    ("p2b_df_red_k<3>()", "p2b_dfw_red<3>()"),
+    ("p2b_df_ctl_words(inter)", "p2b_dfw_ctl_words(inter)"),
+    ("P2B_DF_ACT", "P2B_DFW_ACT"),
+    ("P2B_SORT_CAP", "P2B_WIDE_CAP"),
+)
+
+CUDA_RMIX_HOST = r'''
+at::Tensor p2b_fused_moe_rmix(
+    const at::Tensor& x,
+    at::Tensor out,
+    const at::Tensor& gt,
+    const at::Tensor& gu,
+    const at::Tensor& gv,
+    const at::Tensor& ut,
+    const at::Tensor& uu,
+    const at::Tensor& uv,
+    const at::Tensor& dt,
+    const at::Tensor& du,
+    const at::Tensor& dv,
+    const at::Tensor& k_gu_arr,
+    const at::Tensor& k_d_arr,
+    const at::Tensor& ids,
+    const at::Tensor& rw,
+    int64_t intermediate,
+    double clamp_limit)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int m = (int) x.size(0);
+    const int hidden = (int) x.size(1);
+    const int e = (int) ids.size(1);
+    const int inter = (int) intermediate;
+    const float swiglu_limit = (float) clamp_limit;
+    TORCH_CHECK(p2b_coop_mode() == 2, "p2b_fused_moe_rmix requires DSV41_P2B_COOP=2");
+    TORCH_CHECK(m * e <= P2B_WIDE_CAP, "p2b_fused_moe_rmix: m * top_k exceeds P2B_WIDE_CAP");
+
+    auto gate = at::empty({e, m, inter}, x.options());
+    auto up = at::empty({e, m, inter}, x.options());
+    auto down = at::empty({e, m, hidden}, x.options());
+    auto had_gate = at::empty({e, m, hidden}, x.options());
+    auto had_up = at::empty({e, m, hidden}, x.options());
+    auto had_down = at::empty({e, m, inter}, x.options());
+    auto accum = at::empty({m, hidden}, x.options().dtype(at::kFloat));
+
+    const bool use_wide = p2b_dfw_rows_ok(m, e, hidden, inter);
+    void* kernel = use_wide ? (void*) p2b_coop_dfw_kernel_rmix<1>
+                            : (void*) p2b_coop_df_kernel_rmix<1>;
+
+    int device = 0;
+    cudaGetDevice(&device);
+    int sms = 0;
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
+    int resident = 0;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, kernel, 256, 0);
+    const int grid = max(1, resident * sms);
+
+    const void* xp = x.data_ptr();
+    const void* gtp = gt.data_ptr();
+    const void* gup = gu.data_ptr();
+    const void* gvp = gv.data_ptr();
+    const void* utp = ut.data_ptr();
+    const void* uup = uu.data_ptr();
+    const void* uvp = uv.data_ptr();
+    const void* dtp = dt.data_ptr();
+    const void* dup = du.data_ptr();
+    const void* dvp = dv.data_ptr();
+    const void* kgu = k_gu_arr.data_ptr();
+    const void* kd = k_d_arr.data_ptr();
+    const void* idp = ids.data_ptr();
+    const void* rwp = rw.data_ptr();
+    void* gp = gate.data_ptr();
+    void* up_p = up.data_ptr();
+    void* dp = down.data_ptr();
+    void* op = out.data_ptr();
+    void* hgp = had_gate.data_ptr();
+    void* hup = had_up.data_ptr();
+    void* hdp = had_down.data_ptr();
+    void* ap = accum.data_ptr();
+    int e_v = e, m_v = m, h_v = hidden, i_v = inter;
+    float lim_v = swiglu_limit;
+
+    void* args[] = {
+        &xp, &gtp, &gup, &gvp, &utp, &uup, &uvp, &dtp, &dup, &dvp,
+        &kgu, &kd, &idp, &rwp, &gp, &up_p, &dp, &op, &hgp, &hup, &hdp, &ap,
+        &e_v, &m_v, &h_v, &i_v, &lim_v
+    };
+    cudaLaunchCooperativeKernel(kernel, dim3(grid), dim3(256), args, 0, stream);
+    return out;
+}
+'''
+
+
+def _sub1(src: str, old: str, new: str, label: str) -> str:
+    if src.count(old) != 1:
+        raise SystemExit(f"widen_p2b_rmix: {label}: expected 1 match, found {src.count(old)}")
+    return src.replace(old, new, 1)
+
+
+def patch_cu(src: str) -> str:
+    if MARK_RMIX in src:
+        return src
+    wide_kernel = CUDA_RMIX_KERNEL
+    for old, new in CUDA_RMIX_WIDE_SUBS:
+        wide_kernel = wide_kernel.replace(old, new)
+    return src + "\n" + CUDA_RMIX_KERNEL + "\n" + wide_kernel + "\n" + CUDA_RMIX_HOST
+
+
+def patch_bindings(src: str) -> str:
+    if "p2b_fused_moe_rmix" in src:
+        return src
+    decl_anchor = '#include "exl3_fat_gemm.cuh"\n'
+    decl_add = decl_anchor + """
+at::Tensor p2b_fused_moe_rmix(
+    const at::Tensor& x, at::Tensor out,
+    const at::Tensor& gt, const at::Tensor& gu, const at::Tensor& gv,
+    const at::Tensor& ut, const at::Tensor& uu, const at::Tensor& uv,
+    const at::Tensor& dt, const at::Tensor& du, const at::Tensor& dv,
+    const at::Tensor& k_gu_arr, const at::Tensor& k_d_arr,
+    const at::Tensor& ids, const at::Tensor& rw,
+    int64_t intermediate, double clamp_limit);
+"""
+    def_anchor = '    m.attr("P2B_MOE_ABI_VERSION") = 2;\n'
+    def_add = def_anchor + '    m.def("p2b_fused_moe_rmix", &p2b_fused_moe_rmix, "Per-expert mixed-K p2b dataflow MoE");\n'
+    out = _sub1(src, decl_anchor, decl_add, "bindings decl")
+    return _sub1(out, def_anchor, def_add, "bindings def")
+
+
+def patch_py(src: str) -> str:
+    if "expert_bits_per_expert" in src:
+        return src
+    # 1. Exl3Config.__init__: parse expert_bits_per_expert
+    out = _sub1(
+        src,
+        "        self.expert_bits: dict[int, tuple[int, int]] = {}\n",
+        "        self.expert_bits: dict[int, tuple[int, int]] = {}\n"
+        "        self.expert_bits_per_expert: dict[int, dict[str, list[int]]] = {\n"
+        "            int(k): v for k, v in dict(kwargs.pop('expert_bits_per_expert', None) or {}).items()\n"
+        "        }\n",
+        "Exl3Config expert_bits_per_expert",
+    )
+    # 2. Exl3Config helper + get_quant_method
+    out = _sub1(
+        out,
+        "            k_gu, k_d = self.expert_bits_for_prefix(prefix)  # widen_p2b_kbits\n",
+        "            _lm_rmix = self._LAYER_RE.search(prefix or '')\n"
+        "            _peb = self.expert_bits_per_expert.get(int(_lm_rmix.group(1))) if _lm_rmix else None\n"
+        "            if _peb is not None:\n"
+        "                return Exl3MoEMethod(layer.moe_config, self, bits=self.bits, per_expert_bits=_peb)\n"
+        "            k_gu, k_d = self.expert_bits_for_prefix(prefix)  # widen_p2b_kbits\n",
+        "get_quant_method per_expert_bits",
+    )
+    # 3. Exl3MoEMethod.__init__
+    out = _sub1(
+        out,
+        "        self, moe, quant_config: Exl3Config, bits: int | None = None, bits_d: int | None = None\n",
+        "        self, moe, quant_config: Exl3Config, bits: int | None = None, bits_d: int | None = None, per_expert_bits=None\n",
+        "Exl3MoEMethod signature",
+    )
+    out = _sub1(
+        out,
+        "        self.bits_d = int(bits_d) if bits_d is not None else self.bits\n",
+        "        self.bits_d = int(bits_d) if bits_d is not None else self.bits\n"
+        "        self.per_expert_bits = per_expert_bits\n",
+        "Exl3MoEMethod per_expert_bits attr",
+    )
+    # 4. create_weights flat 1D pools
+    out = _sub1(
+        out,
+        "        w13_trellis = Parameter(\n"
+        "            torch.empty(\n"
+        "                num_experts, 2, in_tiles, out_tiles, k_words, dtype=torch.int16\n"
+        "            ),\n"
+        "            requires_grad=False,\n"
+        "        )\n",
+        "        _rmix_layout = None\n"
+        "        if self.per_expert_bits is not None:\n"
+        "            _tp_r = int(getattr(layer, 'ep_rank', 0) or 0)\n"
+        "            try:\n"
+        "                from vllm.distributed import get_tensor_model_parallel_rank\n"
+        "                _tp_r = get_tensor_model_parallel_rank()\n"
+        "            except Exception:\n"
+        "                pass\n"
+        "            _kgu_l, _kd_l = parse_layer_expert_k(self.per_expert_bits, num_experts, self.bits, self.bits_d, tp_rank=_tp_r)\n"
+        "            _rmix_layout = compute_pool_layout(_kgu_l, _kd_l, in_tiles, out_tiles)\n"
+        "            w13_trellis = Parameter(torch.empty(_rmix_layout.w13_total_words, dtype=torch.int16), requires_grad=False)\n"
+        "            w13_trellis._exl3_rmix_offsets = (_rmix_layout.w13_gate_word_offsets, _rmix_layout.w13_up_word_offsets)\n"
+        "        else:\n"
+        "            w13_trellis = Parameter(\n"
+        "                torch.empty(\n"
+        "                    num_experts, 2, in_tiles, out_tiles, k_words, dtype=torch.int16\n"
+        "                ),\n"
+        "                requires_grad=False,\n"
+        "            )\n",
+        "w13_trellis rmix pool",
+    )
+    out = _sub1(
+        out,
+        "        w2_trellis = Parameter(\n"
+        "            torch.empty(\n"
+        "                num_experts, out_tiles, in_tiles, k_words, dtype=torch.int16\n"
+        "            ),\n"
+        "            requires_grad=False,\n"
+        "        )\n",
+        "        if _rmix_layout is not None:\n"
+        "            w2_trellis = Parameter(torch.empty(_rmix_layout.w2_total_words, dtype=torch.int16), requires_grad=False)\n"
+        "            w2_trellis._exl3_rmix_offsets = (_rmix_layout.w2_word_offsets,)\n"
+        "        else:\n"
+        "            w2_trellis = Parameter(\n"
+        "                torch.empty(\n"
+        "                    num_experts, out_tiles, in_tiles, k_words, dtype=torch.int16\n"
+        "                ),\n"
+        "                requires_grad=False,\n"
+        "            )\n",
+        "w2_trellis rmix pool",
+    )
+    out = _sub1(
+        out,
+        "        layer._exl3_bits_d = self.bits_d\n",
+        "        layer._exl3_bits_d = self.bits_d\n"
+        "        if _rmix_layout is not None:\n"
+        "            layer._exl3_is_rmix = True\n"
+        "            layer._exl3_pool_layout = _rmix_layout\n"
+        "            layer._exl3_k_gu_list = _rmix_layout.k_gu\n"
+        "            layer._exl3_k_d_list = _rmix_layout.k_d\n",
+        "layer rmix attrs",
+    )
+    # 5. _load_exl3 1D pool destination slice
+    out = _sub1(
+        out,
+        "        if shard_id in (\"w1\", \"w3\"):\n"
+        "            shard_idx = 0 if shard_id == \"w1\" else 1\n"
+        "            sharded = shard_exl3_col(loaded, suffix, tp_rank, tp_size)\n"
+        "            dest = param.data[expert_id, shard_idx]\n"
+        "        elif shard_id == \"w2\":\n"
+        "            sharded = shard_exl3_row(loaded, suffix, tp_rank, tp_size)\n"
+        "            dest = param.data[expert_id]\n",
+        "        _rmix_offs = getattr(param, '_exl3_rmix_offsets', None)\n"
+        "        if shard_id in ('w1', 'w3'):\n"
+        "            shard_idx = 0 if shard_id == 'w1' else 1\n"
+        "            sharded = shard_exl3_col(loaded, suffix, tp_rank, tp_size)\n"
+        "            if _rmix_offs is not None:\n"
+        "                _off = _rmix_offs[shard_idx][expert_id]\n"
+        "                dest = param.data[_off : _off + sharded.numel()].view(sharded.shape)\n"
+        "            else:\n"
+        "                dest = param.data[expert_id, shard_idx]\n"
+        "        elif shard_id == 'w2':\n"
+        "            sharded = shard_exl3_row(loaded, suffix, tp_rank, tp_size)\n"
+        "            if _rmix_offs is not None:\n"
+        "                _off = _rmix_offs[0][expert_id]\n"
+        "                dest = param.data[_off : _off + sharded.numel()].view(sharded.shape)\n"
+        "            else:\n"
+        "                dest = param.data[expert_id]\n",
+        "_load_exl3 rmix dest",
+    )
+    # 6. _apply_native_moe dispatch to p2b_fused_moe_rmix
+    out = _sub1(
+        out,
+        "    fn = module.p2b_fused_moe\n",
+        "    if getattr(layer, '_exl3_is_rmix', False):\n"
+        "        return module.p2b_fused_moe_rmix(\n"
+        "            xh, native_out,\n"
+        "            ptrs['gate_trellis'], ptrs['gate_suh'], ptrs['gate_svh'],\n"
+        "            ptrs['up_trellis'], ptrs['up_suh'], ptrs['up_svh'],\n"
+        "            ptrs['down_trellis'], ptrs['down_suh'], ptrs['down_svh'],\n"
+        "            layer._exl3_k_gu_arr, layer._exl3_k_d_arr,\n"
+        "            safe_ids, safe_weights, intermediate, clamp_limit,\n"
+        "        ).to(dtype=x2d.dtype)\n"
+        "    fn = module.p2b_fused_moe\n",
+        "_apply_native_moe rmix",
+    )
+    # Prepend parse_layer_expert_k / compute_pool_layout imports or helpers
+    helpers_code = (
+        "from dataclasses import dataclass as _rmix_dc\n"
+        "@_rmix_dc(frozen=True)\n"
+        "class _RmixLayout:\n"
+        "    k_gu: tuple\n    k_d: tuple\n"
+        "    w13_gate_word_offsets: tuple\n    w13_up_word_offsets: tuple\n    w2_word_offsets: tuple\n"
+        "    w13_total_words: int\n    w2_total_words: int\n"
+        "def parse_layer_expert_k(raw_entry, num_local_experts, default_k_gu, default_k_d, tp_rank=0):\n"
+        "    gu_all = [int(v) for v in raw_entry['gu']]\n"
+        "    d_all = [int(v) for v in raw_entry['d']]\n"
+        "    s = tp_rank * num_local_experts\n"
+        "    k_gu = tuple(gu_all if len(gu_all) == num_local_experts else gu_all[s : s + num_local_experts])\n"
+        "    k_d = tuple(d_all if len(d_all) == num_local_experts else d_all[s : s + num_local_experts])\n"
+        "    return k_gu, k_d\n"
+        "def compute_pool_layout(k_gu, k_d, hidden_tiles, inter_tiles):\n"
+        "    go, uo, wo = [], [], []\n"
+        "    c13 = c2 = 0\n"
+        "    for k in k_gu:\n"
+        "        ew = hidden_tiles * inter_tiles * (k * 16)\n"
+        "        go.append(c13); c13 += ew\n"
+        "        uo.append(c13); c13 += ew\n"
+        "    for k in k_d:\n"
+        "        ew = inter_tiles * hidden_tiles * (k * 16)\n"
+        "        wo.append(c2); c2 += ew\n"
+        "    return _RmixLayout(k_gu, k_d, tuple(go), tuple(uo), tuple(wo), c13, c2)\n"
+    )
+    return _sub1(out, "class Exl3Config", helpers_code + "\nclass Exl3Config", "exl3.py helpers")
+
+
+def apply(root_path) -> None:
+    from pathlib import Path
+    root = Path(root_path)
+    cu = root / "csrc" / "p2b_moe.cu"
+    cu.write_text(patch_cu(cu.read_text()))
+    print(f"patched {cu}")
+    bd = root / "csrc" / "bindings.cpp"
+    bd.write_text(patch_bindings(bd.read_text()))
+    print(f"patched {bd}")
+    py = root / "src" / "vllm_exl3" / "exl3.py"
+    py.write_text(patch_py(py.read_text()))
+    print(f"patched {py}")
+
+
+if __name__ == "__main__":
+    import argparse
+    from pathlib import Path
+    ap = argparse.ArgumentParser()
+    ap.add_argument("root", type=Path)
+    apply(ap.parse_args().root)
