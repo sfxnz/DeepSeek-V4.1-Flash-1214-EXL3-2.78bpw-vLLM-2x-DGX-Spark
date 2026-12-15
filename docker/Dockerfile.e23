@@ -26,7 +26,7 @@ RUN mkdir -p /opt/dsv41-engram-cg \
       /opt/dsv41-patch/engram_cg_wait.cu -o /opt/dsv41-engram-cg/engram_cg_wait.cubin
 
 # 3. Verify prebuilt moe_prefill_tc, engram_native, direct_loader C++17, and mla_prefill_fused_f8 extensions.
-RUN DSV41_SKIP_SITECUSTOMIZE=1 python3 -c "import sys; sys.path.insert(0, '/opt/dsv41-patch'); import moe_prefill_tc as m; assert m._load_prebuilt(m.source_tag()) is not None" \
+RUN DSV41_SKIP_SITECUSTOMIZE=1 python3 -c "import sys, torch; sys.path.insert(0, '/opt/dsv41-patch'); import moe_prefill_tc as m; assert m._load_prebuilt(m.source_tag()) is not None" \
  && DSV41_SKIP_SITECUSTOMIZE=1 python3 /opt/dsv41-patch/engram_native_stage.py --prebuild /opt/dsv41-engram-native \
  && DSV41_SKIP_SITECUSTOMIZE=1 python3 /opt/dsv41-patch/startup_fast_load.py --prebuild /opt/dsv41-direct-loader
 
