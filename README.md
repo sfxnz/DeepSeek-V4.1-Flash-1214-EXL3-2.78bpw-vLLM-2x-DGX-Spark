@@ -2,9 +2,9 @@
 
 Serve [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) across two NVIDIA DGX Spark (GB10) nodes at tensor-parallel 2 using vLLM, DSpark speculative decoding, and the full DeepSeek API gateway (Chat Completions, Anthropic Messages, OpenAI Responses, tool calls, vision, reasoning).
 
-- **Weight pack:** [sfxnz/DeepSeek-V4.1-Flash-1214-EXL3](https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3) @ `main` (draft bring-up ported from 1017 `e22-perf7` 2.70 bpw mixed-K EXL3 MCG routed experts, source MXFP8 dense/lm_head, NVMe Engram)
-- **Image:** `dsv41-flash-exl3-sm121:e22-perf7` | **Served model:** `deepseek-ai/DeepSeek-V4.1-Flash-1214`
-- **Status:** Draft 1214 bring-up (inherited from the 1017 `e22-perf7` frontier stack; 1214 quantization, calibration, and Gate 1 qualification pending).
+- **Weight pack:** [sfxnz/DeepSeek-V4.1-Flash-1214-EXL3](https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3) @ `main` (2.780 bpw per-expert mixed-K {2,3,4} EXL3 MCG routed experts via ExLlamaV3 v1.7.4 `scaled_hessian=True` + on-manifold L10..39 Hessians, source BF16 `lm_head` with online MXFP8 toggle, NVMe Engram)
+- **Image:** `dsv41-flash-exl3-sm121:e23-1214` | **Served model:** `deepseek-ai/DeepSeek-V4.1-Flash-1214`
+- **Headline (`e23-1214`):** **2.28M lossless FP8 KV tokens** (`6.0 GiB`, `4.56x` @ 500K, `4x256K` soak PASS, `0 B` `spark2` swap) | **2,711 / 3,721 / 4,273-4,407 tok/s** cold prefill (4K / 16K / 64K) | **49.28 / 122.84 tok/s** C1 greedy (**42.74** L.A.I.L, **67.19** code) | **100.41 / 288.71 tok/s** C4 aggregate (prose / structured) | **80.1 ms** short TTFT (`:8000`) | **95.5 s / 100.1 s** cold startup | **9/9 smoke / 0 API violations / served_kl 0.0181 (top1 95.98%)**
 
 ## Quick Start
 
@@ -17,8 +17,8 @@ cd DeepSeek-V4.1-Flash-1214-EXL3-vLLM-2x-DGX-Spark
 ```
 
 That is all you need to run. On first launch, `./run.sh` automatically:
-1. Builds `dsv41-flash-exl3-sm121:e22-perf7` on the head node (or layers `Dockerfile.e22` if `e21-perf6` is already present) and streams it to the worker (`spark2`). Set `AUTO_BUILD_IMAGE=0` to disable auto-build/sync.
-2. Downloads the `2.7bpw-mcg-hq` weight pack (405.1 GB) on both nodes via `hf` with xet enabled (`SKIP_DOWNLOAD=1` skips downloads).
+1. Builds `dsv41-flash-exl3-sm121:e23-1214` on the head node (`docker/Dockerfile.e23`, layered on `e22-perf7`) and streams it to the worker (`spark2`). Set `AUTO_BUILD_IMAGE=0` to disable auto-build/sync.
+2. Downloads the `2.780 bpw` per-expert mixed-K weight pack on both nodes via `hf` with xet enabled (`SKIP_DOWNLOAD=1` skips downloads).
 3. Downloads and sha256-verifies the pinned `deepseek-recipe` 0.2.0 API gateway wheel on the head node.
 4. Launches TP=2 vLLM (on `127.0.0.1:8001`) + the DeepSeek API gateway (on `0.0.0.0:8000`), audits every patch, and runs warmup.
 
@@ -42,24 +42,40 @@ Stop both nodes and the gateway from the head node:
 ./stop.sh
 ```
 
-## Performance (2× DGX Spark)
+## Performance (2x DGX Spark)
 
-Measured on `e22-perf7` (`2026-12-04`, `DROP_HOST_CACHES=1 SKIP_DOWNLOAD=1 AUDIT=strict WARMUP=1 ./run.sh`, steady 2,200 MHz host GPU clock lock; receipts in `results/2026-12-03-1017-perf7/`):
+Measured on `e23-1214` (`9d043e7`, `AUDIT=strict WARMUP=1 SKIP_DOWNLOAD=1 ./run.sh`, steady `2,177-2,184 MHz` host GPU clock lock, `KV_CACHE_MEMORY=6442450944`, `DSV41_LMHEAD_MXFP8=1`, `DSV41_VISION_RANK0_ONLY=0`):
 
-| Metric | `e22-perf7` (current) | `e21-perf6` | `e20-perf5` |
-|---|---|---|---|
-| **C1 Prose Decode** (L.A.I.L 512 tok, t=0.2) | **41.2 tok/s** (`41.0-42.5`, `+0.8%`) | 40.9 tok/s (40.3-41.9) | 39.4-42.2 tok/s |
-| **C1 Greedy** (`bench_decode.py` prose / structured) | **53.9 / 120.9 tok/s** (pk **59.3 / 124.2**, `+6.5% / +17.1%`) | 50.6 / 103.2 tok/s (52.3 / 57.0 ms/step) | 51.7 / 105.5 tok/s (52.1 / 55.7 ms/step) |
-| **C4 Aggregate** (4 distinct streams, prose / structured) | **102.4 / 279.3 tok/s** (96.9 / 85.1 ms/step, `+0.5% / +1.9%`) | 101.9 / 274.2 tok/s (TTFT 233 ms) | 98.1-107.1 / 275.3-276.2 tok/s (TTFT 226 ms) |
-| **Cold Prefill** (`pp_novel`, 4K / 16K / 64K) | **2,684 / 4,059 / 4,499-4,572 tok/s** (`+2.0% / +14.3% / +16.1%`) | 2,632 / 3,550 / 3,876-3,888 tok/s | 2,405 / 3,326 / 3,568-3,661 tok/s |
-| **Short-Prompt Cold TTFT** (`max_tokens=1`, `:8000` words=2 / 6) | **91.0 / 118.1 ms** (min **89.1 ms**, `-12.2%`; 0 DSpark kernels) | 103.6 / 119.2 ms (15-26 tok) | 135.3 ms (27 tok) |
-| **KV Cache Capacity** (500K window, batch 8192) | **3,038,615 tokens** (`8.0 GiB` lossless FP8, `6.08×`, `+33.3%`; 4x256K soak PASS, 0 B `spark2` swap) | 2,278,965 tokens (`6.0 GiB`, `4.56×`; soak 304.1 s) | 2,278,965 tokens (`6.0 GiB`, `4.56×`; soak 338.5 s) |
-| **Cold Startup** (`DROP_HOST_CACHES=1`, `WARMUP=1`) | **66.0 s** ready / **82.3 s** total @ 8 GiB (**60.8 s / 73.6 s** @ 6 GiB, `-24.5%`; co-load **18.87 GB/s = 99.3% SOL**) | 80.5 s ready / 87.2 s idle | 91.3 s ready / 96.7 s idle |
-| **Quality & Hardware Audit** (`--full` + `--api` + sanitizer + soak) | **PASS** (14/14 full, 8/8 API, NLL `0.14583`, GSM8K `98%`, think `97.5%`, MMLU `92.54%` [211/228], tools `100%`, needle `9/9`, vision `Red`, `served_kl 0.0260`, `0/0` sanitizer errors, `1.024M`-tok soak PASS) | PASS (14/14 full, 8/8 API, NLL `0.144616`, GSM8K `97%`, MMLU `90.8%`, needle `9/9`) | PASS (NLL `0.144748`, GSM8K `98%`, MMLU `92.1%`, needle `9/9`) |
+| Metric | `e23-1214` (2.780 bpw per-expert MCG) |
+|---|---|
+| **C1 Prose Decode** (L.A.I.L 512 tok / greedy prose / prose_long) | **42.74 / 49.28 / 41.63 tok/s** (56.9 / 52.6 ms/step) |
+| **C1 Code / Structured** (`bench_decode.py`) | **67.19 / 122.84 tok/s** |
+| **C4 Aggregate** (4 distinct streams: prose / prose_long / code / structured) | **100.41 / 92.80 / 135.60 / 288.71 tok/s** (peaks 113.17 / 177.02) |
+| **Cold Prefill** (`WARMUP=1`, `pp_novel`, 4K / 16K / 64K) | **2,711.1 / 3,721.0 / 4,272.8 tok/s** (64K peak **4,407.1 tok/s**) |
+| **Short-Prompt Cold TTFT** (`:8000` gateway / `:8001` vLLM) | **80.1 ms / 83.5 ms** |
+| **KV Cache Capacity** (500K window, batch 8192) | **2,278,965 tokens** (`6.0 GiB` lossless FP8, `4.56x` @ 500K; `4x256K` soak PASS in `305.6 s`, `0 B` `spark2` swap, `MemAvailable` `4.6 / 4.8 GiB`) |
+| **Cold Startup** (`DROP_HOST_CACHES=1`) | **95.5 s** (`WARMUP=0`) / **100.1 s** (`WARMUP=1`; `20/20` O_DIRECT+RoCE co-load) |
+| **Quality & Smoke** (`--api`, smoke, `served_kl.py`) | **9/9 smoke OK**, `--api` **PASS** (`0` violations), `served_kl=0.018067` (`top1=0.9598`; math `0.00611`, code `0.00698`, tool `0.00586`, struct `0.00136`) |
+
+### AIPerf SLO Curves (`512 -> 256`, 20 requests, `:8000` gateway)
+
+| Concurrency | TTFT p50 / p95 / p99 | ITL p50 / p95 | Output Throughput | Request Rate |
+|---:|---|---|---:|---:|
+| **c=1** | 530.7 ms / 559.9 ms / 561.7 ms | 24.2 ms / 27.1 ms | 39.2 tok/s | 0.15 req/s |
+| **c=4** | 696.2 ms / 1515.5 ms / 1515.6 ms | 48.3 ms / 59.9 ms | 71.6 tok/s | 0.31 req/s |
+| **c=8** | 14152.5 ms / 16822.6 ms / 17717.8 ms | 50.7 ms / 66.1 ms | 71.1 tok/s | 0.30 req/s |
 
 <!-- BEGIN generated measured from recipe.yaml - edit recipe.yaml and run kit/render.py -->
 | Phase | Concurrency | Decode tok/s (median per stream) | Aggregate tok/s | TTFT p50 |
 |---|---|---:|---:|---:|
+| prose | 1 | 49.28 | 49.28 | 0.080 s |
+| prose_long | 1 | 41.63 | 41.63 | 0.080 s |
+| lail_prose | 1 | 42.74 | 42.74 | 0.080 s |
+| code | 1 | 67.19 | 67.19 | 0.080 s |
+| structured | 1 | 122.84 | 122.84 | 0.080 s |
+| prose | 4 | 25.10 | 100.41 | 0.696 s |
+| code | 4 | 33.90 | 135.60 | 0.696 s |
+| structured | 4 | 72.18 | 288.71 | 0.696 s |
 <!-- END generated measured -->
 
 ## API & Thinking
@@ -137,7 +153,7 @@ benches/micro.sh --contexts 4096 16384 65536 --runs 2
 | `--max-num-seqs` | 4 |
 | `--max-num-batched-tokens` | 8192 |
 | `--kv-cache-dtype` | `fp8` |
-| `--kv-cache-memory` | 8589934592 |
+| `--kv-cache-memory` | 6442450944 |
 | KV cache groups | packed, one layer-pattern repeat per group (`DSV41_KV_PACKED_GROUPS=1`, vLLM PR #60996): 50 groups on 46,080-byte blocks; `0` restores the image's 18 groups on 138,240-byte blocks |
 | `--quantization` | `exl3` |
 | Engram | disk (`DSV41_ENGRAM_DISK=1`) |
@@ -147,14 +163,14 @@ benches/micro.sh --contexts 4096 16384 65536 --runs 2
 | CUDA graphs | `FULL_AND_PIECEWISE`, capture sizes {1} ∪ {s·k, s·(k+1)} plus optional short-prompt graph `DSV41_SHORT_PROMPT_GRAPH_SIZE=0` (`[1,5,6,10,12,15,18,20,24]` at uniform k=5, `s <= --max-num-seqs`; 4 target FULL sizes `{6,12,18,24}`, routing `T >= 25` to eager `moe_prefill_tc_fp8`), or {1} ∪ {s·K} ∪ {s·(k_c+1) : s ≤ c} when per-batch tiers are set (`ENFORCE_EAGER=0`, `DSV41_ALLOW_CUDA_GRAPHS=1`) |
 | Engram prefetch / census / gather | `DSV41_ENGRAM_PREFETCH=1` `DSV41_ENGRAM_CENSUS=1` `DSV41_ENGRAM_GATHER_V2=1` |
 | Engram prefill read-ahead | `DSV41_ENGRAM_WILLNEED=1` (gv2 calls with >= 512 rows fadvise their pages before the preadv loop) `DSV41_ENGRAM_PREFILL_AHEAD=1` (the next chunk's rows are read on 8 threads while the current chunk computes, and used only where they match the GPU's hash ids; `DSV41_ENGRAM_ASYNC_CHUNK0=1` default overlaps uncovered chunk-0 Table 0 with Layer 0 and Table 1 with Layers 0..13) `DSV41_ENGRAM_PREFILL_DIRECT=1` (512B O_DIRECT + Linux AIO QD=64 + in-block dedup for cold prefill rows, leaving page cache untouched; `0` restores buffered RWF_NOWAIT+DONTNEED) |
-| lm_head | BF16 default (`DSV41_LMHEAD_MXFP8=0`), or online-quantized MXFP8 when `DSV41_LMHEAD_MXFP8=1` on source BF16 `head.weight` |
+| lm_head | BF16 default (`DSV41_LMHEAD_MXFP8=1`), or online-quantized MXFP8 when `DSV41_LMHEAD_MXFP8=1` on source BF16 `head.weight` |
 | Post-Dec-4 Qwen4 ports | `DSV41_ENGRAM_CG_OVERLAP=1` (in-CUDA-graph Engram AIO wait-copy), `ASYNC_SCHEDULING=1` (A/B toggle), NCCL 2.31.2 (`_NcclConfig23100`), `--mm-processor-cache-gb 0` on rank != 0 (`+256 MiB` spark2) |
 | Weight-load stream feed | `DSV41_STREAM_FEED=1` `DSV41_ODIRECT_LOAD=1` `DSV41_ODIRECT_COLOAD=1` `DSV41_FAST_LOAD=1` `DSV41_DIRECT_LOADER=1` (striped 2-node 4K-aligned pinned 128 MiB O_DIRECT + direct-CUDA RoCE co-load with C++17 direct-slot EXL3 scatter: 18.87 GB/s = 99.3% of 19.0 GB/s SOL, 0 safe_open fallbacks; `DSV41_ODIRECT_COLOAD=0` reads every shard locally) |
 | Decode levers | `DSV41_WOA_PREPACK=1` (needs the `dsv41-flash-exl3-sm121:e23-1214` o_proj stage) `DSV41_DSPARK_SPARSE_MARKOV=1` `DSV41_DSPARK_SPARSE_MARKOV_TOPK=1024` `DSV41_DSPARK_MXFP4_GEMV=1` `DSV41_DSPARK_PER_BATCH_DRAFT=0` |
 | Round-3 kernel bundle | `DSV41_P2B_COOP=2` (coop dataflow MoE kernel widened to `P2B_WIDE_ROWS=32` in `dsv41-flash-exl3-sm121:e23-1214`) `DSV41_DENSE_GEMV=1` (`engram_wkv_tp`, `wo_b`, `wo_a M<=20`, `shared_down M<=24`) `DSV41_MHC_DET_SPLITS=16` (`T<=32`) `DSV41_ENGRAM_NATIVE_STAGE=1` (`DSV41_ENGRAM_NATIVE_MAX_TOKENS=32`, threaded for `n>=16`) `DSV41_ENGRAM_EARLY_HASH=1` `DSV41_ATTN_T2R_DEDUP=1` `DSV41_SWA_META_FUSED=1` `DSV41_SWA_META_BATCHED=1` `DSV41_MOE_PREP_FUSED=1` `DSV41_CANDIDATE_MASK_BOUNDED=1` `DSV41_INDEXER_WP_GEMV=1` (set one to `0` to turn it off) |
 | KP add-ons (round 35, on since perf2) | `DSV41_PM_QOS_US=20` (a CPU wake-up latency request through `/dev/cpu_dma_latency`, host-wide while the serve runs) `DSV41_ENGRAM_WKV_TP=1` (Engram wkv column-parallel, half the rows per rank) `DSV41_MHC_DET_OVERLAP=1` (det mHC prenorm GEMM + sinkhorn under the next all-reduce); `0` turns one off |
 | Prefill MoE | `DSV41_MOE_PREFILL_TC=1` `DSV41_MOE_PREFILL_BF16_OUT=1` `DSV41_MOE_PREFILL_FP8=1` (tensor-core EXL3 routed-MoE kernel with fused Cauchy-Schwarz per-row FP8 E4M3 `m16n8k32` v4 gate/up and down kernels, 2-CTA/SM occupancy, L2-slab pre-rotation, and Blackwell hardware bf16x2 `REDG` output epilogue for calls of >= 9 rows, prebuilt in `dsv41-flash-exl3-sm121:e23-1214`; self-checked and verified against the stock path at boot; `DSV41_MOE_PREFILL_FP8=0` restores fp16 `m16n8k16`, `DSV41_MOE_PREFILL_TC=0` restores stock `exl3_moe` / fat path) |
-| Startup & UMA hygiene | `DSV41_ENGRAM_TOKMAP_CACHE=1` (disk-cached compressed Engram token map), `DSV41_APISERVER_PREWARM=1` (background APIServer prewarm + deferred `freeze_gc_heap`), `DSV41_POST_LOAD_TRIM=1` (post-load + post-capture `gc.collect()` + `malloc_trim(0)`), `DSV41_STARTUP_ZYGOTE=1` (CUDA-clean forkserver zygote), `DSV41_FAST_KV_PLANNER=1` (memoized KV planner), `DSV41_BOOT_SELFTEST_CACHE=1` (content-addressed boot self-test cache), `DSV41_HEADLESS_INPROC=1` (in-process follower worker), `DSV41_VISION_RANK0_ONLY=1` + `DSV41_VISION_LAZY_LOAD=1` (on-demand O_DIRECT Vision + RoCE broadcast), `DSV41_ENGRAM_WKV_COLLAPSE=1` (5x Engram W_kv key collapse) |
+| Startup & UMA hygiene | `DSV41_ENGRAM_TOKMAP_CACHE=1` (disk-cached compressed Engram token map), `DSV41_APISERVER_PREWARM=1` (background APIServer prewarm + deferred `freeze_gc_heap`), `DSV41_POST_LOAD_TRIM=1` (post-load + post-capture `gc.collect()` + `malloc_trim(0)`), `DSV41_STARTUP_ZYGOTE=1` (CUDA-clean forkserver zygote), `DSV41_FAST_KV_PLANNER=1` (memoized KV planner), `DSV41_BOOT_SELFTEST_CACHE=1` (content-addressed boot self-test cache), `DSV41_HEADLESS_INPROC=1` (in-process follower worker), `DSV41_VISION_RANK0_ONLY=0` + `DSV41_VISION_LAZY_LOAD=1` (on-demand O_DIRECT Vision + RoCE broadcast), `DSV41_ENGRAM_WKV_COLLAPSE=1` (5x Engram W_kv key collapse) |
 | Prefill mHC fusion | `DSV41_MHC_PREFILL_FUSED=1` (bit-exact fused `mhc_prefill_mega` + `li_mega` + `post_only`/`li_only` + Sinkhorn coef cubin for eager prefill T >= 25, prebuilt in `dsv41-flash-exl3-sm121:e23-1214`; zero TileLang JIT on warmup; self-checked bitwise at boot; `0` = stock TileLang) |
 | Decoder replay (CED prefill skip) | `DSV41_DECODER_REPLAY_ROWS=2670`: in eager prefill steps layer 20 writes its KV for every row and layers 20-39 run on kept rows only: W >= 2414 keeps each prompt's last W rows (exact), 128 keeps each chunk's last 128 rows (the upstream/DeepSeek approximation), 0 is off; SWA blocks of skipped rows stay out of the prefix cache, so a later prompt reuses a trimmed prompt's KV only if it diverges no earlier than 64 tokens before the prompt's last 128-token boundary (with the prefix-end fallback), or at a shared-prefix junction: the second request sharing a system prompt keeps up to 2542 more decoder rows ending there and the third hits it, as with stock e15 |
 | Prefix-end fallback | `DSV41_PREFIX_END_FALLBACK=1`: SWA groups also keep the prefix-cache tail one 128-token hit unit below each prompt end (and shared-prefix junction), so every resend or follow-up that diverges at the prompt end hits within 192 tokens; e15 alone misses for about half of all prompt lengths (0 = stock) |
@@ -215,7 +231,7 @@ See [NOTICE](NOTICE) for full third-party attribution and upstream license notic
 | EXL3 weight pack | [sfxnz/DeepSeek-V4.1-Flash-1214-EXL3](https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3) @ `main` | MIT |
 | Base container & vLLM backports | `vllm/vllm-openai:deepseekv41-flash-0909` (`sha256:d84a1232...`, `v0.1.dev20904+g179dd0fa9`); [vllm-project/vllm](https://github.com/vllm-project/vllm) PR #60996, PR #74276 (`3c1f1a8afc`), v0.32rc1, CED replay, `fused_inv_rope_fp8_quant.py` | Apache-2.0 (vLLM) + NVIDIA CUDA EULA |
 | `vllm-exl3` plugin & p2b kernels | [vcruz305/vllm-exl3](https://github.com/vcruz305/vllm-exl3) @ `d3cfd394920360d69f820d2dc96f8292a9e10283` | AGPL-3.0-only (network-serving source obligation applies to patched builds) |
-| `exllamav3` kernels & headers | [turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3) @ `5be886578ec80324c2c715269387be2058724b6e` | MIT (Copyright (c) 2025 Turboderp) |
+| `exllamav3` kernels & headers | [turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3) @ `5be886578ec80324c2c715269387be2058724b6e` (serve) / `813d9d3f13` (`v1.7.4` quant) | MIT (Copyright (c) 2025 Turboderp) |
 | FlashInfer (`mm_mxfp8` cuDNN & `sparse_mla_sm120/prefill_kernel.cuh`) | [flashinfer-ai/flashinfer](https://github.com/flashinfer-ai/flashinfer) `v0.6.18` @ `39c024e2b5a17679ce442c7a31fd10e13e07df2b` (`mla_prefill_fused_f8.{cuh,cu,py}`) | Apache-2.0 + NVIDIA BSD-3-Clause |
 | `deepseek-recipe` API gateway wheel | [deepseek-ai/deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe) `0.2.0` (`sha256:7c31fa6e...`) | MIT |
 | Vendored eval suites | GSM8K (OpenAI), MMLU (Hendrycks et al.), Project Gutenberg (`tests/quality/README.md`) | MIT / Public Domain |

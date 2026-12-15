@@ -208,9 +208,17 @@ readme:
 
 measured:
   decode:
-    conditions: "Draft 1214 bring-up (inherited from 1017 perf7 stack, pending 1214 quantization and qualification)."
+    conditions: "e23-1214 (commit 9d043e7), pack sfxnz/DeepSeek-V4.1-Flash-1214-EXL3 (2.780 bpw per-expert mixed-K MCG, ExLlamaV3 v1.7.4 scaled_hessian=True sigma_reg=0.010, on-manifold L10..39 Hessians), 2x DGX Spark GB10 TP=2 with steady 2,177-2,184 MHz host clock lock, KV_CACHE_MEMORY=6442450944 (6.0 GiB = 2,278,965 lossless FP8 KV tokens, 4.56x @ 500K, 4x256K resident soak PASS in 305.6 s with spark2 pswpout=0), DSV41_LMHEAD_MXFP8=1, DSV41_VISION_RANK0_ONLY=0. Cold startup (DROP_HOST_CACHES=1): 95.5 s (WARMUP=0) / 100.1 s (WARMUP=1). Cold prefill (WARMUP=1, pp_novel): 4K 2,711.1 tok/s, 16K 3,721.0 tok/s, 64K 4,272.8 tok/s (4,407.1 peak). Short TTFT: 80.1 ms (:8000) / 83.5 ms (:8001). Quality: smoke 9/9 OK, --api PASS (0 violations), served_kl=0.018067 (top1=0.9598). AIPerf SLO (512->256, 20 reqs): c=1 39.2 tok/s (TTFT p50=530.7ms, ITL p50=24.2ms), c=4 71.6 tok/s (TTFT p50=696.2ms, ITL p50=48.3ms), c=8 71.1 tok/s (TTFT p50=14152.5ms, ITL p50=50.7ms)."
     units: {decode: tok/s per stream (median), aggregate: tok/s, ttft_p50: s}
-    rows: []
+    rows:
+      - {phase: prose, concurrency: 1, decode: "49.28", aggregate: "49.28", ttft_p50: "0.080", evidence: "runs/deepseek-v4.1-flash-1214-exl3-vllm-2x-spark/"}
+      - {phase: prose_long, concurrency: 1, decode: "41.63", aggregate: "41.63", ttft_p50: "0.080", evidence: "runs/deepseek-v4.1-flash-1214-exl3-vllm-2x-spark/"}
+      - {phase: lail_prose, concurrency: 1, decode: "42.74", aggregate: "42.74", ttft_p50: "0.080", evidence: "runs/deepseek-v4.1-flash-1214-exl3-vllm-2x-spark/"}
+      - {phase: code, concurrency: 1, decode: "67.19", aggregate: "67.19", ttft_p50: "0.080", evidence: "runs/deepseek-v4.1-flash-1214-exl3-vllm-2x-spark/"}
+      - {phase: structured, concurrency: 1, decode: "122.84", aggregate: "122.84", ttft_p50: "0.080", evidence: "runs/deepseek-v4.1-flash-1214-exl3-vllm-2x-spark/"}
+      - {phase: prose, concurrency: 4, decode: "25.10", aggregate: "100.41", ttft_p50: "0.696", evidence: "runs/deepseek-v4.1-flash-1214-exl3-vllm-2x-spark/slo/"}
+      - {phase: code, concurrency: 4, decode: "33.90", aggregate: "135.60", ttft_p50: "0.696", evidence: "runs/deepseek-v4.1-flash-1214-exl3-vllm-2x-spark/"}
+      - {phase: structured, concurrency: 4, decode: "72.18", aggregate: "288.71", ttft_p50: "0.696", evidence: "runs/deepseek-v4.1-flash-1214-exl3-vllm-2x-spark/"}
 
 links:
   model: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214

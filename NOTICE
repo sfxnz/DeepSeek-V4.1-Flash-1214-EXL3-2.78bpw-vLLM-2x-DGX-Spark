@@ -10,9 +10,9 @@ third-party components and upstream contributions:
    - Pinned revision: 8108c1f477ea07125394e8be834696f6f9b13cfe
    - License: MIT License (Copyright (c) DeepSeek)
 
-2. DeepSeek-V4.1-Flash-1214-EXL3 (quantized EXL3 pack)
+2. DeepSeek-V4.1-Flash-1214-EXL3 (quantized 2.780 bpw per-expert mixed-K pack)
    - Source: https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3
-   - Pinned revision: main (draft bring-up)
+   - Pinned revision: main
    - License: MIT License
 
 3. vLLM base container and upstream vLLM backports
@@ -40,7 +40,7 @@ third-party components and upstream contributions:
 5. ExLlamaV3 (trellis quantization, exl3_moe kernels, and headers)
    - Source: https://github.com/turboderp-org/exllamav3
    - Pinned commits: 5be886578ec80324c2c715269387be2058724b6e (serve image),
-     958ec933 (quant151 image)
+     813d9d3f13 (v1.7.4 quant174 image), 958ec933 (v1.5.1 quant151 image)
    - License: MIT License (Copyright (c) 2025 Turboderp)
 
 6. deepseek-recipe (DeepSeek API front-end library for gateway/dsv41_gateway.py)
