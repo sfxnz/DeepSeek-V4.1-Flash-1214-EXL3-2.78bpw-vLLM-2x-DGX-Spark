@@ -18,7 +18,23 @@ With DSV41_VISION_RANK0_ONLY=1 (TP world_size > 1, vision enabled):
 Zero runtime UMA burst during 4x256K soak, zero image TTFT penalty, bit-exact vision=Red,
 and -925.55 MiB (-0.904 GiB) CUDA weights immediately reclaimed on bottleneck spark2.
 
-Env: DSV41_VISION_RANK0_ONLY=1 (default on in run.sh; 0 = stock).
+With DSV41_VISION_LAZY_LOAD=1 (and DSV41_VISION_RANK0_ONLY=0), both ranks stub
+Vision+Aligner at boot and load their own copy on demand on the first image. This is
+the 1214 fallback when rank-0-only cannot be used: each rank keeps the stock
+MM_ENCODER_TP_MODE=data arithmetic, so the quality path is identical to stock, and
+both ranks reclaim 925.55 MiB (0.904 GiB) while no image request is in flight. The
+first image request transients 0.904 GiB per rank, so pair it with a KV budget that
+leaves that much headroom. DSV41_VISION_RANK0_ONLY=1 takes precedence when both are set.
+DSV41_VISION_LAZY_LOAD=0 restores the stock resident Vision+Aligner on both ranks.
+
+Lazy shard resolution scans every safetensors shard for vision./aligner. tensors. The
+1214 pack spreads vision weights over mixed shards (only model-00001 is pure), so
+returning just the boot-skipped pure shard was incomplete and produced gibberish on
+1214. The scan covers both pure and mixed shards for every lazy mode.
+
+Env: DSV41_VISION_RANK0_ONLY=1 selects rank-0-only; DSV41_VISION_LAZY_LOAD=1
+(run.sh default) selects lazy loading in either mode; both 0 keeps stock
+resident Vision+Aligner on both ranks.
 """
 from __future__ import annotations
 
@@ -62,6 +78,30 @@ def lazy_enabled(env=None) -> bool:
     return (env.get(ENV_LAZY_FLAG, "0") or "0") == "1"
 
 
+def lazy_both_enabled(env=None) -> bool:
+    """Both ranks load Vision+Aligner on demand (no rank-0-only broadcast).
+
+    Activated by the existing DSV41_VISION_LAZY_LOAD=1 when DSV41_VISION_RANK0_ONLY=0.
+    1214's pack spreads vision weights over mixed shards and rank-0-only was reported
+    to produce gibberish; lazy-both keeps the stock per-rank data-parallel encode
+    path while still reclaiming 925.55 MiB per rank at boot. Rank-0-only wins when
+    both modes are requested.
+    """
+    env = os.environ if env is None else env
+    if (env.get("LANGUAGE_MODEL_ONLY", "0") or "0") == "1":
+        return False
+    if (env.get("MM_ENCODER_TP_MODE", "data") or "data") != "data":
+        return False
+    if enabled(env):
+        return False
+    return (env.get(ENV_LAZY_FLAG, "0") or "0") == "1"
+
+
+def vision_boot_split_enabled(env=None) -> bool:
+    """True when pure vision shards must be routed symmetrically to local files."""
+    return enabled(env) or lazy_both_enabled(env)
+
+
 def is_pure_vision_shard(path: str) -> bool:
     """Return True iff every tensor in safetensors shard starts with vision./aligner."""
     try:
@@ -80,8 +120,10 @@ def should_skip_local_shard(path: str) -> bool:
     - With DSV41_VISION_RANK0_ONLY=1 alone: skips on rank > 0 (spark2).
     - With DSV41_VISION_LAZY_LOAD=1 as well: skips on BOTH rank 0 and rank > 0 at boot
       (reclaiming 925.55 MiB on BOTH spark1 and spark2), recording shard path for on-demand O_DIRECT.
+    - With DSV41_VISION_LAZY_LOAD=1 (rank-0-only off): skips on BOTH ranks and records
+      the pure shard for the per-rank on-demand load.
     """
-    if not enabled():
+    if not vision_boot_split_enabled():
         return False
     try:
         from vllm.distributed import (
@@ -96,6 +138,10 @@ def should_skip_local_shard(path: str) -> bool:
         return False
     if not is_pure_vision_shard(path):
         return False
+    if lazy_both_enabled():
+        if path not in _LAZY_VISION_SHARDS:
+            _LAZY_VISION_SHARDS.append(path)
+        return True
     if tp_rank == 0:
         if lazy_enabled():
             if path not in _LAZY_VISION_SHARDS:
@@ -107,23 +153,23 @@ def should_skip_local_shard(path: str) -> bool:
 
 def resolve_vision_shards(model_dir: str | Path | None = None) -> list[str]:
     """Return shard paths containing vision.*/aligner.* weights (cached from boot or scanned)."""
-    if _LAZY_VISION_SHARDS:
-        return list(_LAZY_VISION_SHARDS)
     if not model_dir:
-        return []
+        return list(_LAZY_VISION_SHARDS)
     mdir = Path(model_dir)
-    if not mdir.is_dir():
-        return []
     found: list[str] = []
-    for p in sorted(mdir.glob("*.safetensors")):
-        try:
-            with open(p, "rb") as fh:
-                hdr_len = struct.unpack("<Q", fh.read(8))[0]
-                hdr = json.loads(fh.read(hdr_len))
-            if any(k.startswith(VISION_SKIP_PREFIXES) for k in hdr.keys() if k != "__metadata__"):
-                found.append(str(p))
-        except Exception:
-            continue
+    if mdir.is_dir():
+        for p in sorted(mdir.glob("*.safetensors")):
+            try:
+                with open(p, "rb") as fh:
+                    hdr_len = struct.unpack("<Q", fh.read(8))[0]
+                    hdr = json.loads(fh.read(hdr_len))
+                if any(k.startswith(VISION_SKIP_PREFIXES) for k in hdr.keys() if k != "__metadata__"):
+                    found.append(str(p))
+            except Exception:
+                continue
+    for p in _LAZY_VISION_SHARDS:
+        if p not in found:
+            found.append(p)
     return found
 
 
@@ -298,7 +344,7 @@ def broadcast_embeddings_from_rank0(
 
 def install() -> str:
     """Patch DeepseekV41ForCausalLM for rank-0-only resident Vision + RoCE broadcast."""
-    if not enabled():
+    if not vision_boot_split_enabled():
         return "off"
 
     import torch.nn as nn
@@ -343,6 +389,36 @@ def install() -> str:
         if not vit_dp:
             print("dsv41: vision rank0-only DISABLED -> ViT not in data-parallel unsharded mode", flush=True)  # LOG_DISARMED
             return orig_init(self, *args, **kwargs)
+
+        if lazy_both_enabled():
+            # Both ranks keep the stock data-parallel vision path, but no Vision+Aligner
+            # weights are allocated at boot. Each rank streams its own copy on the first
+            # image and frees it after encoding.
+            orig_vit = vl_model.DeepseekV4ViT
+            orig_aligner = vl_model.DeepseekV4Aligner
+            vl_model.DeepseekV4ViT = _EmptyVisionStub
+            vl_model.DeepseekV4Aligner = _EmptyVisionStub
+            try:
+                orig_init(self, *args, **kwargs)
+            finally:
+                vl_model.DeepseekV4ViT = orig_vit
+                vl_model.DeepseekV4Aligner = orig_aligner
+            self._dsv41_vision_rank0_mode = "lazy_both"
+            mcfg = getattr(vllm_cfg, "model_config", None)
+            self._dsv41_vision_lazy_ctx = {
+                "vllm_config": vllm_cfg,
+                "hf_config": hf_cfg,
+                "dtype": getattr(mcfg, "dtype", None),
+                "model_dir": str(getattr(mcfg, "model", "") or ""),
+                "vit_cls": orig_vit,
+                "aligner_cls": orig_aligner,
+            }
+            print(
+                f"dsv41: vision lazy-both: rank {tp_rank} stubbed Vision+Aligner "
+                "(-925.55 MiB CUDA weights reclaimed at boot; loads on first image)",
+                flush=True,
+            )
+            return
 
         if tp_rank == 0:
             if lazy_enabled():
@@ -402,7 +478,7 @@ def install() -> str:
 
     @functools.wraps(orig_load_weights)
     def wrapped_load_weights(self, weights):
-        if getattr(self, "_dsv41_vision_rank0_mode", None) in ("follower", "lazy_owner"):
+        if getattr(self, "_dsv41_vision_rank0_mode", None) in ("follower", "lazy_owner", "lazy_both"):
             def _filtered(it):
                 for name, tensor in it:
                     if name.startswith(VISION_SKIP_PREFIXES):
@@ -429,6 +505,66 @@ def install() -> str:
             embeds = orig_embed_mm(self, **kwargs)
             out = broadcast_embeddings_from_rank0(embeds, tp_group, dev)
             return list(out) if not out else out
+
+        if mode == "lazy_both":
+            image_input = self._parse_and_validate_image_input(**kwargs)
+            if image_input is None:
+                return orig_embed_mm(self, **kwargs)
+            import torch
+            from vllm.config import set_current_vllm_config
+            from vllm.model_executor.models.utils import AutoWeightsLoader
+
+            ctx = self._dsv41_vision_lazy_ctx
+            shards = resolve_vision_shards(ctx.get("model_dir"))
+            if not shards:
+                raise RuntimeError(
+                    f"dsv41: vision lazy-both could not find vision shards under {ctx.get('model_dir')!r}"
+                )
+            t0 = time.perf_counter()
+            orig_stub_vit = self.vision
+            orig_stub_aligner = self.aligner
+            tmp_vit = None
+            tmp_aligner = None
+            holder = None
+            try:
+                vllm_cfg = ctx.get("vllm_config")
+                hf_cfg = ctx.get("hf_config") or self.config
+                dtype = ctx.get("dtype") or torch.bfloat16
+                with torch.no_grad():
+                    if vllm_cfg is not None:
+                        with set_current_vllm_config(vllm_cfg):
+                            tmp_vit = ctx["vit_cls"](hf_cfg)
+                            tmp_aligner = ctx["aligner_cls"](hf_cfg)
+                    else:
+                        tmp_vit = ctx["vit_cls"](hf_cfg)
+                        tmp_aligner = ctx["aligner_cls"](hf_cfg)
+                    tmp_vit.to(device=dev, dtype=dtype).eval()
+                    tmp_aligner.to(device=dev, dtype=dtype).eval()
+                    holder = nn.Module()
+                    holder.vision = tmp_vit
+                    holder.aligner = tmp_aligner
+                    raw_iter = iter_vision_weights_odirect(shards)
+                    mapper = getattr(self, "hf_to_vllm_mapper", None)
+                    mapped_iter = mapper.apply(raw_iter) if mapper is not None else raw_iter
+                    AutoWeightsLoader(holder).load_weights(mapped_iter)
+                    self.vision = tmp_vit
+                    self.aligner = tmp_aligner
+                    embeds = self._process_image_input(image_input)
+                    dt_ms = (time.perf_counter() - t0) * 1000.0
+                    print(
+                        f"dsv41: vision lazy-both encode done in {dt_ms:.1f} ms rank "
+                        f"{int(get_tensor_model_parallel_rank())} (O_DIRECT stream + local encode; "
+                        "freeing 925.55 MiB)",
+                        flush=True,
+                    )
+                    return embeds
+            finally:
+                self.vision = orig_stub_vit
+                self.aligner = orig_stub_aligner
+                del tmp_vit, tmp_aligner, holder
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
         if mode == "lazy_owner":
             image_input = self._parse_and_validate_image_input(**kwargs)

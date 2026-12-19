@@ -682,7 +682,8 @@ def _try_setup_coload(
     try:
         import vision_rank0_only as _vr0
 
-        if _vr0.enabled():
+        split_enabled = getattr(_vr0, "vision_boot_split_enabled", _vr0.enabled)()
+        if split_enabled:
             vision_r0_only = True
             _is_pure_vision = _vr0.is_pure_vision_shard
     except Exception:

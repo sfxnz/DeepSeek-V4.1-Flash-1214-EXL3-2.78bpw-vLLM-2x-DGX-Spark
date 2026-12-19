@@ -1236,6 +1236,99 @@ class Wave2StartupUmaKvTests(unittest.TestCase):
                     else:
                         os.environ[k] = v
 
+    def test_resolve_vision_shards_includes_mixed_1214_shards(self) -> None:
+        # 1214 pack layout: only model-00001 is pure vision; most vision/aligner
+        # tensors live in mixed shards. The old resolve_vision_shards() returned
+        # only the boot-skipped pure shard, so lazy Vision loaded ~141 MiB of the
+        # 925 MiB and produced gibberish (the documented rank0-only failure).
+        with tempfile.TemporaryDirectory() as td:
+            pure = Path(td) / "model-00001-of-00048.safetensors"
+            mixed = Path(td) / "model-00003-of-00048.safetensors"
+            lang = Path(td) / "model-00002-of-00048.safetensors"
+            _write_fake_safetensors(
+                pure,
+                {"vision.blocks.0.weight": ("BF16", [4, 4], 32), "aligner.proj.weight": ("BF16", [4, 4], 32)},
+            )
+            _write_fake_safetensors(
+                mixed,
+                {"layers.3.ffn.weight": ("BF16", [4, 4], 32), "vision.blocks.1.weight": ("BF16", [4, 4], 32)},
+            )
+            _write_fake_safetensors(lang, {"layers.2.ffn.weight": ("BF16", [4, 4], 32)})
+            orig = list(vr0._LAZY_VISION_SHARDS)
+            vr0._LAZY_VISION_SHARDS.clear()
+            try:
+                # Simulate boot: only the pure shard was skipped and recorded.
+                vr0._LAZY_VISION_SHARDS.append(str(pure))
+                self.assertEqual(vr0.resolve_vision_shards(None), [str(pure)])
+                got = vr0.resolve_vision_shards(td)
+                self.assertEqual(set(got), {str(pure), str(mixed)})
+                self.assertNotIn(str(lang), got)
+            finally:
+                vr0._LAZY_VISION_SHARDS[:] = orig
+
+    def test_vision_lazy_both_gate_and_skip_both_ranks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pure = Path(td) / "model-00001-of-00048.safetensors"
+            mixed = Path(td) / "model-00003-of-00048.safetensors"
+            _write_fake_safetensors(
+                pure,
+                {"vision.blocks.0.weight": ("BF16", [4, 4], 32), "aligner.proj.weight": ("BF16", [4, 4], 32)},
+            )
+            _write_fake_safetensors(
+                mixed,
+                {"layers.3.ffn.weight": ("BF16", [4, 4], 32), "vision.blocks.1.weight": ("BF16", [4, 4], 32)},
+            )
+            rank_box = {"rank": 0, "world": 2}
+            fake_dist = types.ModuleType("vllm.distributed")
+            fake_dist.get_tensor_model_parallel_rank = lambda: rank_box["rank"]
+            fake_dist.get_tensor_model_parallel_world_size = lambda: rank_box["world"]
+            fake_vllm = types.ModuleType("vllm")
+            fake_vllm.distributed = fake_dist
+            saved_mods = {k: sys.modules.get(k) for k in ("vllm", "vllm.distributed")}
+            keys = (
+                vr0.ENV_FLAG,
+                vr0.ENV_LAZY_FLAG,
+                "MM_ENCODER_TP_MODE",
+                "LANGUAGE_MODEL_ONLY",
+            )
+            saved_env = {k: os.environ.get(k) for k in keys}
+            orig = list(vr0._LAZY_VISION_SHARDS)
+            vr0._LAZY_VISION_SHARDS.clear()
+            try:
+                sys.modules["vllm"] = fake_vllm
+                sys.modules["vllm.distributed"] = fake_dist
+                os.environ[vr0.ENV_FLAG] = "0"
+                os.environ[vr0.ENV_LAZY_FLAG] = "1"
+                os.environ["MM_ENCODER_TP_MODE"] = "data"
+                os.environ["LANGUAGE_MODEL_ONLY"] = "0"
+                self.assertTrue(vr0.lazy_both_enabled())
+                self.assertFalse(vr0.enabled())
+                self.assertTrue(vr0.vision_boot_split_enabled())
+                # Both ranks skip the pure vision shard at boot and record it.
+                for rank in (0, 1):
+                    rank_box["rank"] = rank
+                    self.assertTrue(vr0.should_skip_local_shard(str(pure)))
+                    self.assertFalse(vr0.should_skip_local_shard(str(mixed)))
+                self.assertIn(str(pure), vr0._LAZY_VISION_SHARDS)
+                # Mixed-shard vision tensors must still be found for the lazy load.
+                self.assertEqual(set(vr0.resolve_vision_shards(td)), {str(pure), str(mixed)})
+                # Rank-0-only takes precedence when both modes are requested.
+                os.environ[vr0.ENV_FLAG] = "1"
+                self.assertFalse(vr0.lazy_both_enabled())
+                self.assertTrue(vr0.enabled())
+            finally:
+                vr0._LAZY_VISION_SHARDS[:] = orig
+                for k, prev in saved_mods.items():
+                    if prev is None:
+                        sys.modules.pop(k, None)
+                    else:
+                        sys.modules[k] = prev
+                for k, v in saved_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
     def test_boot_cache_apply_module_cache_hit_preserves_audit_markers(self) -> None:
         orig_env = os.environ.get(sbc.ENV_FLAG)
         orig_hit = sbc._STATE.get("hit")
