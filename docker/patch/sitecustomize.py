@@ -1598,6 +1598,18 @@ _on_import("vllm.v1.core.sched.async_scheduler", "sched_prefill_cap", _p_sched_p
 _on_import("vllm.v1.worker.gpu_worker", "decode_levers", lambda: __import__("decode_levers").install())
 
 
+# Pre-reserve the KV backing buffer at Worker.load_model entry, then let
+# allocate_kv_cache consume it (docker/patch/kv_prealloc.py). This avoids a late
+# 6 GiB MemAvailable cliff under host memory watchdogs; final footprint is unchanged.
+def _p_kv_prealloc():
+    import kv_prealloc
+
+    return kv_prealloc.install()
+
+
+_on_import("vllm.v1.worker.gpu_worker", "kv_prealloc", _p_kv_prealloc)
+
+
 # Hide EngineCore post-init module imports behind Worker weight loading (saves ~9-12s cold start).
 def _p_engine_core_prewarm():
     import functools
