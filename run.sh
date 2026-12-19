@@ -955,6 +955,7 @@ start_local() {
     --name "$CONTAINER_NAME" \
     --restart no \
     --gpus all \
+    --oom-score-adj 500 \
     --network host \
     --ipc host \
     --shm-size 32g \
