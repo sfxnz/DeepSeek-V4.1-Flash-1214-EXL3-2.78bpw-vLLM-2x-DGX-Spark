@@ -994,6 +994,14 @@ class SpecTierRunShTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("0 = one k (NUM_SPECULATIVE_TOKENS)", proc.stderr)
 
+    def test_4096_empty_cache_warning(self) -> None:
+        proc = _validate(MAX_NUM_BATCHED_TOKENS="4096")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("DSV41_PREFILL_EMPTY_CACHE_TOKENS=0 for 4096/2048", proc.stderr)
+        proc = _validate(MAX_NUM_BATCHED_TOKENS="4096", DSV41_PREFILL_EMPTY_CACHE_TOKENS="0")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("DSV41_PREFILL_EMPTY_CACHE_TOKENS=0 for 4096/2048", proc.stderr)
+
     def test_malformed_specs_refuse(self) -> None:
         # Sec 9 (No Arbitrary Limits): k >= 1 is allowed in tiers (e.g. 1-2:6,3-4:3).
         proc_ok = _validate(NUM_SPECULATIVE_TOKENS_PER_BATCH="1-2:6,3-4:3")

@@ -467,7 +467,9 @@ GPU checks for the lead (not run here):
   clean 4K/16K/64K `pp_novel` results were 2,801 / 4,012 / 4,463 tok/s
   (+3.3% / +7.8% / +4.4% vs the 6.0 GiB / 8192 baseline). The 64K `tg` was
   51.4 tok/s. The 64K `pp_warm` runs were 4,038 / 4,057 tok/s.
-- Do not enable 4096 with the mid-prefill empty-cache release at 64K. The
-  4.0 GiB / 4096 / empty-cache-off point is a valid prefill Pareto option;
-  the 6.0 GiB / 4096 point still needs host memory. The 6.0 GiB / 8192
-  default remains the verified baseline.
+- Do not enable 4096 with the mid-prefill empty-cache release at 64K.
+  `run.sh` now warns when `MAX_NUM_BATCHED_TOKENS` is at most 4096 and
+  `DSV41_PREFILL_EMPTY_CACHE_TOKENS` is still positive. The 4.0 GiB / 4096 /
+  empty-cache-off point is a valid prefill Pareto option; the 6.0 GiB / 4096
+  point still needs host memory. The 6.0 GiB / 8192 default remains the
+  verified baseline.
