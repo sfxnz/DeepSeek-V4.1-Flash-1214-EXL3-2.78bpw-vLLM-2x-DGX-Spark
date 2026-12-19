@@ -84,6 +84,7 @@ class _ParamSlot:
     tp_size: int
     owner: Any
     suffix: str
+    param: Any = None
 
 
 class DirectExl3ChunkScatter:
@@ -136,6 +137,7 @@ class DirectExl3ChunkScatter:
                 tp_size=tp_size,
                 owner=owner,
                 suffix=suffix,
+                param=param,
             )
 
         self._num_params = len(ptrs)

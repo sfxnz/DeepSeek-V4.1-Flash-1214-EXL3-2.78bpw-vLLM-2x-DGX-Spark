@@ -476,7 +476,15 @@ def _yield_chunk_from_u8(
 
         scatter = _sfl.get_active_direct_scatter()
         if scatter is not None and scatter.active:
-            c_ents = scatter.scatter_chunk(u8_buf, data_base, w_start, c_ents, dtype_map)
+            try:
+                c_ents = scatter.scatter_chunk(u8_buf, data_base, w_start, c_ents, dtype_map)
+            except Exception as exc:
+                if not getattr(scatter, "_dsv41_err_logged", False):
+                    scatter._dsv41_err_logged = True
+                    print(
+                        f"dsv41: direct scatter FAILED ({exc!r}); falling back to Python",
+                        flush=True,
+                    )
     except Exception:
         pass
 

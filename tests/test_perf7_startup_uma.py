@@ -1179,6 +1179,102 @@ class Wave2StartupUmaKvTests(unittest.TestCase):
         self.assertFalse(skip5)
         self.assertIsNone(op5)
 
+    def test_direct_exl3_chunk_scatter_rmix_pool_offsets(self) -> None:
+        """1214 per-expert mixed-K pools: rmix offsets must be reachable from _ParamSlot."""
+
+        class _FakeParam:
+            def __init__(self, shape, dtype, elem_size, owner, rmix_offsets=None):
+                self.shape = shape
+                self.dtype = dtype
+                self._es = elem_size
+                self.is_cuda = True
+                self._exl3_owner = owner
+                if rmix_offsets is not None:
+                    self._exl3_rmix_offsets = rmix_offsets
+
+            def is_contiguous(self):
+                return True
+
+            def element_size(self):
+                return self._es
+
+            def stride(self):
+                return tuple([1] * len(self.shape))
+
+            def data_ptr(self):
+                return 0x200000
+
+            @property
+            def device(self):
+                return "cuda:0"
+
+        class _FakeOwner:
+            def _map_global_expert_id_to_local_expert_id(self, eid: int) -> int:
+                return eid if eid < 4 else -1
+
+        owner = _FakeOwner()
+        fake_lib = types.SimpleNamespace(dsv41_scatter_chunk_cuda=types.SimpleNamespace())
+        dtype_map = {"I16": "i16", "F16": "f16", "I32": "i32"}
+        params = {
+            "layers.3.ffn.experts.w13_trellis": _FakeParam(
+                (4,), "i16", 2, owner, ((10, 20, 30, 40), (100, 200, 300, 400))
+            ),
+            "layers.3.ffn.experts.w2_trellis": _FakeParam(
+                (4,), "i16", 2, owner, ((1000, 2000, 3000, 4000),)
+            ),
+            "layers.3.ffn.experts.w13_suh": _FakeParam((4, 2, 128), "f16", 2, owner),
+            "layers.3.ffn.experts.w13_svh": _FakeParam((4, 2, 64), "f16", 2, owner),
+            "layers.3.ffn.experts.w2_suh": _FakeParam((4, 64), "f16", 2, owner),
+            "layers.3.ffn.experts.w2_svh": _FakeParam((4, 128), "f16", 2, owner),
+        }
+        mapping = []
+        for eid in range(6):
+            mapping.append(("experts.w13_", f"experts.{eid}.w1.", eid, "w1"))
+            mapping.append(("experts.w13_", f"experts.{eid}.w3.", eid, "w3"))
+            mapping.append(("experts.w2_", f"experts.{eid}.w2.", eid, "w2"))
+        exp_lookup, exp_fallback = sfl.build_expert_lookup(mapping)
+        scatter = sfl.DirectExl3ChunkScatter(
+            lib=fake_lib,
+            params_dict=params,
+            expert_mapping=mapping,
+            exp_lookup=exp_lookup,
+            exp_fallback=exp_fallback,
+            resolve_tp_geom=lambda o, p: (1, 2),
+        )
+        self.assertTrue(scatter.active)
+        # Removed in the buggy tree: _ParamSlot lacked .param, so every rmix
+        # plan_entry raised AttributeError and the odirect caller swallowed it.
+        op_w1, pname_w1, skip_w1 = scatter.plan_entry(
+            "layers.3.ffn.experts.2.w1.trellis", "I16", [8, 12, 32], 128, 8 * 12 * 32 * 2, dtype_map
+        )
+        self.assertFalse(skip_w1)
+        self.assertEqual(pname_w1, "layers.3.ffn.experts.w13_trellis")
+        self.assertIsNotNone(op_w1)
+        self.assertEqual(struct.unpack(sfl.DIRECT_OP_FMT, op_w1)[4], 30 * 2)
+
+        op_w3, _, skip_w3 = scatter.plan_entry(
+            "layers.3.ffn.experts.2.w3.trellis", "I16", [8, 12, 32], 0, 8 * 12 * 32 * 2, dtype_map
+        )
+        self.assertFalse(skip_w3)
+        self.assertIsNotNone(op_w3)
+        self.assertEqual(struct.unpack(sfl.DIRECT_OP_FMT, op_w3)[4], 300 * 2)
+
+        op_w2, pname_w2, skip_w2 = scatter.plan_entry(
+            "layers.3.ffn.experts.2.w2.trellis", "I16", [8, 12, 32], 0, 8 * 12 * 32 * 2, dtype_map
+        )
+        self.assertFalse(skip_w2)
+        self.assertEqual(pname_w2, "layers.3.ffn.experts.w2_trellis")
+        self.assertIsNotNone(op_w2)
+        self.assertEqual(struct.unpack(sfl.DIRECT_OP_FMT, op_w2)[4], 3000 * 2)
+
+        # suh/svh still use the contiguous per-expert slot destination.
+        op_suh, pname_suh, skip_suh = scatter.plan_entry(
+            "layers.3.ffn.experts.2.w1.suh", "F16", [128], 0, 128 * 2, dtype_map
+        )
+        self.assertFalse(skip_suh)
+        self.assertEqual(pname_suh, "layers.3.ffn.experts.w13_suh")
+        self.assertIsNotNone(op_suh)
+
     def test_vision_lazy_load_skips_rank0_shard_and_records_path(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             vis_shard = Path(td) / "model-00001-of-00048.safetensors"
@@ -1512,6 +1608,79 @@ class Wave2StartupUmaKvTests(unittest.TestCase):
                     sys.modules.pop(k, None)
                 else:
                     sys.modules[k] = prev
+
+
+    def test_enginecore_defer_gc_freeze_defers_and_runs(self) -> None:
+        import multiprocessing
+        import threading
+        import time
+
+        sc_src = (PATCH / "sitecustomize.py").read_text(encoding="utf-8")
+        ns: dict = {}
+        orig_skip = os.environ.get("DSV41_SKIP_SITECUSTOMIZE")
+        orig_prewarm = os.environ.get("DSV41_APISERVER_PREWARM")
+        os.environ["DSV41_SKIP_SITECUSTOMIZE"] = "1"
+        os.environ["DSV41_APISERVER_PREWARM"] = "1"
+        try:
+            exec(compile(sc_src, str(PATCH / "sitecustomize.py"), "exec"), ns)
+        finally:
+            if orig_skip is None:
+                os.environ.pop("DSV41_SKIP_SITECUSTOMIZE", None)
+            else:
+                os.environ["DSV41_SKIP_SITECUSTOMIZE"] = orig_skip
+        ns["ENGINECORE_GC_FREEZE_DELAY"] = 0.01
+
+        ran = threading.Event()
+        calls = {"n": 0}
+
+        def _orig_freeze():
+            calls["n"] += 1
+            ran.set()
+
+        fake_core = types.ModuleType("vllm.v1.engine.core")
+        fake_core.freeze_gc_heap = _orig_freeze
+        fake_engine = types.ModuleType("vllm.v1.engine")
+        fake_engine.core = fake_core
+        fake_pkg = types.ModuleType("vllm")
+        fake_pkg.__path__ = []
+        fake_v1 = types.ModuleType("vllm.v1")
+        fake_v1.__path__ = []
+        saved = {k: sys.modules.get(k) for k in ("vllm", "vllm.v1", "vllm.v1.engine", "vllm.v1.engine.core")}
+        orig_current = multiprocessing.current_process
+        try:
+            sys.modules["vllm"] = fake_pkg
+            sys.modules["vllm.v1"] = fake_v1
+            sys.modules["vllm.v1.engine"] = fake_engine
+            sys.modules["vllm.v1.engine.core"] = fake_core
+            multiprocessing.current_process = lambda: types.SimpleNamespace(name="EngineCore")
+            res = ns["_p_enginecore_defer_gc_freeze"]()
+            self.assertEqual(res, "armed")
+            self.assertIsNot(fake_core.freeze_gc_heap, _orig_freeze)
+            # The call site must return immediately; the original runs on the timer.
+            t0 = time.monotonic()
+            fake_core.freeze_gc_heap()
+            self.assertLess(time.monotonic() - t0, 0.5)
+            self.assertTrue(ran.wait(2.0), "deferred freeze_gc_heap did not run")
+            self.assertEqual(calls["n"], 1)
+            time.sleep(0.1)
+            # A non-EngineCore process must not install the deferral.
+            fake_core2 = types.ModuleType("vllm.v1.engine.core")
+            fake_core2.freeze_gc_heap = _orig_freeze
+            fake_engine.core = fake_core2
+            multiprocessing.current_process = lambda: types.SimpleNamespace(name="MainProcess")
+            with self.assertRaises(Exception):
+                ns["_p_enginecore_defer_gc_freeze"]()
+        finally:
+            multiprocessing.current_process = orig_current
+            for k, prev in saved.items():
+                if prev is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = prev
+            if orig_prewarm is None:
+                os.environ.pop("DSV41_APISERVER_PREWARM", None)
+            else:
+                os.environ["DSV41_APISERVER_PREWARM"] = orig_prewarm
 
 
 if __name__ == "__main__":

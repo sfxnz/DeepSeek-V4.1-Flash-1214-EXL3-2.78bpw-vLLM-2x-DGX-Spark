@@ -1765,6 +1765,61 @@ def _p_apiserver_defer_gc_freeze():
 _on_import("vllm.entrypoints.launchers.utils.server_utils", "apiserver_defer_gc_freeze", _p_apiserver_defer_gc_freeze)
 
 
+# Defer the EngineCore startup GC freeze behind the APIServer route setup.
+# The EngineCore freeze_gc_heap() can take ~10 s once background prewarm imports
+# (vllm.models.*, tokenizers, structured output) have grown the heap, and it sits
+# before the READY handshake. Mirror the APIServer deferral: return immediately,
+# run the same freeze on a timer, and log its real duration.
+ENGINECORE_GC_FREEZE_DELAY = 2.0
+
+
+def _p_enginecore_defer_gc_freeze():
+    import multiprocessing as _mp
+    import os
+    import threading
+    import time
+
+    from vllm.v1.engine import core as _core
+
+    if os.environ.get("DSV41_APISERVER_PREWARM", "1").strip() in ("", "0", "false", "False"):
+        raise _PatchSkip("DSV41_APISERVER_PREWARM=0")
+    orig = getattr(_core, "freeze_gc_heap", None)
+    if orig is None:
+        raise _PatchSkip("vllm.v1.engine.core has no freeze_gc_heap")
+    if getattr(orig, "_dsv41_deferred", False):
+        return "already installed"
+    proc_name = _mp.current_process().name or ""
+    if "EngineCore" not in proc_name:
+        raise _PatchSkip(f"not the EngineCore process ({proc_name})")
+
+    def _deferred_freeze_gc_heap():
+        def _run():
+            t0 = time.monotonic()
+            try:
+                orig()
+            except Exception as exc:
+                print(f"dsv41: enginecore deferred freeze_gc_heap failed ({exc!r})", flush=True)
+                return
+            dt_ms = (time.monotonic() - t0) * 1000.0
+            print(f"dsv41: enginecore deferred freeze_gc_heap done ({dt_ms:.1f} ms)", flush=True)
+
+        delay = float(globals().get("ENGINECORE_GC_FREEZE_DELAY", 2.0))
+        if delay <= 0:
+            thread = threading.Thread(target=_run, name="dsv41-gc-freeze", daemon=True)
+            thread.start()
+            return
+        timer = threading.Timer(delay, _run)
+        timer.daemon = True
+        timer.start()
+
+    _deferred_freeze_gc_heap._dsv41_deferred = True
+    _core.freeze_gc_heap = _deferred_freeze_gc_heap
+    return "armed"
+
+
+_on_import("vllm.v1.engine.core", "enginecore_defer_gc_freeze", _p_enginecore_defer_gc_freeze)
+
+
 # Return freed glibc loader heap arenas to UMA right after Worker.load_model().
 def _p_post_load_trim():
     import ctypes
@@ -2095,3 +2150,77 @@ def _p_dspark_block2_worker():
 
 _on_import("vllm.v1.core.sched.scheduler", "dspark_block2_sched", _p_dspark_block2_sched)
 _on_import("vllm.v1.worker.gpu.model_runner", "dspark_block2_worker", _p_dspark_block2_worker)
+
+
+# Startup timing probes for the EngineCore post-init window (EngineCore.__init__
+# tail after _initialize_kv_caches). Print only slow phases (>= 50 ms) so the boot
+# log shows where a multi-second gap sits without turning on a profiler.
+def _wrap_startup_timer(label, orig):
+    import functools
+    import time
+
+    if getattr(orig, "_dsv41_timed", False):
+        return orig
+
+    @functools.wraps(orig)
+    def timed(*args, **kwargs):
+        t0 = time.monotonic()
+        try:
+            return orig(*args, **kwargs)
+        finally:
+            dt_ms = (time.monotonic() - t0) * 1000.0
+            if dt_ms >= 50.0:
+                print(f"dsv41: startup timing {label} {dt_ms:.1f} ms", flush=True)
+
+    timed._dsv41_timed = True
+    return timed
+
+
+def _p_timing_structured_output():
+    from vllm.v1.structured_output import StructuredOutputManager
+
+    orig = StructuredOutputManager.__init__
+    if getattr(orig, "_dsv41_timed", False):
+        return "already installed"
+    StructuredOutputManager.__init__ = _wrap_startup_timer(
+        "StructuredOutputManager.__init__", orig
+    )
+    return "armed"
+
+
+def _p_timing_scheduler():
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    orig = Scheduler.__init__
+    if getattr(orig, "_dsv41_timed", False):
+        return "already installed"
+    Scheduler.__init__ = _wrap_startup_timer("Scheduler.__init__", orig)
+    return "armed"
+
+
+def _p_timing_mm_receiver_cache():
+    from vllm.multimodal.registry import MultiModalRegistry
+
+    orig = MultiModalRegistry.engine_receiver_cache_from_config
+    if getattr(orig, "_dsv41_timed", False):
+        return "already installed"
+    MultiModalRegistry.engine_receiver_cache_from_config = _wrap_startup_timer(
+        "MultiModalRegistry.engine_receiver_cache_from_config", orig
+    )
+    return "armed"
+
+
+def _p_timing_vllm_config_post_init():
+    from vllm.config.vllm import VllmConfig
+
+    orig = VllmConfig.__post_init__
+    if getattr(orig, "_dsv41_timed", False):
+        return "already installed"
+    VllmConfig.__post_init__ = _wrap_startup_timer("VllmConfig.__post_init__", orig)
+    return "armed"
+
+
+_on_import("vllm.v1.structured_output", "timing_structured_output", _p_timing_structured_output)
+_on_import("vllm.multimodal.registry", "timing_mm_receiver_cache", _p_timing_mm_receiver_cache)
+_on_import("vllm.config.vllm", "timing_vllm_config_post_init", _p_timing_vllm_config_post_init)
+_on_import("vllm.v1.core.sched.scheduler", "timing_scheduler", _p_timing_scheduler)
