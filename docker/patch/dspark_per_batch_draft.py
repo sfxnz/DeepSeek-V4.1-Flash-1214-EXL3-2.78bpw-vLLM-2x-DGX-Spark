@@ -56,6 +56,43 @@ def captured_concurrency(lookup, capture_sizes, max_num_reqs: int) -> list[int]:
     return out
 
 
+def draft_lookup_plan(
+    spec,
+    *,
+    max_num_reqs: int,
+    k_max: int,
+    num_query_per_req,
+    sample_from_anchor: bool,
+    build_lookup,
+) -> tuple[list[int], bool]:
+    """Resolve the per-slot draft width lookup and whether only graph filtering is active.
+
+    Returns ``(lookup, filter_only)``.  A dynamic schedule whose tiers vary below
+    k_max gets the real per-slot lookup.  Uniform/stock drafting, or a schedule
+    with no variation, still needs a lookup so init_cudagraph_manager can filter
+    draft FULL graphs to the target capture sizes; ``filter_only`` tells the
+    draft/propose paths to keep stock execution for that case.
+    """
+    dynamic = bool(
+        spec is not None
+        and spec.uses_dynamic_speculative_decoding()
+        and sample_from_anchor
+    )
+    if dynamic:
+        try:
+            cand = build_lookup(
+                spec.num_speculative_tokens_per_batch_size,
+                vllm_max_batch_size=int(max_num_reqs),
+                vllm_num_speculative_tokens=int(k_max),
+            )
+            if all(int(k) >= 1 for k in cand[1:]) and len(set(int(k) for k in cand[1:])) > 1:
+                return [int(k) for k in cand], False
+        except Exception:
+            pass
+    k_uniform = int(num_query_per_req if num_query_per_req is not None else k_max)
+    return [0] + [k_uniform] * int(max_num_reqs), True
+
+
 def install(env=None) -> str:
     env = os.environ if env is None else env
     if not enabled(env):
@@ -81,34 +118,39 @@ def install(env=None) -> str:
         self._dsv41_pbd_anchors: dict[int, object] = {}
         self._dsv41_pbd_max_k: int = int(self.num_speculative_steps)
         self._dsv41_pbd_active_k: int = int(self.num_speculative_steps)
+        self._dsv41_pbd_filter_only: bool = False
 
-        spec = self.speculative_config
-        if (
-            spec is not None
-            and spec.uses_dynamic_speculative_decoding()
-            and getattr(self, "sample_from_anchor", False)
-        ):
+        lookup, filter_only = draft_lookup_plan(
+            self.speculative_config,
+            max_num_reqs=self.max_num_reqs,
+            k_max=self._dsv41_pbd_max_k,
+            num_query_per_req=getattr(self, "num_query_per_req", self._dsv41_pbd_max_k),
+            sample_from_anchor=bool(getattr(self, "sample_from_anchor", False)),
+            build_lookup=build_dynamic_sd_schedule_lookup,
+        )
+        self._dsv41_pbd_lookup = lookup
+        self._dsv41_pbd_filter_only = filter_only
+        if not filter_only:
             import torch
 
-            lookup = build_dynamic_sd_schedule_lookup(
-                spec.num_speculative_tokens_per_batch_size,
-                vllm_max_batch_size=self.max_num_reqs,
-                vllm_num_speculative_tokens=self._dsv41_pbd_max_k,
-            )
-            # Only activate if tiers actually vary below max_k and stay >= 1.
-            if all(k >= 1 for k in lookup[1:]) and len(set(lookup[1:])) > 1:
-                self._dsv41_pbd_lookup = lookup
-                for k in sorted(set(lookup[1:])):
-                    self._dsv41_pbd_anchors[k] = (
-                        torch.arange(self.max_num_reqs, dtype=torch.int64, device=self.device) * k
-                    )
-                tiers_desc = ",".join(f"{s}:{lookup[s]}" for s in range(1, self.max_num_reqs + 1))
-                print(f"dsv41: dspark per-batch draft armed (tiers={tiers_desc})", flush=True)
-            else:
-                print(
-                    "dsv41: dspark per-batch draft DISABLED -> tiers do not vary below max_k",
-                    flush=True,
+            for k in sorted(set(lookup[1:])):
+                self._dsv41_pbd_anchors[k] = (
+                    torch.arange(self.max_num_reqs, dtype=torch.int64, device=self.device) * k
                 )
+            tiers_desc = ",".join(f"{s}:{lookup[s]}" for s in range(1, self.max_num_reqs + 1))
+            print(f"dsv41: dspark per-batch draft armed (tiers={tiers_desc})", flush=True)
+        else:
+            # Uniform/stock drafting. Still filter the draft FULL graphs to the
+            # target capture sizes: stock builds one descriptor per request slot
+            # (1..max_num_reqs), so raising MAX_NUM_SEQS from 4 to 16 captures
+            # 16 draft graphs and can exhaust UMA. Filtering keeps only the
+            # levels whose s*k draft width was requested by the main config.
+            k_uniform = lookup[1] if len(lookup) > 1 else self._dsv41_pbd_max_k
+            print(
+                "dsv41: dspark per-batch draft armed (filter-only, "
+                f"uniform k={k_uniform}, max_num_reqs={self.max_num_reqs})",
+                flush=True,
+            )
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         stock_init_cg(self, cudagraph_mode)
@@ -217,7 +259,7 @@ def install(env=None) -> str:
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> None:
         lookup = getattr(self, "_dsv41_pbd_lookup", None)
-        if lookup is None:
+        if lookup is None or getattr(self, "_dsv41_pbd_filter_only", False):
             return stock_generate_draft(
                 self,
                 num_reqs,
@@ -239,7 +281,7 @@ def install(env=None) -> str:
 
     def propose(self, input_batch, *args, **kwargs):
         lookup = getattr(self, "_dsv41_pbd_lookup", None)
-        if lookup is None:
+        if lookup is None or getattr(self, "_dsv41_pbd_filter_only", False):
             return stock_propose(self, input_batch, *args, **kwargs)
         dummy_run = bool(kwargs.get("dummy_run", False))
         skip_attn = bool(kwargs.get("skip_attn_for_dummy_run", False))

@@ -929,22 +929,23 @@ class SpecTierRunShTests(unittest.TestCase):
             "num_speculative_tokens_per_batch_size": [[1, 2, 5], [3, 4, 3]],
         })
         sizes = json.loads(_field(proc.stdout, "compilation_config"))["cudagraph_capture_sizes"]
-        self.assertEqual(sizes, [1, 4, 5, 6, 8, 10, 12, 15, 16, 20])
+        self.assertEqual(sizes, [1, 4, 5, 6, 8, 9, 10, 12, 16])
         ks = tier_k("1-2:5,3-4:3")
         for c in range(1, 5):
             for s in range(1, c + 1):  # width picked at batch c, decoded by s <= c requests
                 self.assertIn(s * (ks[c] + 1), sizes, (s, c))
-            self.assertIn(c * 5, sizes)  # the drafter's full block for c requests
+            self.assertIn(c * ks[c], sizes)  # the drafter's actual block for c requests
 
     def test_capture_sets_for_other_tiers(self) -> None:
         import json
 
+        # Default DSV41_DSPARK_PER_BATCH_DRAFT=1 uses each tier's actual draft width.
         for spec, seqs, k, want in (
-            ("1-2:3,3-4:1", "4", "3", [1, 2, 3, 4, 6, 8, 9, 12]),
-            ("1:5,2:4,3-4:3", "4", "5", [1, 4, 5, 6, 8, 10, 12, 15, 16, 20]),
-            ("1:5,2:3", "2", "5", [1, 4, 5, 6, 8, 10]),
+            ("1-2:3,3-4:1", "4", "3", [1, 2, 3, 4, 6, 8]),
+            ("1:5,2:4,3-4:3", "4", "5", [1, 4, 5, 6, 8, 9, 10, 12, 16]),
+            ("1:5,2:3", "2", "5", [1, 4, 5, 6, 8]),
             ("1-4:3", "4", "3", [1, 3, 4, 6, 8, 9, 12, 16]),  # one tier = the fixed-k set
-            (" 1-2:5 , 3-4:3 ", "4", "5", [1, 4, 5, 6, 8, 10, 12, 15, 16, 20]),
+            (" 1-2:5 , 3-4:3 ", "4", "5", [1, 4, 5, 6, 8, 9, 10, 12, 16]),
         ):
             proc = _validate(NUM_SPECULATIVE_TOKENS_PER_BATCH=spec, MAX_NUM_SEQS=seqs)
             self.assertEqual(proc.returncode, 0, (spec, proc.stderr))
@@ -952,16 +953,33 @@ class SpecTierRunShTests(unittest.TestCase):
             sizes = json.loads(_field(proc.stdout, "compilation_config"))["cudagraph_capture_sizes"]
             self.assertEqual(sizes, want, spec)
 
-    def test_default_is_the_d4_tiers(self) -> None:
+    def test_capture_sets_legacy_draft_off_uses_the_block_width(self) -> None:
         import json
 
-        # e22-perf7 default is uniform k=5 (with 1-2:5,3-4:3 available as a Pareto low-ITL toggle).
+        for spec, seqs, k, want in (
+            ("1-2:3,3-4:1", "4", "3", [1, 2, 3, 4, 6, 8, 9, 12]),
+            ("1:5,2:4,3-4:3", "4", "5", [1, 4, 5, 6, 8, 10, 12, 15, 16, 20]),
+            ("1:5,2:3", "2", "5", [1, 4, 5, 6, 8, 10]),
+            ("1-4:3", "4", "3", [1, 3, 4, 6, 8, 9, 12, 16]),
+            (" 1-2:5 , 3-4:3 ", "4", "5", [1, 4, 5, 6, 8, 10, 12, 15, 16, 20]),
+        ):
+            proc = _validate(NUM_SPECULATIVE_TOKENS_PER_BATCH=spec, MAX_NUM_SEQS=seqs,
+                             DSV41_DSPARK_PER_BATCH_DRAFT="0")
+            self.assertEqual(proc.returncode, 0, (spec, proc.stderr))
+            self.assertEqual(_field(proc.stdout, "spec_tokens"), k, spec)
+            sizes = json.loads(_field(proc.stdout, "compilation_config"))["cudagraph_capture_sizes"]
+            self.assertEqual(sizes, want, spec)
+
+    def test_default_capture_is_c1_c4_for_uniform_k(self) -> None:
+        import json
+
+        # Default graph targets are C1-C4 at uniform k=5. C8/C16 stay uncapped and run eager.
         proc = _validate()
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(_field(proc.stdout, "spec_tokens"), "5")
         spec = json.loads(_field(proc.stdout, "spec_config"))
         self.assertNotIn("num_speculative_tokens_per_batch_size", spec)
-        self.assertIn('"cudagraph_capture_sizes":[1,5,6,10,12,15,18,20,24,40,48,80,96]', proc.stdout)
+        self.assertIn('"cudagraph_capture_sizes":[1,5,6,10,12,15,18,20,24]', proc.stdout)
 
     def test_zero_is_one_k(self) -> None:
         for extra in ({}, {"MAX_NUM_SEQS": "2"}, {"SPEC_CONFIG": '{"method":"dspark","num_speculative_tokens":3}'}):
@@ -970,7 +988,7 @@ class SpecTierRunShTests(unittest.TestCase):
             self.assertNotIn("per_batch_size", _field(proc.stdout, "spec_config"), extra)
         proc = _validate(NUM_SPECULATIVE_TOKENS_PER_BATCH="0")
         self.assertEqual(_field(proc.stdout, "spec_tokens"), "5")
-        self.assertIn('"cudagraph_capture_sizes":[1,5,6,10,12,15,18,20,24,40,48,80,96]', proc.stdout)
+        self.assertIn('"cudagraph_capture_sizes":[1,5,6,10,12,15,18,20,24]', proc.stdout)
         self.assertEqual(_validate(SPEC="none", NUM_SPECULATIVE_TOKENS_PER_BATCH="0").returncode, 0)
         proc = _validate(MAX_NUM_SEQS="2", NUM_SPECULATIVE_TOKENS_PER_BATCH="1-2:5,3-4:3")
         self.assertNotEqual(proc.returncode, 0)
@@ -1010,7 +1028,8 @@ class SpecTierRunShTests(unittest.TestCase):
         sys.path.insert(0, str(ROOT / "tests"))
         import run_sh_harness as h
 
-        res = h.dry_run(NUM_SPECULATIVE_TOKENS_PER_BATCH="1-2:5,3-4:3", DSV41_DSPARK_ADAPTIVE="1")
+        res = h.dry_run(NUM_SPECULATIVE_TOKENS_PER_BATCH="1-2:5,3-4:3,5-8:2,9-16:1",
+                        DSV41_GRAPH_CONCURRENCY="1-4,8,16", DSV41_DSPARK_ADAPTIVE="1")
         self.assertEqual(res["returncode"], 0, res["stdout"] + res["stderr"])
         got = {}
         for role in ("head", "worker"):
@@ -1020,9 +1039,10 @@ class SpecTierRunShTests(unittest.TestCase):
         self.assertEqual(got["head"], got["worker"])
         spec, comp = (json.loads(x) for x in got["head"])
         self.assertEqual(spec["num_speculative_tokens"], 5)
-        self.assertEqual(spec["num_speculative_tokens_per_batch_size"], [[1, 2, 5], [3, 4, 3]])
+        self.assertEqual(spec["num_speculative_tokens_per_batch_size"],
+                         [[1, 2, 5], [3, 4, 3], [5, 8, 2], [9, 16, 1]])
         self.assertEqual(comp["cudagraph_capture_sizes"],
-                         [1, 4, 5, 6, 8, 10, 12, 15, 16, 20, 32, 40, 64, 80])
+                         [1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 16, 24, 32])
 
 
 class EndToEndScriptTests(unittest.TestCase):

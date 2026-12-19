@@ -70,7 +70,7 @@ DSV41_DSPARK_SPARSE_MARKOV="${DSV41_DSPARK_SPARSE_MARKOV:-1}"
 DSV41_DSPARK_SPARSE_MARKOV_TOPK="${DSV41_DSPARK_SPARSE_MARKOV_TOPK:-1024}"
 DSV41_DSPARK_ADAPTIVE="${DSV41_DSPARK_ADAPTIVE:-1}"
 DSV41_DSPARK_MXFP4_GEMV="${DSV41_DSPARK_MXFP4_GEMV:-1}"
-DSV41_DSPARK_PER_BATCH_DRAFT="${DSV41_DSPARK_PER_BATCH_DRAFT:-0}"
+DSV41_DSPARK_PER_BATCH_DRAFT="${DSV41_DSPARK_PER_BATCH_DRAFT:-1}"
 DSV41_P2B_COOP="${DSV41_P2B_COOP:-2}"
 DSV41_DENSE_GEMV="${DSV41_DENSE_GEMV:-1}"
 DSV41_MHC_DET_SPLITS="${DSV41_MHC_DET_SPLITS:-16}"
@@ -90,7 +90,7 @@ DSV41_MOE_PREFILL_BF16_OUT="${DSV41_MOE_PREFILL_BF16_OUT:-1}"
 DSV41_MOE_PREFILL_FP8="${DSV41_MOE_PREFILL_FP8:-1}"
 DSV41_MHC_PREFILL_FUSED="${DSV41_MHC_PREFILL_FUSED:-1}"
 DSV41_SHORT_PROMPT_GRAPH_SIZE="${DSV41_SHORT_PROMPT_GRAPH_SIZE:-0}"
-DSV41_GRAPH_CONCURRENCY="${DSV41_GRAPH_CONCURRENCY:-1-4,8,16}"
+DSV41_GRAPH_CONCURRENCY="${DSV41_GRAPH_CONCURRENCY:-1-4}"
 DSV41_DECODER_REPLAY_ROWS="${DSV41_DECODER_REPLAY_ROWS:-2670}"
 DSV41_PREFIX_END_FALLBACK="${DSV41_PREFIX_END_FALLBACK:-1}"
 DSV41_PREFIX_REPLY_RETAIN="${DSV41_PREFIX_REPLY_RETAIN:-1}"
@@ -561,9 +561,15 @@ if [[ "$API_GATEWAY" == 1 ]]; then
 fi
 
 # Cudagraph capture sizes are targeted to the priority concurrency list DSV41_GRAPH_CONCURRENCY
-# (default 1-4,8,16: C1..C4, C8 and C16 get exact graphs; this is a capture target, not a cap).
-# For each targeted s: {s*k, s*(k+1)} (the drafter's full block and the uniform verify width; k=3
-# at s=1..4 gives [1,3,4,6,8,9,12,16]). With per-batch tiers, also add s*(k_c+1) for every tier k_c
+# (default 1-4: C1..C4 get exact graphs; this is a capture target, not a cap). C8 and C16 are
+# served without a concurrency cap; by default they run eager. To capture exact C8/C16 graphs,
+# set a per-batch tier schedule that keeps the target verify width at or below P2B_WIDE_ROWS=32
+# and extend DSV41_GRAPH_CONCURRENCY, for example
+#   NUM_SPECULATIVE_TOKENS_PER_BATCH=1-2:5,3-4:3,5-8:2,9-16:1 DSV41_GRAPH_CONCURRENCY=1-4,8,16
+# Uniform k=5 at C8/C16 has verify widths 48/96, above P2B_WIDE_ROWS=32, so those targets must
+# not be captured with uniform drafting (the EXL3 lock-buffer fallback is illegal inside capture).
+# For each targeted s: {s*k, s*(k+1)} (the drafter's full block and the verify width; k=5 at s=1..4
+# gives [1,5,6,10,12,15,18,20,24]). With per-batch tiers, also add s*(k_c+1) for every tier k_c
 # that can apply at a batch size c >= s, because the scheduler picks the next step's width from
 # this step's batch size c and the decode batch can only shrink in between (1-2:5,3-4:3 at 4 seqs
 # gives [1,4,5,6,8,10,12,15,16,20]). Uncaptured batch sizes bucket to the next captured size

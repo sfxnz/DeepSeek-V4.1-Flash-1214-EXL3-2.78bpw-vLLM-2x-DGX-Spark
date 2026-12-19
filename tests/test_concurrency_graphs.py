@@ -6,6 +6,7 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 PATCH_DIR = ROOT / "docker" / "patch"
@@ -58,6 +59,104 @@ class PerBatchDraftCaptureTests(unittest.TestCase):
             [1, 4, 8, 16],
         )
         self.assertEqual(dspark_per_batch_draft.captured_concurrency(lookup, [], 128), [])
+
+
+class DraftLookupPlanTests(unittest.TestCase):
+    def test_uniform_k_uses_filter_only_lookup(self) -> None:
+        spec = SimpleNamespace(uses_dynamic_speculative_decoding=lambda: False)
+        lookup, filter_only = dspark_per_batch_draft.draft_lookup_plan(
+            spec,
+            max_num_reqs=16,
+            k_max=5,
+            num_query_per_req=5,
+            sample_from_anchor=True,
+            build_lookup=lambda *a, **k: self.fail("uniform drafting must not build a tier lookup"),
+        )
+        self.assertTrue(filter_only)
+        self.assertEqual(lookup, [0] + [5] * 16)
+
+    def test_dynamic_varying_tiers_keep_per_batch_execution(self) -> None:
+        spec = SimpleNamespace(
+            uses_dynamic_speculative_decoding=lambda: True,
+            num_speculative_tokens_per_batch_size=[[1, 2, 5], [3, 4, 3]],
+        )
+        calls = []
+
+        def build(tiers, **kwargs):
+            calls.append((tiers, kwargs))
+            return [0] + [5, 5, 3, 3] + [5] * 12
+
+        lookup, filter_only = dspark_per_batch_draft.draft_lookup_plan(
+            spec,
+            max_num_reqs=16,
+            k_max=5,
+            num_query_per_req=5,
+            sample_from_anchor=True,
+            build_lookup=build,
+        )
+        self.assertFalse(filter_only)
+        self.assertEqual(lookup[1:5], [5, 5, 3, 3])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1]["vllm_max_batch_size"], 16)
+        self.assertEqual(calls[0][1]["vllm_num_speculative_tokens"], 5)
+
+    def test_dynamic_constant_or_failed_lookup_falls_back_to_filter_only(self) -> None:
+        spec = SimpleNamespace(
+            uses_dynamic_speculative_decoding=lambda: True,
+            num_speculative_tokens_per_batch_size=[[1, 4, 5]],
+        )
+        lookup, filter_only = dspark_per_batch_draft.draft_lookup_plan(
+            spec,
+            max_num_reqs=8,
+            k_max=5,
+            num_query_per_req=5,
+            sample_from_anchor=True,
+            build_lookup=lambda *a, **k: [0] + [5] * 8,
+        )
+        self.assertTrue(filter_only)
+        self.assertEqual(lookup, [0] + [5] * 8)
+
+        def broken(*a, **k):
+            raise RuntimeError("bad schedule")
+
+        lookup, filter_only = dspark_per_batch_draft.draft_lookup_plan(
+            spec,
+            max_num_reqs=8,
+            k_max=5,
+            num_query_per_req=5,
+            sample_from_anchor=True,
+            build_lookup=broken,
+        )
+        self.assertTrue(filter_only)
+        self.assertEqual(lookup, [0] + [5] * 8)
+
+    def test_anchor_sampling_disabled_never_builds_dynamic_lookup(self) -> None:
+        spec = SimpleNamespace(
+            uses_dynamic_speculative_decoding=lambda: True,
+            num_speculative_tokens_per_batch_size=[[1, 2, 5], [3, 4, 3]],
+        )
+        lookup, filter_only = dspark_per_batch_draft.draft_lookup_plan(
+            spec,
+            max_num_reqs=16,
+            k_max=5,
+            num_query_per_req=5,
+            sample_from_anchor=False,
+            build_lookup=lambda *a, **k: self.fail("anchor sampling disabled must stay stock"),
+        )
+        self.assertTrue(filter_only)
+        self.assertEqual(lookup, [0] + [5] * 16)
+
+
+class RunShGraphDefaultTests(unittest.TestCase):
+    def test_defaults_are_safe_for_uniform_k_and_draft_graphs(self) -> None:
+        run_sh = (ROOT / "run.sh").read_text()
+        recipe = (ROOT / "recipe.yaml").read_text()
+        self.assertIn('DSV41_GRAPH_CONCURRENCY="${DSV41_GRAPH_CONCURRENCY:-1-4}"', run_sh)
+        self.assertIn('DSV41_DSPARK_PER_BATCH_DRAFT="${DSV41_DSPARK_PER_BATCH_DRAFT:-1}"', run_sh)
+        self.assertIn("DSV41_GRAPH_CONCURRENCY: 1-4\n", recipe)
+        self.assertIn("DSV41_DSPARK_PER_BATCH_DRAFT: 1\n", recipe)
+        # Uniform k=5 at C8/C16 would need verify rows 48/96, above the p2b width.
+        self.assertIn("Uniform k=5 at C8/C16 has verify widths 48/96", run_sh)
 
 
 class EngramSnapshotSizingTests(unittest.TestCase):
