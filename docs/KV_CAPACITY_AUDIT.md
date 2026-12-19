@@ -454,13 +454,20 @@ GPU checks for the lead (not run here):
 ## Addendum: 2026-12-19 GPU follow-up (4.0 GiB / 4096)
 
 - The 4.0 GiB / 4096 boot reported 1,851,529 tokens.
-- 4K/16K `pp_novel`: 2,799/3,978 tok/s (two runs each); +3.3% / +6.9% vs the
-  6.0 GiB / 8192 baseline.
-- 64K `pp_novel`: `cudaErrorIllegalAddress` observed in the
-  `dsv41-prefill-empty-cache` hook immediately after JIT of
+- With the mid-prefill empty-cache release enabled, the 64K `pp_novel` request
+  hit `cudaErrorIllegalAddress` in the `dsv41-prefill-empty-cache` hook after
+  15 mid-prefill `empty_cache` releases (longest seq 20,460). The just-in-time
   `_fused_save_compress_norm_kernel`,
-  `_indexer_k_norm_rope_quant_store_kernel`, and `_rope_quant_insert_kernel`.
-  The head worker died with EngineDeadError. No kernel OOM or earlyoom kill
-  was logged. The 64K `pp_warm` run had completed at 3,949 tok/s.
-- Do not enable 4096 for 64K production until the kernel path is fixed. The
-  6.0 GiB / 8192 default remains the verified 64K path.
+  `_indexer_k_norm_rope_quant_store_kernel`, and `_rope_quant_insert_kernel`
+  compiled just before the hook error, but they were not the cause: rerunning
+  the same 64K request with `DSV41_PREFILL_EMPTY_CACHE_TOKENS=0` completed.
+  The head worker died with EngineDeadError; no kernel OOM or earlyoom kill
+  was logged.
+- With `DSV41_PREFILL_EMPTY_CACHE_TOKENS=0` at 4.0 GiB / 4096 / max4, the
+  clean 4K/16K/64K `pp_novel` results were 2,801 / 4,012 / 4,463 tok/s
+  (+3.3% / +7.8% / +4.4% vs the 6.0 GiB / 8192 baseline). The 64K `tg` was
+  51.4 tok/s. The 64K `pp_warm` runs were 4,038 / 4,057 tok/s.
+- Do not enable 4096 with the mid-prefill empty-cache release at 64K. The
+  4.0 GiB / 4096 / empty-cache-off point is a valid prefill Pareto option;
+  the 6.0 GiB / 4096 point still needs host memory. The 6.0 GiB / 8192
+  default remains the verified baseline.
