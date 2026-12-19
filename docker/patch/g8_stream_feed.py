@@ -87,21 +87,53 @@ INSTALL_NEW = '''    def load_weights(self, weights: Iterable[tuple[str, torch.T
 
 
 def install() -> bool:
-    """Rewrite vl_model.py's wrapper load_weights on disk (idempotent)."""
+    """Rewrite vl_model.py's wrapper load_weights on disk (idempotent, race-safe).
+
+    Several vLLM processes (APIServer, EngineCore, the model-inspection subprocess,
+    the zygote) import sitecustomize concurrently and all reach this function. A
+    plain open(path, "w") truncates the file while a sibling process may be
+    importing it, which surfaced as an IndentationError on 2026-12-19. Serialize
+    with an advisory lock and publish the fully written file with os.replace so
+    readers only ever see the complete old or complete new source.
+    """
+    import fcntl
     import os
+    import tempfile
 
     path = os.environ.get(
         "DSV41_VL_MODEL_PATH",
         "/usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4_1/nvidia/vl_model.py",
     )
-    with open(path) as fh:
-        text = fh.read()
-    if MARKER in text:
-        print("dsv41: g8 stream feed already present", flush=True)
-        return True
-    if INSTALL_OLD not in text:
-        raise SystemExit(f"anchor not found in {path} (vl_model.py drifted)")
-    with open(path, "w") as fh:
-        fh.write(text.replace(INSTALL_OLD, INSTALL_NEW))
-    print("dsv41: g8 stream feed installed", flush=True)
-    return True
+    lock_path = os.environ.get("DSV41_VL_MODEL_LOCK", "/tmp/dsv41-g8-stream-feed.lock")
+    with open(lock_path, "w") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            with open(path) as fh:
+                text = fh.read()
+            if MARKER in text:
+                print("dsv41: g8 stream feed already present", flush=True)
+                return True
+            if INSTALL_OLD not in text:
+                raise SystemExit(f"anchor not found in {path} (vl_model.py drifted)")
+            new_text = text.replace(INSTALL_OLD, INSTALL_NEW)
+            # Fail before publishing if the rewrite is not valid Python.
+            compile(new_text, path, "exec")
+            directory = os.path.dirname(path) or "."
+            fd, tmp = tempfile.mkstemp(prefix=".vl_model.", suffix=".py", dir=directory)
+            try:
+                with os.fdopen(fd, "w") as fh:
+                    fh.write(new_text)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.chmod(tmp, os.stat(path).st_mode & 0o7777)
+                os.replace(tmp, path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            print("dsv41: g8 stream feed installed", flush=True)
+            return True
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
