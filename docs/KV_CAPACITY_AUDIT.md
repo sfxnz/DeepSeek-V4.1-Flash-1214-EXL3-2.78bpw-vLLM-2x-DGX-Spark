@@ -449,3 +449,18 @@ GPU checks for the lead (not run here):
   `tests/fixtures/kv_cache_utils_packing_{e15,pr60996}.pin.py`,
   `runs/deepseek-v4.1-flash-1214-exl3-vllm-2x-spark/{PLAN.md,THEORY.md,SCOUT_R3.md}`,
   and the 2026-12-15 head/worker boot logs in the 1214 workspace `.run-state`.
+
+
+## Addendum: 2026-12-19 GPU follow-up (4.0 GiB / 4096)
+
+- The 4.0 GiB / 4096 boot reported 1,851,529 tokens.
+- 4K/16K `pp_novel`: 2,799/3,978 tok/s (two runs each); +3.3% / +6.9% vs the
+  6.0 GiB / 8192 baseline.
+- 64K `pp_novel`: `cudaErrorIllegalAddress` observed in the
+  `dsv41-prefill-empty-cache` hook immediately after JIT of
+  `_fused_save_compress_norm_kernel`,
+  `_indexer_k_norm_rope_quant_store_kernel`, and `_rope_quant_insert_kernel`.
+  The head worker died with EngineDeadError. No kernel OOM or earlyoom kill
+  was logged. The 64K `pp_warm` run had completed at 3,949 tok/s.
+- Do not enable 4096 for 64K production until the kernel path is fixed. The
+  6.0 GiB / 8192 default remains the verified 64K path.
