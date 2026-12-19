@@ -25,6 +25,13 @@ third-party components and upstream contributions:
      (#58132 / #59532 / #59894), PR #74276 (commit 3c1f1a8afc, DeepSeek-V4.1-Flash
      1214 opt-in variant notes and encoding alignment), and fused_inv_rope_fp8_quant.py
      math adapted in docker/patch/prefill_mxfp8_cudnn.py and mla_prefill_fused_f8.
+   - Tool-parser backports in docker/patch/parser_toolcalls.py (2026-12-19):
+     PR #75792 (base 1d65a268ae975eaa583ec3c38eeb482ffff75247, head
+     5ca00bf9cf53239bb95a3568bef2c8badf017df7), slot-aware argument conversion
+     for parallel calls with identical raw arguments; PR #73873 / issue #73872
+     (base 324d14dd3d6292bfeffeb6e955b38fc1a4cc5389, head
+     5cce60f84f11e296cc4c435eddca97a7338c63e7), genuine-token orphan DSML guard
+     with retryable HTTP 503. Both are Apache-2.0.
    - License: Apache License 2.0 (vLLM) + NVIDIA CUDA EULA (container CUDA
      runtime components).
 

@@ -1724,6 +1724,37 @@ def _p_apiserver_prewarm():
 _on_import("vllm.entrypoints.launchers.api_server.entry", "apiserver_prewarm", _p_apiserver_prewarm)
 
 
+# vLLM tool-parser correctness fixes (docker/patch/parser_toolcalls.py):
+# #75792 slot-aware argument conversion for parallel calls with identical raw
+# args, and #73873 genuine-token orphan DSML guard (retryable 503). The
+# installed image predates both, so each parser module is patched when imported.
+def _p_parser_toolcalls(part):
+    import parser_toolcalls
+
+    return parser_toolcalls.install_part(part)
+
+
+for _ptc_mod, _ptc_part in (
+    ("vllm.exceptions", "exceptions"),
+    ("vllm.parser.engine.incremental_lexer", "lexer"),
+    ("vllm.parser.engine.parser_engine_config", "config"),
+    ("vllm.parser.engine.streaming_parser_engine", "streaming"),
+    ("vllm.parser.engine.parser_engine", "engine"),
+    ("vllm.parser.engine.adapters", "adapters"),
+    ("vllm.parser.abstract_parser", "abstract"),
+    ("vllm.parser.deepseek_v4", "v4"),
+    ("vllm.parser.deepseek_v41", "v41"),
+    ("vllm.parser.deepseek_v32", "v32"),
+    ("vllm.tool_parsers.k2_horizon_tool_parser", "k2"),
+    ("vllm.tool_parsers.minicpm5xml_tool_parser", "minicpm5"),
+):
+    _on_import(
+        _ptc_mod,
+        f"parser_toolcalls_{_ptc_part}",
+        (lambda _part=_ptc_part: _p_parser_toolcalls(_part)),
+    )
+
+
 def _p_apiserver_defer_gc_freeze():
     import os
     from vllm.entrypoints.launchers.utils import server_utils
