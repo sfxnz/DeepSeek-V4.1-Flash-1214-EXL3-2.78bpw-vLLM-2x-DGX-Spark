@@ -91,7 +91,7 @@ Port `8000` serves the DeepSeek API via `dsv41-api-gateway` (`deepseek-recipe` 0
 - **Thinking:** Off by default. Enable per request with `"thinking": {"type": "enabled"}` (or `chat_template_kwargs`).
 - **Reasoning effort:** `minimal`/`low` = 50, `medium`/`high`/`xhigh` = 75 (default when thinking is on), `ultra`/`max` = 100.
 - **Fallback:** vLLM-only fields (`structured_outputs`, `guided_*`, `prompt_logprobs`, etc.) pass through to vLLM automatically (`x-dsv41-gateway: fallback`; set `DSV41_GATEWAY_STRICT=1` to disallow fallback).
-- **Concurrency cap:** `MAX_NUM_SEQS=4`, `MAX_MODEL_LEN=500000`, `MAX_NUM_BATCHED_TOKENS=8192` (`2048` is the override for long-prompt-heavy workloads). Read unified memory with `free -h` (never `nvidia-smi`).
+- **Concurrency:** `MAX_NUM_SEQS=128` (vLLM's `SchedulerConfig.DEFAULT_MAX_NUM_SEQS`; override it to shrink the per-request buffers), `MAX_MODEL_LEN=500000`, `MAX_NUM_BATCHED_TOKENS=8192` (`2048` is the override for long-prompt-heavy workloads). Targeted CUDA graphs cover `DSV41_GRAPH_CONCURRENCY=1-4,8,16`; other batch sizes bucket to the next captured size or run eager. Read unified memory with `free -h` (never `nvidia-smi`).
 
 ## Memory & KV Cache
 
@@ -149,7 +149,7 @@ benches/micro.sh --contexts 4096 16384 65536 --runs 2
 | Model | `sfxnz/DeepSeek-V4.1-Flash-1214-EXL3` revision `72eafca558ce82ae241ee81e9937a64e843ce26c` |
 | `--tensor-parallel-size` / `--nnodes` | 2 / 2 |
 | `--max-model-len` | 500000 |
-| `--max-num-seqs` | 4 |
+| `--max-num-seqs` | 128 |
 | `--max-num-batched-tokens` | 8192 |
 | `--kv-cache-dtype` | `fp8` |
 | `--kv-cache-memory` | 6442450944 |
@@ -158,8 +158,8 @@ benches/micro.sh --contexts 4096 16384 65536 --runs 2
 | Engram | disk (`DSV41_ENGRAM_DISK=1`) |
 | `--block-size` | 64 |
 | `--prefix-cache-retention-interval` | 4096 (sliding-window prefix-cache checkpoint every 4096 tokens; vLLM's default 0 keeps only the replay boundary) |
-| Speculative | DSpark (`SPEC=dspark`): uniform `k=5` (`NUM_SPECULATIVE_TOKENS_PER_BATCH=0`) with adaptive verify `DSV41_DSPARK_ADAPTIVE=1` (TAU 0.15) and Blackwell zero-padding MXFP4 MoE GEMV `DSV41_DSPARK_MXFP4_GEMV=1`; set `NUM_SPECULATIVE_TOKENS_PER_BATCH=1-2:5,3-4:3 DSV41_DSPARK_PER_BATCH_DRAFT=1` for the lower-ITL C4 prose Pareto point |
-| CUDA graphs | `FULL_AND_PIECEWISE`, capture sizes {1} ∪ {s·k, s·(k+1)} plus optional short-prompt graph `DSV41_SHORT_PROMPT_GRAPH_SIZE=0` (`[1,5,6,10,12,15,18,20,24]` at uniform k=5, `s <= --max-num-seqs`; 4 target FULL sizes `{6,12,18,24}`, routing `T >= 25` to eager `moe_prefill_tc_fp8`), or {1} ∪ {s·K} ∪ {s·(k_c+1) : s ≤ c} when per-batch tiers are set (`ENFORCE_EAGER=0`, `DSV41_ALLOW_CUDA_GRAPHS=1`) |
+| Speculative | DSpark (`SPEC=dspark`): uniform `k=5` (`NUM_SPECULATIVE_TOKENS_PER_BATCH=0`) with adaptive verify `DSV41_DSPARK_ADAPTIVE=1` (TAU 0.15) and Blackwell zero-padding MXFP4 MoE GEMV `DSV41_DSPARK_MXFP4_GEMV=1`; set `NUM_SPECULATIVE_TOKENS_PER_BATCH=1-2:5,3-4:3 DSV41_DSPARK_PER_BATCH_DRAFT=1` for the lower-ITL C4 prose Pareto point, or `1-2:5,3-4:3,5-8:2,9-16:1 DSV41_DSPARK_PER_BATCH_DRAFT=1` to keep the verify width at or below 32 rows (`P2B_WIDE_ROWS`) through C16 and keep the DSpark MXFP4 GEMV at or below 32 rows. The last tier's k holds for all larger batch sizes |
+| CUDA graphs | `FULL_AND_PIECEWISE`, capture sizes {1} ∪ {s·k, s·(k+1)} for the priority concurrency list `DSV41_GRAPH_CONCURRENCY=1-4,8,16` capped at `--max-num-seqs` plus optional short-prompt graph `DSV41_SHORT_PROMPT_GRAPH_SIZE=0` (`[1,5,6,10,12,15,18,20,24,40,48,80,96]` at uniform k=5 and the default list; target FULL decode sizes `{6,12,18,24,42,48,84,96}`, routing `T >= 25` to eager `moe_prefill_tc_fp8`), or {1} ∪ {s·K} ∪ {s·(k_c+1) : s ≤ c} when per-batch tiers are set; uncaptured sizes bucket to the next captured size or run eager without capping concurrency (`ENFORCE_EAGER=0`, `DSV41_ALLOW_CUDA_GRAPHS=1`) |
 | Engram prefetch / census / gather | `DSV41_ENGRAM_PREFETCH=1` `DSV41_ENGRAM_CENSUS=1` `DSV41_ENGRAM_GATHER_V2=1` |
 | Engram prefill read-ahead | `DSV41_ENGRAM_WILLNEED=1` (gv2 calls with >= 512 rows fadvise their pages before the preadv loop) `DSV41_ENGRAM_PREFILL_AHEAD=1` (the next chunk's rows are read on 8 threads while the current chunk computes, and used only where they match the GPU's hash ids; `DSV41_ENGRAM_ASYNC_CHUNK0=1` default overlaps uncovered chunk-0 Table 0 with Layer 0 and Table 1 with Layers 0..13) `DSV41_ENGRAM_PREFILL_DIRECT=1` (512B O_DIRECT + Linux AIO QD=64 + in-block dedup for cold prefill rows, leaving page cache untouched; `0` restores buffered RWF_NOWAIT+DONTNEED) |
 | lm_head | BF16 default (`DSV41_LMHEAD_MXFP8=1`), or online-quantized MXFP8 when `DSV41_LMHEAD_MXFP8=1` on source BF16 `head.weight` |

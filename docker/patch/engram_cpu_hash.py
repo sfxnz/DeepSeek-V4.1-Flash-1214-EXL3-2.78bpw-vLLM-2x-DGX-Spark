@@ -379,7 +379,7 @@ STAGER_METHODS = MARKER + '''\
                 [IMAGE_SENTINEL_BASE_ID, IMAGE_PAD_ID], dtype=_np.int64
             )
             # Snapshot capacities (decode-shaped; larger batches fall back).
-            self._ch_rmax = 8
+            self._ch_rmax = max(1, int(_os.environ.get("DSV41_ENGRAM_RMAX", "") or 8))
             self._ch_cap = max(128, int(self.max_tokens))
             self._ch_omax = 64
             self._ch_kmax = 8

@@ -106,28 +106,34 @@ STAGER_METHODS = MARKER + '''
             )
             for e in self.engrams
         ]
-        cap = 64
+        # Request and token snapshot bounds come from run.sh: MAX_NUM_SEQS and
+        # MAX_NUM_SEQS * (max speculative tokens + 1). 8/64 keep the old
+        # behavior when the env is unset (for example a host-only test).
+        rmax = max(1, int(_os.environ.get("DSV41_ENGRAM_RMAX", "") or 8))
+        cap = max(1, int(_os.environ.get("DSV41_ENGRAM_PREFETCH_CAP", "") or 64))
         kmax = 8
         self._pf_cap = cap
         self._pf_kmax = kmax
-        self._pf_rmax = 8
+        self._pf_rmax = rmax
         self._pf_pin_ids = _torch.zeros(cap, dtype=_torch.int64, pin_memory=True)
         self._pf_pin_pos = _torch.zeros(cap, dtype=_torch.int64, pin_memory=True)
         self._pf_pin_qsl = _torch.zeros(
             self._pf_rmax + 1, dtype=_torch.int64, pin_memory=True
         )
         self._pf_pin_win = _torch.zeros(
-            8 * self._pf_depth, dtype=_torch.int32, pin_memory=True
+            self._pf_rmax * self._pf_depth, dtype=_torch.int32, pin_memory=True
         )
         # sampled_token_ids: [max_num_reqs-ish, cap] flattened per request
         self._pf_pin_out = _torch.zeros(
-            8 * (cap + 1), dtype=_torch.int64, pin_memory=True
+            self._pf_rmax * (cap + 1), dtype=_torch.int64, pin_memory=True
         )
         # draft_tokens: [num_reqs, k] from speculator.propose()
         self._pf_pin_draft = _torch.zeros(
-            8 * kmax, dtype=_torch.int64, pin_memory=True
+            self._pf_rmax * kmax, dtype=_torch.int64, pin_memory=True
         )
-        self._pf_pin_ns = _torch.zeros(8, dtype=_torch.int64, pin_memory=True)
+        self._pf_pin_ns = _torch.zeros(
+            self._pf_rmax, dtype=_torch.int64, pin_memory=True
+        )
         self._pf_event = _torch.cuda.Event()
         self._pf_stream = _torch.cuda.Stream()
         self._pf_pool = _TPE(max_workers=1)
@@ -140,6 +146,7 @@ STAGER_METHODS = MARKER + '''
         print(
             f"dsv41: engram prefetch v3 armed (ngram={self._pf_ngram} "
             f"heads={self._pf_heads} depth={self._pf_depth} "
+            f"rmax={self._pf_rmax} cap={self._pf_cap} "
             f"layers={self._pf_layers} "
             f"mult={tuple(hs.multipliers.shape)} "
             f"primes={tuple(hs.primes.shape)} "

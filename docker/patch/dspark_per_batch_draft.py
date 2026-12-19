@@ -10,9 +10,11 @@ instead of k_c=3 (M=12, ~4.5 ms + 3 Markov steps), wasting ~4.8 ms/step on C4.
 
 This patch makes DSparkSpeculator draft exactly k_c = dynamic_sd_lookup[num_reqs]
 tokens per request:
-  1. Filters DFlashCudaGraphManager capture descriptors to the exact (s, s*k_c)
-     pairs used at runtime (4 draft graphs instead of 8: (1,5),(2,10),(3,9),(4,12)),
-     saving capture time and VRAM.
+  1. Filters DFlashCudaGraphManager capture descriptors to the (s, s*k_c)
+     pairs whose draft width is in the compiled capture list (for the default
+     priority concurrency list, 4 draft graphs at 4 seqs: (1,5),(2,10),(3,9),
+     (4,12); at a wider MAX_NUM_SEQS only the captured widths are kept, never
+     one graph per request slot), saving capture time and VRAM.
   2. Runs prepare_dflash_inputs, attention metadata, and FULL graph dispatch at
      uniform_token_count = k_c for each batch size s.
   3. Runs _sample_sequential / _sample_sequential_topk for n_spec = k_c steps
@@ -34,6 +36,24 @@ LOG_DISARMED = "dsv41: dspark per-batch draft DISABLED ->"
 def enabled(env=None) -> bool:
     env = os.environ if env is None else env
     return (env.get(ENV_FLAG, "0") or "0") == "1"
+
+
+def captured_concurrency(lookup, capture_sizes, max_num_reqs: int) -> list[int]:
+    """Batch sizes whose per-batch draft width is in the compiled capture list.
+
+    run.sh targets the priority concurrency levels (default 1-4,8,16) and emits
+    s * k_s for each of them, so only those pairs get draft FULL graphs. Other
+    batch sizes bucket into a larger captured descriptor with the same tier k
+    or run eager; concurrency is not capped.
+    """
+    caps = {int(x) for x in (capture_sizes or ())}
+    out: list[int] = []
+    n = min(int(max_num_reqs), len(lookup) - 1)
+    for s in range(1, n + 1):
+        k_c = int(lookup[s])
+        if k_c >= 1 and s * k_c in caps:
+            out.append(s)
+    return out
 
 
 def install(env=None) -> str:
@@ -100,9 +120,16 @@ def install(env=None) -> str:
         full_descs = mgr._capture_descs.get(CUDAGraphMode.FULL)
         if not full_descs:
             return
+        levels = captured_concurrency(
+            lookup,
+            getattr(self.vllm_config.compilation_config, "cudagraph_capture_sizes", None),
+            self.max_num_reqs,
+        )
+        if not levels:
+            return
         wanted = []
         for num_active_loras in mgr.lora_capture_cases:
-            for s in range(1, self.max_num_reqs + 1):
+            for s in levels:
                 k_c = lookup[s]
                 wanted.append(
                     BatchExecutionDescriptor(

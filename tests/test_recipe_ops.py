@@ -216,6 +216,22 @@ class EnvForwardingTests(unittest.TestCase):
         dead = sorted(set(_forward_envs()) - _patch_env_reads() - FORWARDED_ENGINE_ENVS)
         self.assertEqual(dead, [], "nothing reads these; drop them or name the reader")
 
+    def test_engram_snapshot_envs_follow_max_num_seqs_and_verify_width(self) -> None:
+        container_env, dry_run, image_and_args = _harness()
+        res = dry_run(MAX_NUM_SEQS="16", NUM_SPECULATIVE_TOKENS="5")
+        self.assertEqual(res["returncode"], 0, res["stdout"] + res["stderr"])
+        for role in ("head", "worker"):
+            env = container_env(res[role])
+            self.assertEqual(env["DSV41_ENGRAM_RMAX"], "16", role)
+            self.assertEqual(env["DSV41_ENGRAM_PREFETCH_CAP"], "96", role)
+            _, args = image_and_args(res[role])
+            self.assertEqual(args[args.index("--max-num-seqs") + 1], "16", role)
+        res = dry_run(MAX_NUM_SEQS="8", NUM_SPECULATIVE_TOKENS="3")
+        self.assertEqual(res["returncode"], 0, res["stdout"] + res["stderr"])
+        env = container_env(res["head"])
+        self.assertEqual(env["DSV41_ENGRAM_RMAX"], "8")
+        self.assertEqual(env["DSV41_ENGRAM_PREFETCH_CAP"], "32")
+
     def test_forward_envs_are_unique(self) -> None:
         names = [item.split("=", 1)[0] for item in _bash_array("FORWARD_ENVS")]
         self.assertEqual(len(names), len(set(names)))
@@ -1032,8 +1048,8 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertEqual(k, "5")  # uniform k=5 default (NUM_SPECULATIVE_TOKENS_PER_BATCH=0)
         self.assertEqual(_recipe()["serve"]["env"]["NUM_SPECULATIVE_TOKENS_PER_BATCH"], "0")
         self.assertIn("spec_tokens=5", proc.stdout)
-        self.assertIn('"cudagraph_capture_sizes":[1,5,6,10,12,15,18,20,24]', proc.stdout)
-        self.assertIn("seqs=4", proc.stdout)
+        self.assertIn('"cudagraph_capture_sizes":[1,5,6,10,12,15,18,20,24,40,48,80,96]', proc.stdout)
+        self.assertIn("seqs=128", proc.stdout)  # vLLM's SchedulerConfig.DEFAULT_MAX_NUM_SEQS
         self.assertIn("eager=0", proc.stdout)
         self.assertIn("lm_only=0", proc.stdout)
         self.assertNotIn("--language-model-only", proc.stdout)
@@ -1084,6 +1100,58 @@ class RecipeOpsTests(unittest.TestCase):
         proc = _run_sh(COMPILATION_CONFIG=explicit)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn(f"compilation_config={explicit}", proc.stdout)
+
+    def test_targeted_graph_concurrency_keeps_c1_c4_c8_c16_without_a_cap(self) -> None:
+        # C16 gets exact verify/draft graphs, while MAX_NUM_SEQS stays a free concurrency bound:
+        # 16/32/256 produce the same priority graph list, and uncaptured sizes bucket or run eager.
+        want = '"cudagraph_capture_sizes":[1,5,6,10,12,15,18,20,24,40,48,80,96]'
+        for seqs in ("16", "32", "256", "1024"):
+            proc = _run_sh(MAX_NUM_SEQS=seqs)
+            self.assertEqual(proc.returncode, 0, (seqs, proc.stderr))
+            self.assertIn(f"seqs={seqs}", proc.stdout)
+            self.assertIn(want, proc.stdout, seqs)
+        # The priority list is overridable; s beyond MAX_NUM_SEQS is ignored.
+        proc = _run_sh(MAX_NUM_SEQS="16", DSV41_GRAPH_CONCURRENCY="1,4,8,16")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn('"cudagraph_capture_sizes":[1,5,6,20,24,40,48,80,96]', proc.stdout)
+        proc = _run_sh(MAX_NUM_SEQS="8")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn('"cudagraph_capture_sizes":[1,5,6,10,12,15,18,20,24,40,48]', proc.stdout)
+        # Empty (unset) falls back to the recipe default; spaces are stripped, so a spaced
+        # list is valid. Malformed entries and empty effective lists are refused loudly.
+        self.assertEqual(_run_sh(DSV41_GRAPH_CONCURRENCY="").returncode, 0)
+        self.assertEqual(_run_sh(DSV41_GRAPH_CONCURRENCY="1-4,8,16 ").returncode, 0)
+        for bad in (" ", "0", "abc", "4-2", "1,,4"):
+            proc = _run_sh(DSV41_GRAPH_CONCURRENCY=bad)
+            self.assertNotEqual(proc.returncode, 0, bad)
+            self.assertTrue(proc.stderr.strip(), bad)
+        # A priority list above MAX_NUM_SEQS leaves no target and is refused.
+        proc = _run_sh(MAX_NUM_SEQS="4", DSV41_GRAPH_CONCURRENCY="8,16")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("targets no concurrency", proc.stderr)
+
+    def test_per_batch_tiers_keep_verify_width_inside_p2b_wide_rows(self) -> None:
+        # Lead strategy: 1-2:5,3-4:3,5-8:2,9-16:1 with per-batch draft. Verify widths are
+        # 6,16,24,32 at C1,C4,C8,C16 (all <= P2B_WIDE_ROWS=32); the tail above 16 carries k=1.
+        tiers = "1-2:5,3-4:3,5-8:2,9-16:1"
+        proc = _run_sh(NUM_SPECULATIVE_TOKENS_PER_BATCH=tiers, DSV41_DSPARK_PER_BATCH_DRAFT="1")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("seqs=128", proc.stdout)
+        self.assertIn('"cudagraph_capture_sizes":[1,2,3,4,5,6,8,9,10,12,16,24,32]', proc.stdout)
+        self.assertIn('"num_speculative_tokens_per_batch_size":[[1,2,5],[3,4,3],[5,8,2],[9,16,1]]',
+                      proc.stdout)
+        proc = _run_sh(NUM_SPECULATIVE_TOKENS_PER_BATCH=tiers, DSV41_DSPARK_PER_BATCH_DRAFT="1",
+                       DSV41_GRAPH_CONCURRENCY="1,4,8,16")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn('"cudagraph_capture_sizes":[1,2,3,4,5,6,8,12,16,24,32]', proc.stdout)
+        # A tier list may stop early: its last k holds through MAX_NUM_SEQS.
+        short = _run_sh(NUM_SPECULATIVE_TOKENS_PER_BATCH="1-2:5,3-4:3", MAX_NUM_SEQS="16")
+        long = _run_sh(NUM_SPECULATIVE_TOKENS_PER_BATCH="1-2:5,3-16:3", MAX_NUM_SEQS="16")
+        self.assertEqual(short.returncode, 0, short.stderr)
+        self.assertEqual(long.returncode, 0, long.stderr)
+        want = '"cudagraph_capture_sizes":[1,4,5,6,8,10,12,15,16,20,32,40,64,80]'
+        self.assertIn(want, short.stdout)
+        self.assertIn(want, long.stdout)
 
     def test_validate_only_refuses_26gib_kv_pin(self) -> None:
         proc = _run_sh(KV_CACHE_MEMORY="27917287424")
@@ -1270,14 +1338,16 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertIn("`2048` is the override", readme)
         self.assertIn(f"hf download {HUB_MODEL} --revision {HUB_REV}", readme)
 
-    def test_four_session_defaults(self) -> None:
-        """MAX_NUM_SEQS=4 at a 500,000-token window, packed KV groups, batched SWA metadata (perf2).
+    def test_concurrency_defaults(self) -> None:
+        """MAX_NUM_SEQS=128 is vLLM's own default; the 4x256K soak stays the KV qualification.
 
-        4 x 500K fits the 3.875 GiB pool at MAX_NUM_BATCHED_TOKENS=8192 without preemption (CPU:
-        3.82 GiB needed); 4 x 524,288 does not (3.99), so the window is 500,000, not 2^19.
+        The 4-session KV math (4 x 500K at the 3.875 GiB 1017 pool, 500,000 not 2^19) is
+        unchanged; with 2,278,965 FP8 tokens at 6.0 GiB, four full 500K sessions still fit
+        with margin, while KV bounds the admitted concurrency instead of an arbitrary cap.
         """
         env = _recipe()["serve"]["env"]
-        self.assertEqual(env["MAX_NUM_SEQS"], "4")
+        self.assertEqual(env["MAX_NUM_SEQS"], "128")
+        self.assertEqual(env["DSV41_GRAPH_CONCURRENCY"], "1-4,8,16")
         self.assertEqual(env["MAX_MODEL_LEN"], "500000")
         self.assertEqual(env["MAX_NUM_BATCHED_TOKENS"], "8192")
         self.assertEqual(env["DSV41_KV_PACKED_GROUPS"], "1")
@@ -1287,7 +1357,7 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertEqual(env["MM_PROCESSOR_CACHE_GB"], "0.25")
         self.assertEqual(env["PREFIX_CACHE_RETENTION_INTERVAL"], "4096")
         self.assertEqual(int(env["PREFIX_CACHE_RETENTION_INTERVAL"]) % 128, 0)  # scheduler block 128
-        self.assertEqual(_defaults_row("`--max-num-seqs`"), "| `--max-num-seqs` | 4 |")
+        self.assertEqual(_defaults_row("`--max-num-seqs`"), "| `--max-num-seqs` | 128 |")
         self.assertEqual(_defaults_row("`--max-model-len`"), "| `--max-model-len` | 500000 |")
         self.assertIn("DSV41_KV_PACKED_GROUPS=1", _defaults_row("KV cache groups"))
 

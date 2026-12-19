@@ -921,7 +921,7 @@ class SpecTierRunShTests(unittest.TestCase):
     def test_tiers_build_spec_config_and_capture_every_reachable_shape(self) -> None:
         import json
 
-        proc = _validate(NUM_SPECULATIVE_TOKENS_PER_BATCH="1-2:5,3-4:3")
+        proc = _validate(NUM_SPECULATIVE_TOKENS_PER_BATCH="1-2:5,3-4:3", MAX_NUM_SEQS="4")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(_field(proc.stdout, "spec_tokens"), "5")  # the DSpark block is the largest k
         self.assertEqual(json.loads(_field(proc.stdout, "spec_config")), {
@@ -961,7 +961,7 @@ class SpecTierRunShTests(unittest.TestCase):
         self.assertEqual(_field(proc.stdout, "spec_tokens"), "5")
         spec = json.loads(_field(proc.stdout, "spec_config"))
         self.assertNotIn("num_speculative_tokens_per_batch_size", spec)
-        self.assertIn('"cudagraph_capture_sizes":[1,5,6,10,12,15,18,20,24]', proc.stdout)
+        self.assertIn('"cudagraph_capture_sizes":[1,5,6,10,12,15,18,20,24,40,48,80,96]', proc.stdout)
 
     def test_zero_is_one_k(self) -> None:
         for extra in ({}, {"MAX_NUM_SEQS": "2"}, {"SPEC_CONFIG": '{"method":"dspark","num_speculative_tokens":3}'}):
@@ -970,7 +970,7 @@ class SpecTierRunShTests(unittest.TestCase):
             self.assertNotIn("per_batch_size", _field(proc.stdout, "spec_config"), extra)
         proc = _validate(NUM_SPECULATIVE_TOKENS_PER_BATCH="0")
         self.assertEqual(_field(proc.stdout, "spec_tokens"), "5")
-        self.assertIn('"cudagraph_capture_sizes":[1,5,6,10,12,15,18,20,24]', proc.stdout)
+        self.assertIn('"cudagraph_capture_sizes":[1,5,6,10,12,15,18,20,24,40,48,80,96]', proc.stdout)
         self.assertEqual(_validate(SPEC="none", NUM_SPECULATIVE_TOKENS_PER_BATCH="0").returncode, 0)
         proc = _validate(MAX_NUM_SEQS="2", NUM_SPECULATIVE_TOKENS_PER_BATCH="1-2:5,3-4:3")
         self.assertNotEqual(proc.returncode, 0)
@@ -990,8 +990,8 @@ class SpecTierRunShTests(unittest.TestCase):
             ("1-2:5,4:3", {}, "should start at batch size 3"),
             ("1-3:5,3-4:3", {}, "should start at batch size 4"),
             ("2-1:5", {}, "should start at batch size 1"),
-            ("1-2:5", {}, "the tiers stop at batch size 2"),
-            ("1-2:5,3-5:3", {}, "runs past MAX_NUM_SEQS=4"),
+            ("1-2:5,3-5:3", {"MAX_NUM_SEQS": "4"}, "runs past MAX_NUM_SEQS=4"),
+            ("1-2:5,3-130:3", {}, "runs past MAX_NUM_SEQS=128"),
             ("1-4:3", {"SPEC": "none"}, "needs SPEC=dspark"),
             ("1-4:3", {"SPEC_CONFIG": '{"method":"dspark"}'}, "SPEC_CONFIG is set as well"),
         ):
@@ -1021,7 +1021,8 @@ class SpecTierRunShTests(unittest.TestCase):
         spec, comp = (json.loads(x) for x in got["head"])
         self.assertEqual(spec["num_speculative_tokens"], 5)
         self.assertEqual(spec["num_speculative_tokens_per_batch_size"], [[1, 2, 5], [3, 4, 3]])
-        self.assertEqual(comp["cudagraph_capture_sizes"], [1, 4, 5, 6, 8, 10, 12, 15, 16, 20])
+        self.assertEqual(comp["cudagraph_capture_sizes"],
+                         [1, 4, 5, 6, 8, 10, 12, 15, 16, 20, 32, 40, 64, 80])
 
 
 class EndToEndScriptTests(unittest.TestCase):

@@ -131,7 +131,7 @@ STAGER_METHODS = MARKER + '''
                 dtype=_np.int64,
             ).reshape(self._df_nlayers, (self._df_ngram - 1) * self._df_heads)
 
-            self._df_rmax = 8
+            self._df_rmax = max(1, int(_os.environ.get("DSV41_ENGRAM_RMAX", "") or 8))
             self._df_kmax = 8
             self._df_omax = 64
             mt = int(self.max_tokens)

@@ -24,7 +24,7 @@ HCA="${HCA:-rocep1s0f1,roceP2p1s0f1}"
 TP="${TP:-2}"
 NNODES="${NNODES:-2}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-500000}"
-MAX_NUM_SEQS="${MAX_NUM_SEQS:-4}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-128}"
 UTIL="${UTIL:-0.75}"
 KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-fp8}"
 KV_CACHE_MEMORY="${KV_CACHE_MEMORY:-6442450944}"
@@ -90,6 +90,7 @@ DSV41_MOE_PREFILL_BF16_OUT="${DSV41_MOE_PREFILL_BF16_OUT:-1}"
 DSV41_MOE_PREFILL_FP8="${DSV41_MOE_PREFILL_FP8:-1}"
 DSV41_MHC_PREFILL_FUSED="${DSV41_MHC_PREFILL_FUSED:-1}"
 DSV41_SHORT_PROMPT_GRAPH_SIZE="${DSV41_SHORT_PROMPT_GRAPH_SIZE:-0}"
+DSV41_GRAPH_CONCURRENCY="${DSV41_GRAPH_CONCURRENCY:-1-4,8,16}"
 DSV41_DECODER_REPLAY_ROWS="${DSV41_DECODER_REPLAY_ROWS:-2670}"
 DSV41_PREFIX_END_FALLBACK="${DSV41_PREFIX_END_FALLBACK:-1}"
 DSV41_PREFIX_REPLY_RETAIN="${DSV41_PREFIX_REPLY_RETAIN:-1}"
@@ -209,6 +210,8 @@ FORWARD_ENVS=(
   DSV41_ENGRAM_FAST_STAGE=1
   DSV41_ENGRAM_STAGE_THREADS=16
   DSV41_ENGRAM_PREFETCH=
+  DSV41_ENGRAM_RMAX=
+  DSV41_ENGRAM_PREFETCH_CAP=
   DSV41_ENGRAM_PF_DUMP=0
   DSV41_ENGRAM_PREFETCH_DEBUG=0
   DSV41_ENGRAM_CPU_HASH=0
@@ -441,16 +444,18 @@ if [[ "${RESOLVE_SNAPSHOT_ONLY:-0}" == "1" ]]; then
   exit 1
 fi
 
-# DSpark depth per batch size: "lo-hi:k" (or "n:k") tiers joined by commas, e.g. 1-2:5,3-4:3,
-# from batch size 1 to MAX_NUM_SEQS. vLLM's num_speculative_tokens_per_batch_size picks the verify
-# width from the running batch size; DSpark still drafts its full block, so NUM_SPECULATIVE_TOKENS
-# becomes the largest k. The head turns this into SPEC_CONFIG and COMPILATION_CONFIG for both ranks.
-# 0 = one k (NUM_SPECULATIVE_TOKENS): for SPEC=none, a SPEC_CONFIG of your own, or a MAX_NUM_SEQS the tiers do not end at.
+# DSpark depth per batch size: "lo-hi:k" (or "n:k") tiers joined by commas, e.g. 1-2:5,3-4:3,5-8:2,9-16:1,
+# starting at batch size 1 with no gaps or overlaps. A tier may stop before MAX_NUM_SEQS: its last k
+# carries forward to MAX_NUM_SEQS, the same lookup fill vLLM's dynamic SD schedule applies. vLLM's
+# num_speculative_tokens_per_batch_size picks the verify width from the running batch size; DSpark
+# still drafts its full block, so NUM_SPECULATIVE_TOKENS becomes the largest k. The head turns this
+# into SPEC_CONFIG and COMPILATION_CONFIG for both ranks.
+# 0 = one k (NUM_SPECULATIVE_TOKENS): for SPEC=none or a SPEC_CONFIG of your own.
 if [[ "$NUM_SPECULATIVE_TOKENS_PER_BATCH" == 0 ]]; then NUM_SPECULATIVE_TOKENS_PER_BATCH=""; fi
 spec_tier_k=()
 if [[ -n "$NUM_SPECULATIVE_TOKENS_PER_BATCH" ]]; then
   tiers_refuse() {
-    echo "NUM_SPECULATIVE_TOKENS_PER_BATCH=$NUM_SPECULATIVE_TOKENS_PER_BATCH: $1. Want lo-hi:k (or n:k) tiers joined by commas, from batch size 1 to MAX_NUM_SEQS=$MAX_NUM_SEQS with no gap or overlap, each k a positive integer, e.g. 1-2:5,3-4:3; 0 = one k (NUM_SPECULATIVE_TOKENS)." >&2
+    echo "NUM_SPECULATIVE_TOKENS_PER_BATCH=$NUM_SPECULATIVE_TOKENS_PER_BATCH: $1. Want lo-hi:k (or n:k) tiers joined by commas, starting at batch size 1 with no gap or overlap and no range past MAX_NUM_SEQS=$MAX_NUM_SEQS, each k a positive integer, e.g. 1-2:5,3-4:3; a tier may stop early and its last k holds for larger batches; 0 = one k (NUM_SPECULATIVE_TOKENS)." >&2
     exit 1
   }
   [[ "$SPEC" == dspark ]] || tiers_refuse "needs SPEC=dspark"
@@ -458,6 +463,7 @@ if [[ -n "$NUM_SPECULATIVE_TOKENS_PER_BATCH" ]]; then
   spec_tiers_json=""
   spec_next=1
   spec_kmax=0
+  spec_last_k=0
   IFS=',' read -r -a spec_tiers <<<"${NUM_SPECULATIVE_TOKENS_PER_BATCH// /}"
   for tier in "${spec_tiers[@]}"; do
     [[ "$tier" =~ ^([1-9][0-9]*)(-([1-9][0-9]*))?:([1-9][0-9]*)$ ]] || tiers_refuse "malformed tier '$tier'"
@@ -468,8 +474,11 @@ if [[ -n "$NUM_SPECULATIVE_TOKENS_PER_BATCH" ]]; then
     if ((k > spec_kmax)); then spec_kmax="$k"; fi
     spec_tiers_json+="${spec_tiers_json:+,}[$lo,$hi,$k]"
     spec_next=$((hi + 1))
+    spec_last_k="$k"
   done
-  ((spec_next == MAX_NUM_SEQS + 1)) || tiers_refuse "the tiers stop at batch size $((spec_next - 1))"
+  if ((spec_next <= MAX_NUM_SEQS)); then
+    for ((s = spec_next; s <= MAX_NUM_SEQS; s++)); do spec_tier_k[s]="$spec_last_k"; done
+  fi
   NUM_SPECULATIVE_TOKENS="$spec_kmax"
   SPEC_CONFIG='{"method":"dspark","num_speculative_tokens":'"$spec_kmax"',"draft_sample_method":"greedy","num_speculative_tokens_per_batch_size":['"$spec_tiers_json"']}'
 fi
@@ -488,6 +497,11 @@ if [[ -z "${SPEC_CONFIG:-}" ]]; then
       ;;
   esac
 fi
+
+# Engram host snapshot capacities: each snapshot holds one decode step, so its request bound is
+# MAX_NUM_SEQS and its token bound is the widest decode verify width (speculative block + 1).
+DSV41_ENGRAM_RMAX="${DSV41_ENGRAM_RMAX:-$MAX_NUM_SEQS}"
+DSV41_ENGRAM_PREFETCH_CAP="${DSV41_ENGRAM_PREFETCH_CAP:-$(( MAX_NUM_SEQS * (NUM_SPECULATIVE_TOKENS + 1) ))}"
 
 if [[ "$QUANTIZATION" != exl3 && "$FORCE_UNSAFE_QUANT" != 1 ]]; then
   echo "QUANTIZATION=$QUANTIZATION. Native MXFP4 experts plus Engram do not fit 2x Spark UMA. This recipe serves an EXL3 pack. FORCE_UNSAFE_QUANT=1 overrides." >&2
@@ -544,26 +558,68 @@ if [[ "$API_GATEWAY" == 1 ]]; then
   VLLM_API_PORT="$VLLM_PORT"
 fi
 
-# Cudagraph capture sizes match the verify batch: {1} + {s*k, s*(k+1)} for s in 1..MAX_NUM_SEQS.
-# k=3, 4 seqs gives [1,3,4,6,8,9,12,16]; 2 seqs gave [1,3,4,6,8] (R16: +5.5% vs padded k5-era sizes).
-# Per-batch k: s*k for the drafter's full block, and s*(k_c+1) for every c >= s, because the
-# scheduler picks the next step's width from this step's batch size c and the decode batch can
-# only shrink in between (1-2:5,3-4:3 at 4 seqs gives [1,4,5,6,8,10,12,15,16,20]).
+# Cudagraph capture sizes are targeted to the priority concurrency list DSV41_GRAPH_CONCURRENCY
+# (default 1-4,8,16: C1..C4, C8 and C16 get exact graphs; this is a capture target, not a cap).
+# For each targeted s: {s*k, s*(k+1)} (the drafter's full block and the uniform verify width; k=3
+# at s=1..4 gives [1,3,4,6,8,9,12,16]). With per-batch tiers, also add s*(k_c+1) for every tier k_c
+# that can apply at a batch size c >= s, because the scheduler picks the next step's width from
+# this step's batch size c and the decode batch can only shrink in between (1-2:5,3-4:3 at 4 seqs
+# gives [1,4,5,6,8,10,12,15,16,20]). Uncaptured batch sizes bucket to the next captured size
+# through vLLM's padded dispatch or run eager; concurrency is never capped.
 if [[ -z "${COMPILATION_CONFIG:-}" ]]; then
+  graph_conc_raw="${DSV41_GRAPH_CONCURRENCY// /}"
+  if [[ -z "$graph_conc_raw" ]]; then
+    echo "DSV41_GRAPH_CONCURRENCY=$DSV41_GRAPH_CONCURRENCY: must not be empty." >&2
+    exit 1
+  fi
+  IFS=',' read -r -a graph_conc_spec <<<"$graph_conc_raw"
+  graph_concs=()
+  for gc in "${graph_conc_spec[@]}"; do
+    if [[ ! "$gc" =~ ^([1-9][0-9]*)(-([1-9][0-9]*))?$ ]]; then
+      echo "DSV41_GRAPH_CONCURRENCY=$DSV41_GRAPH_CONCURRENCY: malformed entry '$gc' (want n or lo-hi joined by commas, e.g. 1-4,8,16)." >&2
+      exit 1
+    fi
+    g_lo="${BASH_REMATCH[1]}"
+    g_hi="${BASH_REMATCH[3]:-${BASH_REMATCH[1]}}"
+    if ((g_hi < g_lo)); then
+      echo "DSV41_GRAPH_CONCURRENCY=$DSV41_GRAPH_CONCURRENCY: range '$gc' runs backwards." >&2
+      exit 1
+    fi
+    if ((g_lo > MAX_NUM_SEQS)); then
+      continue
+    fi
+    if ((g_hi > MAX_NUM_SEQS)); then
+      g_hi="$MAX_NUM_SEQS"
+    fi
+    for ((g = g_lo; g <= g_hi; g++)); do
+      graph_concs+=("$g")
+    done
+  done
+  if (( ${#graph_concs[@]} == 0 )); then
+    echo "DSV41_GRAPH_CONCURRENCY=$DSV41_GRAPH_CONCURRENCY targets no concurrency at or below MAX_NUM_SEQS=$MAX_NUM_SEQS." >&2
+    exit 1
+  fi
+  mapfile -t graph_concs < <(printf '%s\n' "${graph_concs[@]}" | sort -nu)
   spec_k=0
   if [[ "$SPEC" == dspark ]]; then
     spec_k="$NUM_SPECULATIVE_TOKENS"
   fi
   capture_sizes=(1)
-  for ((s = 1; s <= MAX_NUM_SEQS; s++)); do
+  for s in "${graph_concs[@]}"; do
     if [[ -n "$NUM_SPECULATIVE_TOKENS_PER_BATCH" ]]; then
       if [[ "${DSV41_DSPARK_PER_BATCH_DRAFT:-0}" == "1" ]]; then
         capture_sizes+=($((s * spec_tier_k[s])))
       else
         capture_sizes+=($((s * spec_k)))
       fi
+      seen_ks=" "
       for ((c = s; c <= MAX_NUM_SEQS; c++)); do
-        capture_sizes+=($((s * (spec_tier_k[c] + 1))))
+        k_c="${spec_tier_k[c]:-}"
+        [[ -n "$k_c" ]] || continue
+        if [[ "$seen_ks" != *" $k_c "* ]]; then
+          seen_ks+="$k_c "
+          capture_sizes+=($((s * (k_c + 1))))
+        fi
       done
     else
       capture_sizes+=($((s * spec_k)) $((s * (spec_k + 1))))
@@ -1286,7 +1342,7 @@ if [[ "$ORCHESTRATE" == "auto" && "$ROLE" == "head" ]]; then
       COMPILATION_CONFIG MAX_NUM_BATCHED_TOKENS FORCE_UNSAFE_CTX FORCE_UNSAFE_ENGRAM
       FORCE_UNSAFE_QUANT LOAD_FORMAT QUANTIZATION SNAPSHOT_SHA HF_CACHE MODEL EXTRA_ARGS
       MM_PROCESSOR_CACHE_GB PREFIX_CACHE_RETENTION_INTERVAL API_GATEWAY VLLM_PORT DROP_HOST_CACHES
-      DSV41_SHORT_PROMPT_GRAPH_SIZE SKIP_MM_PROFILING WORKER_CPUSET
+      DSV41_SHORT_PROMPT_GRAPH_SIZE DSV41_GRAPH_CONCURRENCY SKIP_MM_PROFILING WORKER_CPUSET
     )
     worker_env="ROLE=worker ORCHESTRATE=0 DSV41_PATCH_DIR=\$HOME/$WORKER_PATCH_DIR"
     for name in "${worker_config[@]}" "${FORWARD_ENVS[@]%%=*}"; do
