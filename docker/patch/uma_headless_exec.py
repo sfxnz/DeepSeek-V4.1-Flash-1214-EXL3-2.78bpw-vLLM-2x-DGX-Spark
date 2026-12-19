@@ -234,12 +234,34 @@ def install_post_capture_trim() -> str:
         model = getattr(runner, "model", None) if runner is not None else None
         cleared = purge_lazy_exl3_caches(model)
         gc.collect()
+        # Return unused PyTorch CUDA allocator blocks reserved by the profile/dummy
+        # prefill and the cuDNN prewarm to the driver.  Without this the allocator
+        # keeps several GiB cached on a tight 128 GB UMA node and the first real
+        # prefill has no headroom.  Active tensors and captured graph pools are
+        # untouched by empty_cache().
+        cuda_freed = "off"
+        try:
+            import torch as _torch
+
+            if _torch.cuda.is_available():
+                _torch.cuda.synchronize()
+                before_alloc = int(_torch.cuda.memory_allocated())
+                before_reserved = int(_torch.cuda.memory_reserved())
+                _torch.cuda.empty_cache()
+                after_reserved = int(_torch.cuda.memory_reserved())
+                cuda_freed = (
+                    f"{before_reserved / 2**30:.2f}->{after_reserved / 2**30:.2f} GiB "
+                    f"(alloc {before_alloc / 2**30:.2f} GiB)"
+                )
+        except Exception as exc:  # noqa: BLE001
+            cuda_freed = f"error {exc!r}"
         _malloc_trim()
         avail_after, rss_after = _read_proc_mem_summary()
         print(
             f"dsv41: post-capture trim done (lazy_inners_cleared={cleared}, "
             f"rss={rss_before:.1f}->{rss_after:.1f} MiB, "
-            f"MemAvailable={avail_before:.2f}->{avail_after:.2f} GiB)",
+            f"MemAvailable={avail_before:.2f}->{avail_after:.2f} GiB, "
+            f"cuda_cache={cuda_freed})",
             flush=True,
         )
         return res
