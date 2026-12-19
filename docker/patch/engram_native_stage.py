@@ -510,6 +510,18 @@ def _make_stage(orig_stage, torch, image_sentinel_mask):
             self.hashes_ready.record()
             self.hashes_ready.synchronize()
         host = self.hash_host[:n]
+        # In-CUDA-graph overlap (engram_cg_overlap.py): once the native gather
+        # has verified itself, the mapped-buffer background gather + in-graph
+        # wait-copy replaces the synchronous gather + H2D. Any failure disarms
+        # and falls through to the existing path below.
+        cg = getattr(self, "_cg_controller", None)
+        if cg is not None and _STATE["verify_left"] == 0:
+            try:
+                if cg.try_launch(self, n):
+                    self.num_staged = n
+                    return n
+            except Exception as exc:  # noqa: BLE001 - CG is optional
+                cg.disarm(exc, publish_flags=True)
         try:
             nat.gather(self, n)
             if _STATE["verify_left"] > 0:

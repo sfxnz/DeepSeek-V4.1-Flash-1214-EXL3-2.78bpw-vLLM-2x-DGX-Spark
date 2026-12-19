@@ -45,6 +45,7 @@ PATCHES = {
     "engram_prefetch_v3.py": {"DSV41_ENGRAM_PREFETCH": "1"},
     "engram_gather_v2.py": {"DSV41_ENGRAM_GATHER_V2": "1"},
     "engram_native_stage.py": {"DSV41_ENGRAM_NATIVE_STAGE": "1"},
+    "engram_cg_overlap.py": {"DSV41_ENGRAM_CG_OVERLAP": "1"},
     "engram_early_hash.py": {"DSV41_ENGRAM_NATIVE_STAGE": "1", "DSV41_ENGRAM_EARLY_HASH": "1"},
     "engram_native_poll.py": {"DSV41_ENGRAM_NATIVE_STAGE": "1", "DSV41_ENGRAM_NATIVE_POLL": "1"},
     "engram_prefill_ahead.py": {"DSV41_ENGRAM_PREFILL_AHEAD": "1"},

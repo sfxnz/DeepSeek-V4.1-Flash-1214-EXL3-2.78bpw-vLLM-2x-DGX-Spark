@@ -321,6 +321,14 @@ def _install_engram_native_stage(env) -> None:
     print(f"dsv41: engram native stage: {engram_native_stage.install()}", flush=True)
 
 
+def _install_engram_cg_overlap(env) -> None:
+    if (env.get("DSV41_ENGRAM_CG_OVERLAP", "0") or "0") != "1":
+        return
+    import engram_cg_overlap
+
+    print(f"dsv41: engram cg overlap: {engram_cg_overlap.install()}", flush=True)
+
+
 def _install_moe_prefill_tc(env) -> None:
     if (env.get("DSV41_MOE_PREFILL_TC", "0") or "0") != "1":
         return
@@ -380,6 +388,7 @@ def install(env=None) -> None:
         ("p2b_coop", _check_p2b_coop),
         ("engram-prefill-ahead", _install_engram_prefill_ahead),
         ("engram-native-stage", _install_engram_native_stage),
+        ("engram-cg-overlap", _install_engram_cg_overlap),
         ("attn-t2r-dedup", _install_t2r_dedup),
         ("moe-prep-fused", _install_moe_prep_fused),
         ("candidate-mask-bounded", _install_candidate_mask_bounded),
