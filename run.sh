@@ -146,6 +146,20 @@ case "${DSV41_VISION_NO_PAD:-auto}" in
   0|1) ;;
   *) echo "DSV41_VISION_NO_PAD must be auto, 0 or 1" >&2; exit 2 ;;
 esac
+# The API and EngineCore share one interpreter only on an explicit opt-in.
+# Keep an explicitly incompatible launch from masquerading as a successful run.
+case "${DSV41_API_INPROC:-0}" in
+  0) ;;
+  1)
+    DSV41_HEAD_INPROC="${DSV41_HEAD_INPROC:-1}"
+    DSV41_STARTUP_ZYGOTE="${DSV41_STARTUP_ZYGOTE:-0}"
+    if [[ "$DSV41_HEAD_INPROC" != 1 || "$DSV41_STARTUP_ZYGOTE" != 0 ]]; then
+      echo "DSV41_API_INPROC=1 requires DSV41_HEAD_INPROC=1 and DSV41_STARTUP_ZYGOTE=0" >&2
+      exit 2
+    fi
+    ;;
+  *) echo "DSV41_API_INPROC must be 0 or 1" >&2; exit 2 ;;
+esac
 DSV41_STARTUP_ZYGOTE="${DSV41_STARTUP_ZYGOTE:-1}"
 DSV41_DIRECT_LOADER="${DSV41_DIRECT_LOADER:-1}"
 DSV41_KV_PREALLOC_BYTES="${DSV41_KV_PREALLOC_BYTES:-0}"
@@ -371,6 +385,7 @@ FORWARD_ENVS=(
   DSV41_POST_LOAD_PINNED_TRIM=0
   DSV41_DSPARK_ANCHOR_ONLY_TAU=0
   DSV41_HEAD_INPROC=0
+  DSV41_API_INPROC=0
   DSV41_DSPARK_DEFER_VOCAB=0
   DSV41_ROPE_RUNTIME=0
   DSV41_PRIORITY_GRAPHS=0

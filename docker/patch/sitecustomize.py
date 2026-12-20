@@ -2118,6 +2118,7 @@ def _p_startup_zygote_multiproc():
 
 _on_import("vllm.utils.system_utils", "startup_zygote_mp", _p_startup_zygote_mp)
 _on_import("vllm.v1.engine.utils", "startup_zygote_engine_utils", _p_startup_zygote_engine_utils)
+_on_import("vllm.v1.engine.utils", "api_inproc", lambda: __import__("api_inproc").install(), required=True)
 _on_import("vllm.v1.executor.multiproc_executor", "startup_zygote_multiproc", _p_startup_zygote_multiproc)
 
 

@@ -37,6 +37,7 @@ REQUIRED = {
     "priority_graphs",
     "rope_runtime",
     "head_inproc",
+    "api_inproc",
     "dspark_alias",
     "compression_ring",
 }

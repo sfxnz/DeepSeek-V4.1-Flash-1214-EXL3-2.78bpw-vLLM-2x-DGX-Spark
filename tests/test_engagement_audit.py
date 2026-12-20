@@ -227,6 +227,20 @@ class AuditTests(unittest.TestCase):
         disabled = "dsv41: head in-process worker DISABLED (unsupported head configuration)"
         self.assertEqual(ea.audit({"head": good + disabled}, env), ["head: " + disabled])
 
+    def test_inline_api_requires_engine_and_worker_markers_only_on_head(self):
+        env = dict(DEFAULT_ENV, DSV41_HEAD_INPROC="1", DSV41_API_INPROC="1", API_GATEWAY="1")
+        engine = "dsv41: API in-process EngineCore engaged"
+        worker = "dsv41: head in-process worker engaged"
+        good = ENGAGED + f"{worker} pid=1 rank=0\n{ea.HEAD_WAKEUP}\n{engine} pid=1\n"
+        logs = {"head": good, "worker": ENGAGED, "gateway": GATEWAY_ENGAGED}
+        self.assertEqual(ea.audit(logs, env), [])
+        for marker, source in ((engine, "api_inproc.py"), (worker, "head_inproc.py"),
+                               (ea.HEAD_WAKEUP, "head_inproc.py")):
+            partial = dict(logs, head=good.replace(marker, ""), worker=good)
+            self.assertEqual(ea.audit(partial, env), [f"head: missing {marker!r} ({source})"])
+        disabled = "dsv41: API in-process EngineCore DISABLED (unsupported configuration)"
+        self.assertEqual(ea.audit(dict(logs, head=good + disabled), env), ["head: " + disabled])
+
     def test_pinned_startup_guard_requires_worker_dispatch_and_restore(self):
         env = dict(DEFAULT_ENV, DSV41_STARTUP_TP_GUARD="1")
         active = "dsv41: startup TP1 guard active for pinned KV profile"

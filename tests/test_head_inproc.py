@@ -133,6 +133,24 @@ class HeadWorkerTests(unittest.TestCase):
         self.assertFalse(hi.enabled({hi.ENV: "0"}))
         self.assertTrue(hi.enabled({hi.ENV: "1"}))
 
+    def test_only_inline_core_can_own_a_worker_in_the_api_process(self):
+        self.enterContext(patch.object(hi.mp, "current_process", return_value=Obj(name="MainProcess")))
+        self.enterContext(patch.dict(hi.os.environ, {"DSV41_API_INPROC": "1"}))
+        m = fake_module()
+        hi._patch(m)
+        self.assertEqual(m.WorkerProc.make_worker_process(**arguments()), "spawned")
+        with patch.object(threading.current_thread(), "_dsv41_inline_core", True, create=True), \
+                patch.object(threading.current_thread(), "_dsv41_inline_worker", None, create=True):
+            with self.assertRaisesRegex(RuntimeError, "requires rank-zero"):
+                m.WorkerProc.make_worker_process(**{**arguments(), "inherited_fds": []})
+            h = m.WorkerProc.make_worker_process(**arguments())
+            self.addCleanup(h.proc.sentinel.close)
+            self.addCleanup(h.ready_pipe.close)
+            self.addCleanup(m.MultiprocExecutor._ensure_worker_termination, [h.proc])
+            self.assertIs(threading.current_thread()._dsv41_inline_worker, h.proc)
+            self.assertTrue(h.ready_pipe.poll(3))
+            self.assertEqual(h.ready_pipe.recv()["status"], "READY")
+
     def test_unsupported_execution_preserves_stock_behavior(self):
         m = fake_module()
         old_stop = m.MultiprocExecutor._ensure_worker_termination
@@ -230,6 +248,7 @@ class HeadWorkerTests(unittest.TestCase):
                 with self.assertRaises(EOFError):
                     h.ready_pipe.recv()
                 self.assertTrue(releasing.wait(2))
+                self.assertIsNone(h.proc.exitcode)
                 self.assertFalse(h.proc.sentinel.poll())
             finally:
                 release.set()
@@ -276,6 +295,38 @@ class HeadWorkerTests(unittest.TestCase):
         self.assertTrue(any("async output failed" in entry for entry in errors.output))
         self.assertEqual(h.proc.exitcode, 1)
         self.assertEqual(m.events[-1], "shutdown")
+
+    def test_copy_failure_during_cancellation_fails_worker(self):
+        m = fake_module()
+
+        def fail_during_stop(_worker, _output):
+            if not m.stopped.wait(2):
+                raise TimeoutError("worker did not receive stop")
+            raise RuntimeError("copy failed after stop")
+
+        m.WorkerProc.enqueue_output = fail_during_stop
+        h = self.start(m, arguments())
+        self.assertTrue(m.serving.wait(2))
+        with self.assertLogs("head_inproc", "ERROR") as errors:
+            m.MultiprocExecutor._ensure_worker_termination([h.proc])
+        self.assertTrue(any("copy failed after stop" in line for line in errors.output))
+        self.assertEqual(h.proc.exitcode, 1)
+        self.assertEqual(m.events[-1], "shutdown")
+
+    def test_inline_copy_outlives_grace_and_releases_model_after_completion(self):
+        m = fake_module()
+        m.envs.VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS = 0
+        worker = hi._worker_class(m)()
+        worker._inline_owner = True
+        worker.worker = Obj()
+        worker.async_output_queue = queue.Queue()
+        copier = worker.async_output_copy_thread = Mock()
+        copier.is_alive.side_effect = [True, True]
+        copier.join.side_effect = lambda **kw: m.events.append("grace" if kw else "copy done")
+        with self.assertLogs("head_inproc", "ERROR"):
+            worker.shutdown()
+        self.assertTrue(worker.output_failed.is_set())
+        self.assertEqual(m.events, ["grace", "copy done", "shutdown"])
 
     def test_wakes_both_directions_and_leaves_remote_queue_untouched(self):
         m = fake_module()

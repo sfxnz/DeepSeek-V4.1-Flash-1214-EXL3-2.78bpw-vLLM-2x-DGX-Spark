@@ -114,6 +114,12 @@ The default 1214 launch uses the checkpoint's causal image layout. Each image oc
 
 ## Memory & KV Cache
 
+`DSV41_API_INPROC=1 ./run.sh` is an experimental way to reduce duplicate Python memory on the head. It runs EngineCore and rank zero in dedicated threads in vLLM's API process. The optional gateway remains separate. The default is off. Opting in sets `DSV41_HEAD_INPROC=1` and `DSV41_STARTUP_ZYGOTE=0` when unset. Explicit conflicts stop the launch.
+
+The supported path uses the pinned vLLM image, one API server, two nodes, TP2 and DSpark. Unsupported topologies retain vLLM's process manager. Check the head log for `API in-process EngineCore engaged` and `head in-process worker engaged` with the same PID, plus `rank-zero local SHM event wakeups engaged`. A fallback fails `AUDIT=strict`. Recheck C1 and concurrent throughput for GIL contention before increasing KV allocation.
+
+Use `./stop.sh` as usual. The API main thread handles signals. Request cancellation, scheduler utilities and multimodal queues keep their vLLM protocol. A late GPU teardown can outlive the API's shutdown wait. The process stays alive until its core and worker finish. If the stop command times out, inspect the logs and retry `./stop.sh`.
+
 `DSV41_ROPE_RUNTIME=1` builds both FP32 position tables for the configured `MAX_MODEL_LEN`. A 65,536-token launch materialized 32 MiB of tables per rank, saving 480 MiB. At 500,000 tokens the calculated saving is 267.86 MiB. The full 1,048,576-token window keeps every row. The frequency calculation uses the original model configuration at every length.
 
 The lazy-vision 1214 model reported about **98.66 GiB** per rank at load on the tested e23-1214 image. The Engram tables stay on NVMe. Both ranks load the vision encoder and aligner on demand. Budget for their temporary weights (about 926 MiB per rank with the standard path), activations, CUDA graphs, driver memory, pinned buffers and host processes. On GB10 they all draw from the same memory pool. Check both hosts for swap-out and memory pressure before and during prefill, decode and image requests.
@@ -270,6 +276,7 @@ The base image is `vllm/vllm-openai:deepseekv41-flash-0909@sha256:d84a123255b822
 
 - `startup_tp_guard.py` uses the [vLLM GPU worker and PyNccl interfaces](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm) at 179dd0fa9 (Apache-2.0) to keep the follower responsive to shutdown during its startup profile.
 - `head_inproc.py` implements vLLM's `MultiprocExecutor` and `WorkerProc` startup and shutdown protocol, including the `MessageQueue` and `SpinCondition` shared-memory wakeup contract.
+- `api_inproc.py` uses the [vLLM project's EngineCoreProc, CoreEngineProcManager and AsyncMPClient](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/v1/engine) interfaces at `179dd0fa9` (Apache-2.0). `python3 tests/check_api_inproc_native.py /path/to/vllm` checks the pinned methods from a local package source tree. The CPU check used Brian Granger and Min Ragan-Kelley's [PyZMQ 27.3.0](https://github.com/zeromq/pyzmq) and Jim Crist-Harif's [msgspec 0.23.0](https://github.com/msgspec/msgspec), both BSD-3-Clause.
 - `rope_runtime.py` uses the [vLLM DeepSeek-V4.1 RoPE builder](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/models/deepseek_v4_1/common) and `DeepseekV4ScalingRotaryEmbedding` from `179dd0fa9` (Apache-2.0). `tests/check_rope_native.py` reads those methods from a local copy of the same source.
 - `priority_graphs.py` uses the target and DSpark capture and dispatch interfaces. `dspark_alias.py` uses the shared vocabulary loader. The fused prefill adapters use the math in `fused_inv_rope_fp8_quant.py`.
 - `dspark_route_audit.py` relies on vLLM's draft query layout. `vision_rank0_only.py` uses its DeepSeek-V4.1 vision modules and `AutoWeightsLoader`.

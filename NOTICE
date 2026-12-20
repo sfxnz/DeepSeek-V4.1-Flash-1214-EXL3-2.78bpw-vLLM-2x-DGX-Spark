@@ -53,6 +53,15 @@ pinned image's implementation and interfaces.
   EOF protocol in vllm/v1/executor/multiproc_executor.py. Its local wakeup
   adapter follows the MessageQueue and SpinCondition shared-memory protocol
   in vllm/distributed/device_communicators/shm_broadcast.py.
+- api_inproc.py uses the vLLM project EngineCoreProc, CoreEngineProcManager
+  and AsyncMPClient interfaces at 179dd0fa9 (Apache-2.0).
+  https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/v1/engine
+  tests/check_api_inproc_native.py reads these methods from local source.
+  The CPU check imports two external BSD-3-Clause test dependencies.
+  PyZMQ 27.3.0, Brian Granger and Min Ragan-Kelley
+  https://github.com/zeromq/pyzmq
+  msgspec 0.23.0, Jim Crist-Harif
+  https://github.com/msgspec/msgspec
 - rope_runtime.py uses the DeepSeek-V4.1 RoPE builder and
   DeepseekV4ScalingRotaryEmbedding interfaces in vLLM 179dd0fa9.
   tests/check_rope_native.py compares the pinned cache and key methods

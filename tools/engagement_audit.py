@@ -99,6 +99,7 @@ PATCHES = {
     "startup_boot_cache.py": {"DSV41_BOOT_SELFTEST_CACHE": "1"},
     "startup_zygote.py": {"DSV41_STARTUP_ZYGOTE": "1"},
     "head_inproc.py": {"DSV41_HEAD_INPROC": "1"},
+    "api_inproc.py": {"DSV41_API_INPROC": "1"},
     "uma_pool_pacing.py": {"DSV41_UMA_POOL_PACING": "1"},
     "startup_tp_guard.py": {"DSV41_STARTUP_TP_GUARD": "1"},
     "uma_headless_exec.py": {"DSV41_HEADLESS_INPROC": "1"},
@@ -118,6 +119,7 @@ PATCHES = {
 }
 # Scheduler/EngineCore-only patches run on head only (headless worker has no EngineCore).
 HEAD_ONLY_PATCHES = frozenset({
+    "api_inproc.py",
     "head_inproc.py",
     "prefix_end_fallback.py",
     "prefix_reply_retain.py",

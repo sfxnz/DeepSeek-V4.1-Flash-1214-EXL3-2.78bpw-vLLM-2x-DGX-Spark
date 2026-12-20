@@ -290,6 +290,22 @@ class EnvForwardingTests(unittest.TestCase):
         worker_tail[worker_tail.index("--mm-processor-cache-gb") + 1] = "0.25"
         self.assertEqual(head_tail, worker_tail)
 
+    def test_inline_api_opt_in_and_incompatible_combinations(self) -> None:
+        container_env, dry_run, _ = _harness()
+        self.assertEqual(_forward_envs()["DSV41_API_INPROC"], "0")
+        res = dry_run(DSV41_API_INPROC="1", API_GATEWAY="1")
+        self.assertEqual(res["returncode"], 0, res["stderr"])
+        for role in ("head", "worker"):
+            env = container_env(res[role])
+            self.assertEqual(env["DSV41_API_INPROC"], "1")
+            self.assertEqual(env["DSV41_HEAD_INPROC"], "1")
+            self.assertEqual(env["DSV41_STARTUP_ZYGOTE"], "0")
+        self.assertNotIn("DSV41_API_INPROC", container_env(res["gateway"]))
+        for conflict in ({"DSV41_HEAD_INPROC": "0"}, {"DSV41_STARTUP_ZYGOTE": "1"}):
+            res = dry_run(DSV41_API_INPROC="1", **conflict)
+            self.assertEqual(res["returncode"], 2)
+            self.assertIn("DSV41_API_INPROC=1 requires", res["stderr"])
+
     def test_1214_runtime_overrides_reach_both_ranks(self) -> None:
         container_env, dry_run, image_and_args = _harness()
         switches = dict(DSV41_CED_WAVEFRONT="1", DSV41_VISION_STREAM_BLOCKS="1",
