@@ -503,6 +503,40 @@ class RmixAuditTests(unittest.TestCase):
                 module.p2b_fused_moe_rmix(*self.args(layer))
         return cfg, output.getvalue()
 
+    def test_eager_native_opt_out_requires_tc_receipts_for_every_layer_and_rank(self) -> None:
+        cfg, native = self.receipts()
+        output = io.StringIO()
+
+        def run(*args):
+            return args[0]
+
+        mod = SimpleNamespace(run=run)
+        layers = [self.layer(i) for i in range(40)]
+        with redirect_stdout(output):
+            for layer in layers:
+                rmix_audit.observe(mod, layer, tc=True)
+            mod.run(None, 1, 2, 3, layers[0], 5, 6, 7, 8)
+            mod.run(0, 1, 2, 3, layers[0])
+            self.assertEqual(output.getvalue(), "")
+            for i, layer in enumerate(layers):
+                self.assertEqual(mod.run(i, 1, 2, 3, layer, 5, 6, 7, 8), i)
+        self.assertIs(mod.run, run)
+        self.assertEqual(output.getvalue(), native.replace(rmix_audit.LOG_ENGAGED, rmix_audit.LOG_TC))
+        env = dict(COOP, DSV41_RMIX_REQUIRED="1", DSV41_MOE_PREFILL_TC="1", DSV41_MOE_PREP_FUSED="1",
+                   VLLM_EXL3_MOE_KERNEL=" ExLlamaV3 ", ENFORCE_EAGER="1")
+        head = ENGAGED + "dsv41: moe prefill tc self-check ok (rmix 3-bucket fp8=1 finite check)\n"
+        logs = dict(head=head + output.getvalue(), worker=head + output.getvalue())
+        self.assertEqual(ea.audit(logs, env, cfg), [])
+        self.assertTrue(ea.audit(dict(logs, worker=head + native), env, cfg))
+        self.assertTrue(ea.audit(logs, env, None))
+        self.assertTrue(ea.audit({"head": logs["head"]}, env, cfg))
+        self.assertTrue(ea.audit(logs, dict(env, VLLM_EXL3_MOE_KERNEL="auto"), cfg))
+        self.assertTrue(ea.audit(logs, dict(env, VLLM_EXL3_MOE_KERNEL="native"), cfg))
+        coop = dict(env, VLLM_EXL3_MOE_KERNEL="native", DSV41_P2B_COOP="0", DSV41_MOE_PREP_FUSED="0")
+        self.assertEqual(ea.audit(logs, coop, cfg), [])
+        cfg["quantization_config"]["expert_bits_per_expert"]["4"]["gu"] = [3, 2, 4]
+        self.assertTrue(ea.audit(logs, env, cfg))
+
     def test_require_exact_ordered_k_tables_for_every_layer_and_rank(self) -> None:
         cfg, receipts = self.receipts()
         good = ENGAGED + receipts

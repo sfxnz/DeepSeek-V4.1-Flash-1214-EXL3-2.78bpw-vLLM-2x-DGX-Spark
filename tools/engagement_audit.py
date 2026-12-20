@@ -241,9 +241,20 @@ def _span(layers: list[int]) -> str:
     return ",".join(runs)
 
 
+def _tc_only(env) -> bool:
+    """Explicit native opt-out on a pack that requires per-expert TC kernels."""
+    return env.get("DSV41_RMIX_REQUIRED") == "1" and (
+        env.get("VLLM_EXL3_MOE_KERNEL", "").strip().lower() == "exllamav3"
+        or env.get("DSV41_P2B_COOP", "2") != "2"
+    )
+
+
 def _coverage(config: dict | None, env, patch_dir: Path):
     """Return problems, uniform-layer markers and per-expert dispatch markers."""
-    if config is None or not all(env.get(k, "") == v for k, v in DATAFLOW_GATE.items()):
+    tc = _tc_only(env)
+    if config is None:
+        return (["pack: per-expert TC audit requires --pack-config"] if tc else []), [], {}
+    if not tc and not all(env.get(k, "") == v for k, v in DATAFLOW_GATE.items()):
         return [], [], {}
     try:
         pairs, tables = _pack_layout(config)
@@ -253,15 +264,25 @@ def _coverage(config: dict | None, env, patch_dir: Path):
     problems, expected, rmix = [], [], {}
     if tables:
         observer = patch_dir / "rmix_audit.py"
-        if not (patch_dir / "widen_p2b_rmix.py").is_file():
+        if not tc and not (patch_dir / "widen_p2b_rmix.py").is_file():
             problems.append("pack: per-expert K requires the p2b rmix kernel (widen_p2b_rmix.py)")
         if not observer.is_file():
             problems.append("pack: missing per-expert K dispatch observer (rmix_audit.py)")
         else:
-            prefix, = markers(observer)["LOG_ENGAGED"]
+            if tc:
+                prefix = constants(observer, ("LOG_TC",))["LOG_TC"]
+            else:
+                prefix, = markers(observer)["LOG_ENGAGED"]
             for layer, (gu, down) in tables.items():
                 digest = hashlib.sha256(gu + down).hexdigest()
                 rmix[layer] = f"{prefix} layer={layer} experts={len(gu)} layout={digest}"
+    if tc:
+        if not tables:
+            problems.append("pack: missing per-expert K tables for TC audit")
+        for (kgu, kd), layers in sorted(pairs.items()):
+            if not {kgu, kd} <= {2, 3, 4}:
+                problems.append(f"pack: unsupported TC K_gu/K_d={kgu}/{kd} (layers {_span(layers)})")
+        return problems, [], rmix
     for (kgu, kd), layers in sorted(pairs.items()):
         ok = kgu in sup["k"] and kd in sup["k"] and (kgu == kd or sup["mixed"])
         if not ok:
@@ -301,6 +322,9 @@ def expectations(env) -> tuple[list[tuple[str, str]], list[str]]:
         expected.extend((name, m) for m in markers(PATCH_DIR / name)["LOG_ENGAGED"])
     if all(env.get(k, "") == v for k, v in BREAKABLE_GATE.items()):
         expected.append(("vllm", BREAKABLE_CUDAGRAPH))
+    if _tc_only(env) and env.get("VLLM_EXL3_MOE_KERNEL", "").strip().lower() == "exllamav3":
+        # This backend never enters the native prep function or dataflow kernel.
+        expected = [(name, m) for name, m in expected if name not in {"widen_p2b_dataflow.py", "moe_prep_fused.py"}]
     return expected, disarm
 
 
@@ -379,10 +403,11 @@ def audit(logs: dict[str, str], env, pack_config: dict | None = None) -> list[st
     if len(rmix) == BACKBONE_LAYERS:
         # Only the uniform binding emits the generic dataflow marker.
         expected = [(label, m) for label, m in expected if label != "widen_p2b_dataflow.py"]
+    binding = "tc" if _tc_only(env) else "p2b"
     if rmix and env.get("NNODES", "2") == "2":
         for rank in ("head", "worker"):
             if rank not in logs:
-                problems.append(f"{rank}: missing log for p2b rmix audit")
+                problems.append(f"{rank}: missing log for {binding} rmix audit")
     expected = expected + per_k
     if all(env.get(k, "") == v for k, v in GATEWAY_GATE.items()):
         for marker in markers(GATEWAY_SRC)["LOG_ENGAGED"]:
@@ -393,7 +418,7 @@ def audit(logs: dict[str, str], env, pack_config: dict | None = None) -> list[st
             continue
         missing = [layer for layer, marker in rmix.items() if marker not in text]
         if missing:
-            problems.append(f"{rank}: missing p2b rmix dispatch or K layout mismatch for layers {_span(missing)}")
+            problems.append(f"{rank}: missing {binding} rmix dispatch or K layout mismatch for layers {_span(missing)}")
         for label, marker in expected:
             if rank == "worker" and label in HEAD_ONLY_PATCHES:
                 continue

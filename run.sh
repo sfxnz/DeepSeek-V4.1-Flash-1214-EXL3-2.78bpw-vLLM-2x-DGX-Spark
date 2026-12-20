@@ -697,6 +697,7 @@ fi
 # this step's batch size c and the decode batch can only shrink in between (1-2:5,3-4:3 at 4 seqs
 # gives [1,4,5,6,8,10,12,15,16,20]). Uncaptured batch sizes bucket to the next captured size
 # through vLLM's padded dispatch or run eager; concurrency is never capped.
+capture_list=  # Nonempty only for the graph plan generated in this invocation.
 if [[ -z "${COMPILATION_CONFIG:-}" ]]; then
   graph_conc_raw="${DSV41_GRAPH_CONCURRENCY// /}"
   if [[ -z "$graph_conc_raw" ]]; then
@@ -895,7 +896,7 @@ ensure_weights() {
 # worker invocation. A per-expert pack has variable offsets. The stock fused
 # fallback accepts only one K per layer, even when an expert uses fewer bits.
 check_routed_pack() {
-  local kind
+  local kind expected="$DSV41_RMIX_REQUIRED"
   kind="$(python3 -c '
 import json, sys
 with open(sys.argv[1]) as f:
@@ -910,11 +911,32 @@ print(("rmix" if q.get("expert_bits_per_expert") else "exl3") if q.get("quant_me
       echo "Per-expert mixed-K requires DSV41_MOE_PREFILL_TC=1 DSV41_MOE_PREFILL_FP8=1 DSV41_FAST_LOAD=1 DSV41_PATCH_STRICT=1." >&2
       return 1
     fi
+    # e23 mixed-K capture must stay on native P2B. Adjust generated
+    # plans only. User-supplied compilation configs remain authoritative.
+    if [[ -n "$capture_list" && "$QUANTIZATION" == exl3 ]]; then
+      if [[ "$DSV41_P2B_COOP" != 2 || "${VLLM_EXL3_MOE_KERNEL,,}" =~ ^[[:space:]]*exllamav3[[:space:]]*$ ]]; then
+        if [[ "$ENFORCE_EAGER" != 1 ]]; then
+          echo "Mixed-K native P2B disabled. Using eager execution on both ranks." >&2
+        fi
+        ENFORCE_EAGER=1
+        DSV41_PRIORITY_GRAPHS=0
+      elif [[ "$DSV41_P2B_WIDE" == 0 && "$ENFORCE_EAGER" != 1 ]]; then
+        # _NATIVE_MOE_CONTRACT_ROWS in vllm-exl3 d3cfd39 without the wide extension.
+        local narrow
+        narrow="$(tr ',' '\n' <<<"$capture_list" | awk '$1 <= 8' | paste -sd, -)"
+        COMPILATION_CONFIG="${COMPILATION_CONFIG/"[$capture_list]"/"[$narrow]"}"
+      fi
+      capture_list=
+    fi
   elif [[ "$DSV41_MOE_RMIX_FIXED" == 1 || "$DSV41_MOE_RMIX_FP16_DN" == 1 ]]; then
     echo "DSV41_MOE_RMIX options require an EXL3 per-expert mixed-K snapshot." >&2
     return 1
   elif [[ "$kind" != exl3 && "$QUANTIZATION" == exl3 && "$FORCE_UNSAFE_QUANT" != 1 ]]; then
     echo "Snapshot $SNAPSHOT is not an EXL3 pack (quant_method!=exl3)." >&2
+    return 1
+  fi
+  if [[ "${ROLE:-}" == worker && -n "${DSV41_PATCH_SHA:-}" && "$expected" != "$DSV41_RMIX_REQUIRED" ]]; then
+    echo "Mixed-K layout differs between head and worker snapshots." >&2
     return 1
   fi
 }
@@ -1667,17 +1689,18 @@ if [[ "$ORCHESTRATE" == "auto" && "$ROLE" == "head" ]]; then
     patch_sha="$(patch_digest "$PATCH_DIR")"
     WORKER_PATCH_DIR=".cache/dsv41-1214/patches/$patch_sha"
     worker_env="ROLE=worker ORCHESTRATE=0 DSV41_PATCH_DIR=\$HOME/$WORKER_PATCH_DIR DSV41_PATCH_SHA=$patch_sha"
-    for name in "${worker_config[@]}" "${FORWARD_ENVS[@]%%=*}"; do
-      worker_env+=" $name=$(printf '%q' "${!name:-}")"
-    done
-    # The head turned the tiers into SPEC_CONFIG and COMPILATION_CONFIG above; the worker takes those as they are.
-    worker_env+=" NUM_SPECULATIVE_TOKENS_PER_BATCH=0"
     # Preflight both nodes (image, weights, EXL3 config; the gateway's wheel on the head) before any container starts.
     log "Preflight $(host_short)"
     ensure_image
     ensure_weights
     ensure_gateway
     HEAD_PREFLIGHT_DONE=1
+    # Serialize after checking the head snapshot so both ranks use its final graph plan.
+    for name in "${worker_config[@]}" "${FORWARD_ENVS[@]%%=*}"; do
+      worker_env+=" $name=$(printf '%q' "${!name:-}")"
+    done
+    # The head turned the tiers into SPEC_CONFIG and COMPILATION_CONFIG above; the worker takes those as they are.
+    worker_env+=" NUM_SPECULATIVE_TOKENS_PER_BATCH=0"
     remote_has_img="$(worker_ssh "if docker image inspect $(printf '%q' "$IMAGE") >/dev/null 2>&1; then echo 1; else echo 0; fi")"
     if [[ "${AUTO_BUILD_IMAGE:-1}" == "1" && "$remote_has_img" != "1" ]]; then
       log "Syncing $IMAGE to $WORKER_HOST (first run only)"

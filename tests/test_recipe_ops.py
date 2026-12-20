@@ -256,6 +256,41 @@ class EnvForwardingTests(unittest.TestCase):
         self.assertIsNone(result["head"])
         self.assertIsNone(result["worker"])
 
+    def test_mixed_k_generated_graphs_follow_native_dispatch_on_both_ranks(self) -> None:
+        container_env, dry_run, image_and_args = _harness()
+        snap = self._per_expert_snapshot()
+        for opts in (dict(DSV41_P2B_COOP="0"), dict(DSV41_P2B_COOP="1", ENFORCE_EAGER="1"),
+                     dict(VLLM_EXL3_MOE_KERNEL="exllamav3")):
+            with self.subTest(opts=opts):
+                result = dry_run(**snap, **opts, DSV41_PRIORITY_GRAPHS="1", MAX_NUM_SEQS="16")
+                self.assertEqual(result["returncode"], 0, result["stderr"])
+                for rank in ("head", "worker"):
+                    _, args = image_and_args(result[rank])
+                    self.assertIn("--enforce-eager", args)
+                    self.assertNotIn("--compilation-config", args)
+                    self.assertEqual(args[args.index("--max-num-seqs") + 1], "16")
+                    self.assertEqual(container_env(result[rank])["DSV41_PRIORITY_GRAPHS"], "0")
+        renamed = {"MODEL": "local/copy", "make_snapshot": False,
+                   "home_files": {key.replace(HUB_DIRNAME, "models--local--copy"): body
+                                  for key, body in snap["home_files"].items()}}
+        default = [1, 5, 6, 10, 12, 15, 18, 20, 24]
+        custom = '{"cudagraph_mode":"PIECEWISE","cudagraph_capture_sizes":[1,8,17]}'
+        for opts, sizes in ((dict(**snap, VLLM_EXL3_MOE_KERNEL="auto"), default),
+                            (dict(**snap, DSV41_P2B_WIDE="0"), [1, 5, 6]),
+                            (dict(**renamed, DSV41_P2B_WIDE="0"), [1, 5, 6]),
+                            (dict(**snap, DSV41_P2B_WIDE="0", COMPILATION_CONFIG=custom), [1, 8, 17]),
+                            (dict(DSV41_P2B_WIDE="0", DSV41_P2B_COOP="0"), default)):
+            with self.subTest(sizes=sizes):
+                result = dry_run(**opts)
+                self.assertEqual(result["returncode"], 0, result["stderr"])
+                for rank in ("head", "worker"):
+                    _, args = image_and_args(result[rank])
+                    self.assertNotIn("--enforce-eager", args)
+                    config = args[args.index("--compilation-config") + 1]
+                    self.assertEqual(json.loads(config)["cudagraph_capture_sizes"], sizes)
+                    if "COMPILATION_CONFIG" in opts:
+                        self.assertEqual(config, custom)
+
     def test_mixed_k_order_and_precision_on_each_rank(self) -> None:
         container_env, dry_run, _ = _harness()
         for fixed, dn in (("1", "0"), ("0", "1"), ("1", "1")):

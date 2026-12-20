@@ -119,6 +119,16 @@ For the 1214 mixed-K pack, leave `DSV41_FAST_LOAD=1`,
 enabled on both ranks. The launcher reads the snapshot layout and checks
 these prerequisites before starting the model.
 
+For a per-expert EXL3 snapshot, the launcher also adjusts generated graph
+sizes during preflight. With `DSV41_P2B_WIDE=0` it captures up to eight rows.
+Larger widths still run eagerly. Disabling native P2B with
+`DSV41_P2B_COOP=0` or selecting `VLLM_EXL3_MOE_KERNEL=exllamav3` uses eager
+execution on both ranks. Neither choice reduces `MAX_NUM_SEQS`. Explicit
+`COMPILATION_CONFIG` values take precedence. Unsupported captures fail.
+`VALIDATE_ONLY=1` runs before the launcher checks snapshot metadata.
+The strict audit checks the ordered expert widths in all routed layers
+on both ranks using native P2B or, for an explicit opt-out, eager dispatch.
+
 Two optional prefill switches target the 1214 mixed-K expert pack. Both require
 `DSV41_MOE_PREFILL_BF16_OUT=0` with the default FP8 tensor-core path.
 `DSV41_MOE_RMIX_FIXED=1` sums independent FP32 slots in router order.
