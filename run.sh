@@ -304,7 +304,6 @@ FORWARD_ENVS=(
   DSV41_WOA_PREPACK=
   DSV41_DSPARK_TAIL_NGRAM=0
   DSV41_DSPARK_TAIL_NGRAM_POS=3
-  DSV41_DSPARK_SOFTMAX_VERIFY=0
   DSV41_DSPARK_REFINE_PASS=0
   DSV41_DSPARK_CONF_GATE=0
   DSV41_DSPARK_ADAPTIVE=
@@ -529,6 +528,13 @@ if [[ "${RESOLVE_SNAPSHOT_ONLY:-0}" == "1" ]]; then
     exit 0
   fi
   echo "snapshot missing for $MODEL revision $SNAPSHOT_SHA under $HF_CACHE" >&2
+  exit 1
+fi
+
+# Greedy proposals require one-hot rejection probabilities. The old override
+# supplied the softmax of logits that were never sampled.
+if [[ "${DSV41_DSPARK_SOFTMAX_VERIFY:-0}" != 0 ]]; then
+  echo "DSV41_DSPARK_SOFTMAX_VERIFY was removed because it biases sampled output. Unset it or use 0." >&2
   exit 1
 fi
 

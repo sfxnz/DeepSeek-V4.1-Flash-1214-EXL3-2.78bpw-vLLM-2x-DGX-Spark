@@ -406,45 +406,6 @@ def overlay_ngram_on_draft_tail(
     return out
 
 
-def cache_logits_then_argmax(
-    logits: list[list[float]],
-    cache: list[list[list[float]]],
-    idx_map: list[int],
-    step: int,
-) -> list[int]:
-    """Write pre-temperature draft logits into cache[req, step] and argmax.
-
-    Greedy propose, softmax verify. Leviathan q is softmax(U+Markov), not
-    one-hot. Ties prefer the lowest index, matching torch.argmax.
-    """
-    ids: list[int] = []
-    step_i = int(step)
-    for i, row in enumerate(logits):
-        req = int(idx_map[i])
-        cache[req][step_i] = [float(x) for x in row]
-        best = 0
-        best_v = float(row[0])
-        for j, v in enumerate(row):
-            fv = float(v)
-            if fv > best_v:
-                best_v = fv
-                best = j
-        ids.append(best)
-    return ids
-
-
-def dspark_softmax_verify_from_env(env_flag: int) -> bool:
-    """True allocates draft_logits and caches them under greedy argmax."""
-    return int(env_flag) == 1
-
-
-def draft_logits_flat_index(idx_map: list[int], step: int, n_spec: int) -> list[int]:
-    """Row in a [max_req * n_spec, vocab] view of draft_logits[req, step]."""
-    n = int(n_spec)
-    s = int(step)
-    return [int(i) * n + s for i in idx_map]
-
-
 def dspark_tail_ngram_start_pos(env_flag: int, env_pos: int = 3) -> int | None:
     """None disables the overlay. A non-negative pos is the first replaced index."""
     if int(env_flag) != 1:

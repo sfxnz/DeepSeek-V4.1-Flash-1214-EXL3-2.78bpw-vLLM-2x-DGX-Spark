@@ -274,29 +274,17 @@ class Sm120PageTests(unittest.TestCase):
         )
         self.assertEqual(past_end, [[4, 5]])
 
-    def test_cache_logits_then_argmax_writes_cache_and_picks_mode(self) -> None:
-        logits = [[0.1, 0.9, 0.0], [0.5, 0.2, 0.3]]
-        cache = [[[0.0] * 3 for _ in range(5)] for _ in range(2)]
-        ids = self.mod.cache_logits_then_argmax(logits, cache, [0, 1], 2)
-        self.assertEqual(ids, [1, 0])
-        self.assertEqual(cache[0][2], [0.1, 0.9, 0.0])
-        self.assertEqual(cache[1][2], [0.5, 0.2, 0.3])
-        self.assertEqual(cache[0][0], [0.0, 0.0, 0.0])
-        tied = self.mod.cache_logits_then_argmax(
-            [[0.5, 0.5, 0.1]], [[[0.0] * 3 for _ in range(2)]], [0], 0
-        )
-        self.assertEqual(tied, [0])
+    def test_greedy_proposals_require_one_hot_rejection(self) -> None:
+        from fractions import Fraction
 
-    def test_draft_logits_flat_index_is_req_times_n_spec_plus_step(self) -> None:
-        self.assertEqual(
-            self.mod.draft_logits_flat_index([0, 1], 2, 5), [2, 7]
-        )
-        self.assertEqual(self.mod.draft_logits_flat_index([3], 0, 5), [15])
-
-    def test_dspark_softmax_verify_from_env_is_opt_in(self) -> None:
-        self.assertFalse(self.mod.dspark_softmax_verify_from_env(0))
-        self.assertFalse(self.mod.dspark_softmax_verify_from_env(2))
-        self.assertTrue(self.mod.dspark_softmax_verify_from_env(1))
+        # The target is uniform. The draft model assigns (4/5, 1/5), but
+        # argmax proposes token 0 with probability one. On rejection the
+        # positive residual of target minus proposal contains only token 1.
+        target = Fraction(1, 2)
+        q_softmax = Fraction(4, 5)
+        self.assertEqual(min(1, target / q_softmax), Fraction(5, 8))
+        self.assertNotEqual(min(1, target / q_softmax), target)
+        self.assertEqual(min(1, target / 1), target)
 
     def test_dspark_tail_ngram_start_pos_is_opt_in(self) -> None:
         start = self.mod.dspark_tail_ngram_start_pos
@@ -540,13 +528,8 @@ class Sm120PageTests(unittest.TestCase):
         self.assertIn("DSV41_DSPARK_TAIL_NGRAM", site)
         self.assertIn("overlay_ngram_on_draft_tail", site)
         self.assertIn("dspark_tail_ngram_start_pos", site)
-        self.assertIn("DSV41_DSPARK_SOFTMAX_VERIFY", site)
-        self.assertIn("dspark_softmax_verify_from_env", site)
-        self.assertIn("greedy propose, softmax verify", site)
-        head = site.split("Restrict DSpark backbone")[0]
-        self.assertIn("gumbel_sample", head)
-        self.assertIn("_zero_temperature", head)
-        self.assertIn("logits_cache=self.draft_logits", head)
+        self.assertNotIn("DSV41_DSPARK_SOFTMAX_VERIFY", site)
+        self.assertNotIn("_sample_logits_greedy_cache", site)
         self.assertIn("compute_draft_logits", site)
         self.assertIn("DSparkDeepseekV4ForCausalLM", site)
         self.assertIn("logits.fill_(float(\"-inf\"))", site)
