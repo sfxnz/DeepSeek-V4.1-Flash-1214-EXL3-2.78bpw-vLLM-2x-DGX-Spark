@@ -73,20 +73,15 @@ def enabled(env=None) -> bool:
 
 
 def min_m(env=None) -> int:
+    """The FP8-only producer and the consuming projection must both accept M."""
     env = os.environ if env is None else env
-    raw = env.get(ENV_MIN_M, "")
-    if raw:
-        val = int(raw)
-        if val < 1:
-            raise ValueError(f"{ENV_MIN_M}={val} must be >= 1")
-        return val
-    # Default to prefill_mxfp8_cudnn's threshold so fused MLA and wo_a cuDNN align cleanly.
-    raw_cudnn = env.get("DSV41_PREFILL_MXFP8_CUDNN_MIN_M", "")
-    if raw_cudnn:
-        val = int(raw_cudnn)
-        if val >= 1:
-            return val
-    return DEFAULT_MIN_M
+    import prefill_mxfp8_cudnn
+
+    consumer_min = prefill_mxfp8_cudnn.min_m(env)
+    requested = int(env.get(ENV_MIN_M, "") or consumer_min)
+    if requested < 1:
+        raise ValueError(f"{ENV_MIN_M}={requested} must be >= 1")
+    return max(requested, consumer_min)
 
 
 def source_tag(root: Path = HERE) -> str:
@@ -345,7 +340,7 @@ def install() -> str:
             return orig_forward_mqa(self, q, kv, positions, output)
 
         if not prefill_mxfp8_cudnn.woa_cudnn_ready(
-            self.wo_a, self.n_local_groups, self.o_lora_rank, self._einsum_recipe
+            self.wo_a, self.n_local_groups, self.o_lora_rank, self._einsum_recipe, m=m
         ):
             return orig_forward_mqa(self, q, kv, positions, output)
 
@@ -543,6 +538,7 @@ def install() -> str:
                 8,
                 out_f8,
                 scale_u8,
+                wo_a=self.wo_a,
             )
         except Exception as exc:  # noqa: BLE001
             prefill_mxfp8_cudnn.clear_fused_woa()

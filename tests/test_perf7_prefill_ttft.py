@@ -177,16 +177,21 @@ class TrackA1PrefillMxfp8CudnnTests(unittest.TestCase):
         pmc.clear_fused_woa()
         o = _FakePtr(0x1000)
         pos = _FakePtr(0x2000)
-        xq, xsf = object(), object()
-        pmc.stash_fused_woa(0x1000, 0x2000, 8188, 8192, 4, 8, xq, xsf)
-        got = pmc.consume_fused_woa(o, pos, 4, 8, 8188)
+        xq, xsf, owner = object(), object(), object()
+        pmc.stash_fused_woa(0x1000, 0x2000, 8188, 8192, 4, 8, xq, xsf, wo_a=owner)
+        got = pmc.consume_fused_woa(o, pos, 4, 8, 8188, wo_a=owner)
         self.assertEqual(got, (8192, xq, xsf))
         # Consumed once -> second call returns None
-        self.assertIsNone(pmc.consume_fused_woa(o, pos, 4, 8, 8188))
-        # Mismatch clears slot so stale tensor cannot leak to later layer
-        pmc.stash_fused_woa(0x1000, 0x2000, 8188, 8192, 4, 8, xq, xsf)
-        self.assertIsNone(pmc.consume_fused_woa(_FakePtr(0x9999), pos, 4, 8, 8188))
-        self.assertIsNone(pmc.consume_fused_woa(o, pos, 4, 8, 8188))
+        self.assertIsNone(pmc.consume_fused_woa(o, pos, 4, 8, 8188, wo_a=owner))
+        # A stale handoff must never masquerade as stock BF16 output.
+        for i, wrong in enumerate((_FakePtr(0x9999), _FakePtr(0x1111), 8, 4, 8192, object())):
+            with self.subTest(field=i):
+                call = [o, pos, 4, 8, 8188, owner]
+                call[i] = wrong
+                pmc.stash_fused_woa(0x1000, 0x2000, 8188, 8192, 4, 8, xq, xsf, wo_a=owner)
+                with self.assertRaisesRegex(RuntimeError, "does not match"):
+                    pmc.consume_fused_woa(*call[:5], wo_a=call[5])
+                self.assertIsNone(pmc.consume_fused_woa(o, pos, 4, 8, 8188, wo_a=owner))
 
     def test_f8_128x4_direct_swizzle_offset_exact(self) -> None:
         """Verify f8_128x4_int32_offset matches swizzle_mxfp8_scale byte-for-byte for M % 128 != 0."""
@@ -242,7 +247,12 @@ class TrackC1MlaPrefillFusedF8Tests(unittest.TestCase):
         self.assertTrue(mpf.enabled({"DSV41_MLA_PREFILL_FUSED_F8": "1"}))
         self.assertEqual(mpf.min_m({}), 512)
         self.assertEqual(mpf.min_m({"DSV41_PREFILL_MXFP8_CUDNN_MIN_M": "1024"}), 1024)
-        self.assertEqual(mpf.min_m({"DSV41_MLA_PREFILL_FUSED_F8_MIN_M": "768", "DSV41_PREFILL_MXFP8_CUDNN_MIN_M": "1024"}), 768)
+        self.assertEqual(mpf.min_m({mpf.ENV_MIN_M: "768", pmc.ENV_MIN_M: "1024"}), 1024)
+        self.assertEqual(mpf.min_m({mpf.ENV_MIN_M: "1024", pmc.ENV_MIN_M: "768"}), 1024)
+        self.assertEqual(mpf.min_m({mpf.ENV_MIN_M: "256"}), 512)
+        self.assertEqual(mpf.min_m({mpf.ENV_MIN_M: "256", pmc.ENV_MIN_M: "256"}), 256)
+        with self.assertRaises(ValueError):
+            mpf.min_m({mpf.ENV_MIN_M: "256", pmc.ENV_MIN_M: "0"})
         with self.assertRaises(ValueError):
             mpf.min_m({"DSV41_MLA_PREFILL_FUSED_F8_MIN_M": "0"})
 
@@ -928,18 +938,28 @@ def run_gpu_parity() -> int:
                 )
         got_sf = scale_i32.view(torch.uint8).reshape(4, -1)
 
-        f8_eq = float((out_f8.view(torch.uint8) == ref_f8.view(torch.uint8)).float().mean().item())
-        sf_eq = float((got_sf == ref_sf).float().mean().item())
-        assert f8_eq == 1.0 and sf_eq == 1.0, f"{mode} M={m} parity failed: f8_eq={f8_eq} sf_eq={sf_eq}"
+        f8_eq, sf_eq, finite = mpf._check_fused_bytes(torch, out_f8, ref_f8, got_sf, ref_sf)
+        assert finite and f8_eq == 1.0 and sf_eq == 1.0, (
+            f"{mode} M={m} parity failed: f8_eq={f8_eq} sf_eq={sf_eq} finite={finite}"
+        )
 
         # Verify end-to-end 4x mm_mxfp8(cudnn) matches bit-exact
         z_got = torch.empty((4, m_b, 1024), dtype=torch.bfloat16, device=dev)
         z_ref = torch.empty((4, m_b, 1024), dtype=torch.bfloat16, device=dev)
+        pmc._project_groups(flashinfer.mm_mxfp8, out_f8, got_sf, w_cols, w_sfs, z_got, "cudnn")
         for g in range(4):
-            flashinfer.mm_mxfp8(out_f8[g], w_cols[g], got_sf[g], w_sfs[g], out=z_got[g], out_dtype=torch.bfloat16, backend="cudnn")
             flashinfer.mm_mxfp8(ref_f8[g], w_cols[g], ref_sf[g], w_sfs[g], out=z_ref[g], out_dtype=torch.bfloat16, backend="cudnn")
         wo_max_abs = float((z_got[:, :m, :].float() - z_ref[:, :m, :].float()).abs().max().item())
         assert wo_max_abs == 0.0, f"{mode} M={m} wo_a max_abs={wo_max_abs}"
+        # Simulate invalid partial output. The retry must overwrite every group
+        # from fused bytes exactly as a fresh auto call on stock inputs would.
+        z_got.fill_(float("nan"))
+        pmc._project_groups(flashinfer.mm_mxfp8, out_f8, got_sf, w_cols, w_sfs, z_got, "auto")
+        for g in range(4):
+            retry_ref = flashinfer.mm_mxfp8(
+                ref_f8[g], w_cols[g], ref_sf[g], w_sfs[g], out_dtype=torch.bfloat16, backend="auto",
+            )
+            assert torch.equal(z_got[g, :m], retry_ref[:m]), f"{mode} M={m} fallback mismatch in group {g}"
         print(
             f"[gpu-parity] mla_prefill_fused_f8 mode={mode} M={m} -> M_b={m_b} split={split_at} "
             f"OK f8_eq={f8_eq:.6f} sf_eq={sf_eq:.6f} wo_a_max_abs={wo_max_abs:.1e}",

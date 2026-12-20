@@ -27,7 +27,8 @@ Safety:
   - Only activates for M >= DSV41_PREFILL_MXFP8_CUDNN_MIN_M (default 512).
   - Self-checks dense cudnn vs b12x once on first large-M call (max_abs <= 1e-2) and
     self-checks wo_a 4x cudnn vs DeepGEMM once on first large-M call (rel_rms <= 0.02);
-    any failure or runtime exception disarms the failing sub-path cleanly to stock.
+    a failed check disarms that sub-path. A cuDNN failure after fused MLA retries
+    the same quantized inputs via FlashInfer auto before the wo_b collective.
   - Zero arbitrary limits: M < min_m stays on b12x; M > 8192 rounds up to next 512 multiple.
 
 Attribution (AGENTS.md Sec 8):
@@ -84,6 +85,7 @@ _STATE: dict[str, Any] = {
     "dense_checked": False,
     "woa_armed": False,
     "woa_checked": False,
+    "woa_min_m": DEFAULT_MIN_M,
     "prewarm_done": False,
     "min_m": DEFAULT_MIN_M,
 }
@@ -205,6 +207,8 @@ def stash_fused_woa(
     heads_per_group: int,
     x_q_gtd,
     x_sf_g,
+    *,
+    wo_a,
 ) -> None:
     """Thread-local handoff from mla_prefill_fused_f8 to deep_gemm_fp8_o_proj."""
     _FUSED_WOA_TLS.pending = (
@@ -214,6 +218,7 @@ def stash_fused_woa(
         m_bucket,
         n_groups,
         heads_per_group,
+        wo_a,
         x_q_gtd,
         x_sf_g,
     )
@@ -224,30 +229,32 @@ def clear_fused_woa() -> None:
     _FUSED_WOA_TLS.pending = None
 
 
-def consume_fused_woa(o, positions, n_groups: int, heads_per_group: int, m: int):
-    """Consume pending fused MLA output iff it matches (o, positions, m, G, H/G).
+def consume_fused_woa(o, positions, n_groups: int, heads_per_group: int, m: int, *, wo_a):
+    """Consume a single handoff for the exact producer output, positions and layer.
 
-    Always clears the thread-local slot so a mismatched entry can never leak across layers.
+    A missing handoff means stock MLA wrote BF16. A mismatched handoff proves
+    no such thing, since fused MLA usually leaves that allocation unwritten.
     """
     pending = getattr(_FUSED_WOA_TLS, "pending", None)
     if pending is None:
         return None
     _FUSED_WOA_TLS.pending = None
-    o_ptr, pos_ptr, pm, m_bucket, pg, phg, x_q_gtd, x_sf_g = pending
+    o_ptr, pos_ptr, pm, m_bucket, pg, phg, owner, x_q_gtd, x_sf_g = pending
     if (
         o_ptr == int(o.data_ptr())
         and pos_ptr == int(positions.data_ptr())
         and pm == m
         and pg == n_groups
         and phg == heads_per_group
+        and owner is wo_a
     ):
         return m_bucket, x_q_gtd, x_sf_g
-    return None
+    raise RuntimeError("Fused MLA output does not match the consuming projection")
 
 
-def woa_cudnn_ready(wo_a, n_groups: int, o_lora_rank: int, einsum_recipe: tuple[int, int, int]) -> bool:
+def woa_cudnn_ready(wo_a, n_groups: int, o_lora_rank: int, einsum_recipe: tuple[int, int, int], *, m: int) -> bool:
     """True iff wo_a cuDNN is armed, self-checked, and ready to consume fused MLA FP8 output."""
-    if not _STATE["woa_armed"] or not _STATE["woa_checked"]:
+    if not _STATE["woa_armed"] or not _STATE["woa_checked"] or m < _STATE["woa_min_m"]:
         return False
     if einsum_recipe != (1, 1, 32):
         return False
@@ -803,6 +810,30 @@ def rebind_woa_callers(wrapped_fn, orig_fn) -> int:
     return rebound
 
 
+def _project_groups(mm, x, scales, w_cols, w_sfs, out, backend: str) -> None:
+    for g in range(out.shape[0]):
+        mm(
+            x[g],
+            w_cols[g],
+            scales[g],
+            w_sfs[g],
+            out=out[g],
+            out_dtype=out.dtype,
+            backend=backend,
+        )
+
+
+class _LocalProjection:
+    """Get stock wo_a output without entering wo_b's tensor-parallel reduction."""
+
+    def __init__(self, wo_b):
+        # The stock first-call diagnostic logs wo_b.weight.dtype.
+        self.weight = getattr(wo_b, "weight", None)
+
+    def __call__(self, x):
+        return x
+
+
 def _install_woa() -> str:
     import flashinfer
     import torch
@@ -816,7 +847,9 @@ def _install_woa() -> str:
     orig_fn = cur_fn
     _STATE["woa_armed"] = True
     _STATE["woa_checked"] = False
-    threshold_m = _STATE["min_m"]
+    # Rebinding a caller or installing the dense path can update min_m later.
+    # The MLA producer must check the threshold this wrapper actually uses.
+    threshold_m = _STATE["woa_min_m"] = _STATE["min_m"]
 
     def deep_gemm_fp8_o_proj(
         o,
@@ -834,13 +867,15 @@ def _install_woa() -> str:
         tma_aligned_scales: bool,
     ):
         m = int(o.shape[0])
-        fused = consume_fused_woa(o, positions, n_groups, heads_per_group, m)
+        fused = consume_fused_woa(o, positions, n_groups, heads_per_group, m, wo_a=wo_a)
         if (
             not _STATE["woa_armed"]
             or m < threshold_m
             or einsum_recipe != (1, 1, 32)
             or torch.cuda.is_current_stream_capturing()
         ):
+            if fused is not None:
+                raise RuntimeError("Fused MLA handoff reached an ineligible wo_a projection")
             return orig_fn(
                 o, positions, cos_sin_cache, wo_a, wo_b,
                 n_groups=n_groups, heads_per_group=heads_per_group,
@@ -851,20 +886,15 @@ def _install_woa() -> str:
 
         # On first eager call per layer, fix_o_proj_woa_fp8 requants emulated BF16 wo_a in-place
         # to float8_e4m3fn [n_groups, o_lora_rank, k] + float32 weight_scale [n_groups, o_lora_rank, k//32].
-        if wo_a.weight.dtype == torch.bfloat16 and hasattr(o_proj_mod, "_woa_try_requant"):
+        if fused is None and wo_a.weight.dtype == torch.bfloat16 and hasattr(o_proj_mod, "_woa_try_requant"):
             o_proj_mod._woa_try_requant(wo_a, n_groups, o_lora_rank)
 
-        if wo_a.weight.dtype != torch.float8_e4m3fn:
-            return orig_fn(
-                o, positions, cos_sin_cache, wo_a, wo_b,
-                n_groups=n_groups, heads_per_group=heads_per_group,
-                nope_dim=nope_dim, rope_dim=rope_dim,
-                o_lora_rank=o_lora_rank, einsum_recipe=einsum_recipe,
-                tma_aligned_scales=tma_aligned_scales,
-            )
-
-        cached = _get_woa_swizzled_weights(wo_a, n_groups, o_lora_rank)
+        cached = None
+        if wo_a.weight.dtype == torch.float8_e4m3fn:
+            cached = _get_woa_swizzled_weights(wo_a, n_groups, o_lora_rank)
         if cached is None:
+            if fused is not None:
+                raise RuntimeError("Fused MLA handoff lost its wo_a weights")
             return orig_fn(
                 o, positions, cos_sin_cache, wo_a, wo_b,
                 n_groups=n_groups, heads_per_group=heads_per_group,
@@ -876,6 +906,8 @@ def _install_woa() -> str:
         try:
             w_cols, w_sfs = cached
             if fused is not None:
+                if not _STATE["woa_checked"]:
+                    raise RuntimeError("Fused MLA handoff reached an unchecked wo_a projection")
                 m_bucket, x_q_gtd, x_sf_g = fused
             else:
                 m_bucket = select_cudnn_bucket(m)
@@ -886,44 +918,20 @@ def _install_woa() -> str:
                     m_bucket=m_bucket,
                 )
             z_g = torch.empty((n_groups, m_bucket, o_lora_rank), device=o.device, dtype=torch.bfloat16)
-            for g in range(n_groups):
-                flashinfer.mm_mxfp8(
-                    x_q_gtd[g],
-                    w_cols[g],
-                    x_sf_g[g],
-                    w_sfs[g],
-                    out=z_g[g],
-                    out_dtype=torch.bfloat16,
-                    backend="cudnn",
-                )
-            z = z_g[:, :m, :].transpose(0, 1).contiguous()  # [M, n_groups, o_lora_rank]
-            out = wo_b(z.flatten(1))
-
-            if not _STATE["woa_checked"]:
-                ref = orig_fn(
-                    o, positions, cos_sin_cache, wo_a, wo_b,
-                    n_groups=n_groups, heads_per_group=heads_per_group,
-                    nope_dim=nope_dim, rope_dim=rope_dim,
-                    o_lora_rank=o_lora_rank, einsum_recipe=einsum_recipe,
-                    tma_aligned_scales=tma_aligned_scales,
-                )
-                diff = out.float() - ref.float()
-                max_abs = float(diff.abs().max().item())
-                rms = float(torch.sqrt((diff * diff).mean()).item())
-                ref_rms = float(torch.sqrt((ref.float() ** 2).mean()).item()) + 1e-12
-                rel_rms = rms / ref_rms
-                if not torch.isfinite(out).all().item() or rel_rms > 0.02:
-                    _disarm_woa(f"self-check mismatch M={m} M_b={m_bucket} rel_rms={rel_rms:.4e} max_abs={max_abs:.4e}")
-                    return ref
-                _STATE["woa_checked"] = True
-                print(
-                    f"dsv41: prefill mxfp8 cudnn wo_a self-check ok (M={m}, M_b={m_bucket}, G={n_groups}, "
-                    f"N={o_lora_rank}, rel_rms={rel_rms:.4e}, max_abs={max_abs:.4e})",
-                    flush=True,
-                )
-            return out
+            try:
+                _project_groups(flashinfer.mm_mxfp8, x_q_gtd, x_sf_g, w_cols, w_sfs, z_g, "cudnn")
+            except Exception as exc:  # noqa: BLE001
+                if fused is None:
+                    raise
+                # Stock MLA did not produce BF16 o. Overwrite every group from
+                # the actual FP8 payload, including any partially written result.
+                _disarm_woa(f"retrying fused input via auto after {repr(exc)[:240]}")
+                _project_groups(flashinfer.mm_mxfp8, x_q_gtd, x_sf_g, w_cols, w_sfs, z_g, "auto")
+            z = z_g[:, :m, :].transpose(0, 1).contiguous().flatten(1)
         except Exception as exc:  # noqa: BLE001
             _disarm_woa(repr(exc)[:240])
+            if fused is not None:
+                raise
             return orig_fn(
                 o, positions, cos_sin_cache, wo_a, wo_b,
                 n_groups=n_groups, heads_per_group=heads_per_group,
@@ -931,6 +939,32 @@ def _install_woa() -> str:
                 o_lora_rank=o_lora_rank, einsum_recipe=einsum_recipe,
                 tma_aligned_scales=tma_aligned_scales,
             )
+
+        # Compare local projections before wo_b. Both a success and a local
+        # fallback must enter the same number of tensor-parallel collectives.
+        if fused is None and not _STATE["woa_checked"]:
+            ref = orig_fn(
+                o, positions, cos_sin_cache, wo_a, _LocalProjection(wo_b),
+                n_groups=n_groups, heads_per_group=heads_per_group,
+                nope_dim=nope_dim, rope_dim=rope_dim,
+                o_lora_rank=o_lora_rank, einsum_recipe=einsum_recipe,
+                tma_aligned_scales=tma_aligned_scales,
+            )
+            diff = z.float() - ref.float()
+            max_abs = float(diff.abs().max().item())
+            rms = float(torch.sqrt((diff * diff).mean()).item())
+            ref_rms = float(torch.sqrt((ref.float() ** 2).mean()).item()) + 1e-12
+            rel_rms = rms / ref_rms
+            if not torch.isfinite(z).all().item() or not rel_rms <= 0.02:
+                _disarm_woa(f"self-check mismatch M={m} M_b={m_bucket} rel_rms={rel_rms:.4e} max_abs={max_abs:.4e}")
+                return wo_b(ref)
+            _STATE["woa_checked"] = True
+            print(
+                f"dsv41: prefill mxfp8 cudnn wo_a self-check ok (M={m}, M_b={m_bucket}, G={n_groups}, "
+                f"N={o_lora_rank}, rel_rms={rel_rms:.4e}, max_abs={max_abs:.4e})",
+                flush=True,
+            )
+        return wo_b(z)
 
     deep_gemm_fp8_o_proj._dsv41_woa_cudnn = True
     deep_gemm_fp8_o_proj.__wrapped__ = orig_fn
