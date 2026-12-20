@@ -42,7 +42,7 @@ Use the same checkout on the head node to stop both ranks and the gateway. The s
 ./stop.sh
 ```
 
-The [GB10 measurements and 1214 checks](docs/GB10_1214.md) cover distinct clients through C16, measured hardware limits, image order, tools, retrieval and open quality issues.
+[Reproduce the 71 gateway checks and 37 vision checks](docs/GATEWAY_PROOF.md) on an isolated local server. The [GB10 measurements and 1214 checks](docs/GB10_1214.md) cover distinct clients through C16, measured hardware limits, image order, tools, retrieval and open quality issues.
 
 ## Historical performance on two DGX Sparks
 
