@@ -4,6 +4,26 @@ What / why / measured effect for everything `run.sh` sets and everything the
 image patches at import time. Sources: `recipe.yaml` (source of truth),
 `run.sh`, `docker/patch/sitecustomize.py`, `results/`.
 
+## 1214 launch defaults
+
+The launcher schedules four requests by default. Each has a 500,000-token
+window including output. It reserves 6 GiB of KV per rank. Treat four
+simultaneously full windows as a target until a live run establishes
+overlap, retrieval and memory headroom. Use `MAX_NUM_SEQS` to change
+the slot count. See [the live procedure](docs/TP2_DIAGNOSTICS.md).
+
+With `NUM_SPECULATIVE_TOKENS_PER_BATCH=0`, the default DSpark width is
+five. The default capture sizes are `[1,5,6,10,12,15,18,20,24]`.
+The optional schedule `1-2:5,3-4:3` captures
+`[1,4,5,6,8,9,10,12,16]` with per-batch drafting. Its last tier
+extends through any remaining slots. Turning per-batch drafting off
+keeps the maximum draft width and yields the older capture list
+in the perf2 entry below.
+
+The perf2 memory pool, context guards and tier defaults in
+the historical tables describe the 1017 launcher. Use
+`VALIDATE_ONLY=1 ./run.sh` to inspect the current arguments before a run.
+
 **Pack history.** Rows and rounds from before the 1017 retarget measured the
 Sept 2.0 bpw pack (`sfxnz/DeepSeek-V4.1-Flash-EXL3`) on the Sept model. Their
 evidence (`evidence/`, `results/RESULTS.md`, `results/2026-09-*`) lives in the

@@ -705,12 +705,13 @@ fi
 #   MAX_NUM_SEQS=16 NUM_SPECULATIVE_TOKENS_PER_BATCH=1-2:5,3-4:3,5-8:2,9-16:1 DSV41_GRAPH_CONCURRENCY=1-4,8,16
 # Uniform k=5 at C8/C16 has verify widths 48/96, above P2B_WIDE_ROWS=32, so those targets must
 # not be captured with uniform drafting (the EXL3 lock-buffer fallback is illegal inside capture).
-# For each targeted s: {s*k, s*(k+1)} (the drafter's full block and the verify width; k=5 at s=1..4
-# gives [1,5,6,10,12,15,18,20,24]). With per-batch tiers, also add s*(k_c+1) for every tier k_c
-# that can apply at a batch size c >= s, because the scheduler picks the next step's width from
-# this step's batch size c and the decode batch can only shrink in between (1-2:5,3-4:3 at 4 seqs
-# gives [1,4,5,6,8,10,12,15,16,20]). Uncaptured batch sizes bucket to the next captured size
-# through vLLM's padded dispatch or run eager; concurrency is never capped.
+# Uniform K=5 at C1 through C4 captures [1,5,6,10,12,15,18,20,24].
+# With tiers, add s*(k_c+1) for every c >= s because verification may
+# inherit the preceding batch's width after requests have finished.
+# For 1-2:5,3-4:3 the draft sizes use s*k_s by default, giving
+# [1,4,5,6,8,9,10,12,16]. DSV41_DSPARK_PER_BATCH_DRAFT=0 uses s*max(k)
+# for drafts and gives [1,4,5,6,8,10,12,15,16,20] for those same tiers.
+# Other sizes use padded dispatch or eager execution within the slot budget.
 # If EXL3 discarded every requested draft width, the remaining sentinel
 # (one token) cannot serve those drafts. Priority capture also requires
 # a target at the same concurrency. Keep scheduler slots unchanged.
