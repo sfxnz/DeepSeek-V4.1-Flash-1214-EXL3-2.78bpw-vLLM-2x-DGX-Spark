@@ -142,6 +142,25 @@ The [campaign history](docs/BASELINE_1214.md#campaign-variants) includes gateway
 
 `PREFIX_CACHE_RETENTION_INTERVAL` has no effect on these planner counts. Optional NVMe offload is excluded from the resident capacity figures.
 
+### Measure simultaneous context
+
+A per-request window and a shared cache answer different questions. For example, the packed FP8 engine reported 105,189 planned tokens with a 384 MiB pool per rank, a 65,536-token window and 2,048 batched rows. Dividing by eight gives a rough 13,149 tokens per session. Actual occupancy depends on when requests arrive, the number of unfinished batches and how the scheduler shares prefill work.
+
+Use [the residency probe](benches/residency.py) on the head against an idle, single-engine e23 server with packed FP8 KV, 64-token blocks, no offload and no custom KV connector. In the Spark lab, hold `flock /tmp/inference-hillclimb.lock` across launch, the wave and graceful drain. Check pressure protection before launch and monitor driver memory, available RAM, anonymous RAM, memory pressure (PSI) and swap-out on both hosts throughout. This wave can fill the cache. Each client sends a different 12,288-token prompt and generates 512 more tokens. Choose lengths that fit your setup.
+
+```bash
+python3 benches/residency.py --run --port 8001 --concurrency 8 \
+  --prompt-tokens 12288 --output-tokens 512 --out c8.json
+```
+
+Use port 8000 if the gateway is disabled. Run a separate wave and choose a fresh output file for each concurrency. The client uses the local vLLM endpoint and needs no additional packages. Each input length includes the chat template. The client tokenizes each complete conversation, trims away from the answer and checks that decoding and encoding reproduces the same token IDs. The default `--seed 180800` selects the first document. Each stream increments the seed. Repeat the same document panel with fresh cache salts or select a different panel with `--seed`. The test keeps generating after the first end-of-sequence token to sustain overlap. It grades the complete first answer after trimming whitespace. Keep these forced generations out of normal throughput results.
+
+Read the `RESIDENCY` summary and the JSON receipt together.
+
+- `simultaneous_prompt_tokens` requires a sample after every stream produced its first token and before any stream produced its last. The probe checks the prompt counts, active requests and live pages, with no queued requests, preemptions or prefix hits.
+- `committed_lower_bound_each` counts the input plus tokens observed before that sample, excluding the newest token on each stream. This assumes ordered output. The stream and metric counters can lag, so a missed sample is inconclusive.
+- `exact` counts full code matches. A passing wave requires every answer to match, along with the overlap and accounting checks. One successful wave establishes evidence for that workload. Repeat under representative arrival patterns before sizing a service.
+
 ### Test optional DSpark expert residency
 
 [Draft expert residency](docs/DSPARK_RESIDENCY.md) uses a calibrated subset of MXFP4 experts on both ranks. It is disabled by default. Only the proposal changes. Run the CPU regressions with PyTorch installed.
@@ -274,6 +293,8 @@ python3 tools/build_pack_1214.py assemble --node spark1 --out <out dir> \
 ## Licenses and credits
 
 The [MIT license](LICENSE) covers the original recipe code. Upstream components retain their own terms. [NOTICE](NOTICE) lists the source files, license notices and artifact checksums.
+
+The residency benchmark and tests use the [sfxnz synthetic needle helpers](https://github.com/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark/blob/54e56d0c3cf4ab625939b7f5480499368f9e0374/tests/quality_eval.py) at `54e56d0` (MIT) and follow the [vLLM project's completion, tokenization and cache metrics interfaces](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm) at `179dd0fa9` (Apache-2.0).
 
 ### Model, runtime and kernels
 
