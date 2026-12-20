@@ -19,6 +19,7 @@ SPEC = importlib.util.spec_from_file_location("residency", SOURCE)
 r = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(r)
 GEN = 64
+PROMPT = 2048  # The mock tokenizer uses one token per byte.
 EOS_TEXT = "<｜end▁of▁sentence｜>"
 
 
@@ -164,6 +165,74 @@ def fake_tokenize(path, body):
     return {"max_model_len": 65536, "tokens": ids, "count": len(ids)}
 
 
+class DocumentTests(unittest.TestCase):
+    def test_seeded_documents_preserve_the_historical_cut(self):
+        qa = r.quality_helpers()
+        length = 12288
+        prefixes = set()
+        for i, depth in enumerate((.1, .5, .9, .3)*2):
+            seed = 180800 + i
+            messages = []
+
+            def fetch(path, body):
+                data = fake_tokenize(path, body)
+                if "messages" in body:
+                    self.assertEqual(body["chat_template_kwargs"], qa.CHAT_KWARGS)
+                    self.assertIs(body["add_generation_prompt"], True)
+                    self.assertEqual(body["messages"][0]["role"], "user")
+                    messages.append((body["messages"][0]["content"], data["tokens"]))
+                elif path == "/tokenize":
+                    self.assertIs(body["add_special_tokens"], False)
+                return data
+
+            ids, code, offset = r.make_prompt(fetch, qa, "m", length, GEN, seed, depth)
+            text, full = messages[-1]
+            name, expected = qa.needle_code(seed)
+            self.assertEqual(expected, code)
+            self.assertTrue(text.startswith(f"Archive {seed}. Field notes follow."))
+            self.assertIn(qa.filler_paragraphs(seed, 1)[0], text)
+            self.assertTrue(text.endswith(f"What is the vault code assigned to {name}? "
+                                          "Reply with only the code."))
+            cut = length - 128 if depth <= .5 else 128
+            self.assertEqual(ids, full[:cut] + full[cut+len(full)-length:])
+            self.assertEqual(ids[:128], full[:128])
+            self.assertEqual(ids[-128:], full[-128:])
+            self.assertTrue(bytes(ids[offset:]).startswith(b"The vault code assigned to"))
+            prefixes.add(tuple(ids[:64]))
+        self.assertEqual(len(prefixes), 8)
+
+    def test_shift_only_the_noncanonical_join(self):
+        qa = r.quality_helpers()
+        length = 12288
+        original, expected, _ = r.make_prompt(fake_tokenize, qa, "m", length, GEN, 180800, .1)
+        checked = []
+
+        def tokenizer(path, body):
+            data = fake_tokenize(path, body)
+            if path == "/tokenize" and "prompt" in body and data["count"] == length:
+                checked.append(data["tokens"][:])
+                if data["tokens"] == original:
+                    data["tokens"][length-128] += 1
+            return data
+
+        ids, code, _ = r.make_prompt(tokenizer, qa, "m", length, GEN, 180800, .1)
+        self.assertEqual(code, expected)
+        self.assertEqual(checked[0], original)
+        self.assertNotEqual(ids, original)
+        self.assertEqual(checked[-1], ids)
+        self.assertEqual(ids[:64], original[:64])
+
+    def test_damaged_original_chat_turn_fails_closed(self):
+        def damaged(path, body):
+            data = fake_tokenize(path, body)
+            if path == "/detokenize":
+                data["prompt"] = data["prompt"].replace("The vault code", "A different code")
+            return data
+
+        with self.assertRaisesRegex(r.ProbeError, "chat template"):
+            r.make_prompt(damaged, r.quality_helpers(), "m", PROMPT, GEN, 180800, .5)
+
+
 class SimulatedEngine:
     """Synchronize the fake streams via metric scrapes, never sleeps or real I/O."""
 
@@ -198,7 +267,7 @@ class SimulatedEngine:
                 self.scrapes += 1
                 if self.scrapes >= 3:
                     self.release.set()
-            return page(running=self.ready-self.finished, prompt=self.ready*512,
+            return page(running=self.ready-self.finished, prompt=self.ready*PROMPT,
                         output=self.ready*2+self.finished*(GEN-2), finished=self.finished)
 
     @contextlib.contextmanager
@@ -227,7 +296,7 @@ class SimulatedEngine:
 
 def wave(n):
     engine = SimulatedEngine(n)
-    args = SimpleNamespace(concurrency=n, prompt_tokens=512, output_tokens=GEN, seed=1214, poll=.002)
+    args = SimpleNamespace(concurrency=n, prompt_tokens=PROMPT, output_tokens=GEN, seed=1214, poll=.002)
     result = r.measure(engine, args)
     return engine, result
 
@@ -238,8 +307,8 @@ class EvidenceTests(unittest.TestCase):
             engine, result = wave(n)
             report = result["summary"]
             self.assertTrue(report["passed"], report["failures"])
-            self.assertEqual(report["simultaneous_prompt_tokens"], n * 512)
-            self.assertEqual(report["committed_lower_bound_each"], [513] * n)
+            self.assertEqual(report["simultaneous_prompt_tokens"], n * PROMPT)
+            self.assertEqual(report["committed_lower_bound_each"], [PROMPT + 1] * n)
             self.assertEqual(report["exact"], n)
             self.assertEqual(len(engine.salts), n)
             self.assertEqual(engine.load_checks, 3)
@@ -250,7 +319,7 @@ class EvidenceTests(unittest.TestCase):
         for s in result["samples"]:
             if s["running"] == 8:
                 s["begin_s"] = -1.
-        report = r.assess(result["streams"], result["samples"], 8, 512, GEN)
+        report = r.assess(result["streams"], result["samples"], 8, PROMPT, GEN)
         self.assertFalse(report["passed"])
         self.assertIsNone(report["simultaneous_prompt_tokens"])
 
@@ -258,18 +327,18 @@ class EvidenceTests(unittest.TestCase):
         _, result = wave(4)
         for field, value in (("prompt", 900), ("live_pages", 1), ("waiting", 1), ("finished", 3)):
             samples = [dict(s, **{field: value}) if s["running"] == 4 else s for s in result["samples"]]
-            self.assertFalse(r.assess(result["streams"], samples, 4, 512, GEN)["passed"])
+            self.assertFalse(r.assess(result["streams"], samples, 4, PROMPT, GEN)["passed"])
 
     def test_require_generation_counters_and_committed_pages(self):
         _, result = wave(4)
         samples = result["samples"]
         base = samples[0]["output"]
-        # 512 + two generated IDs implies 513 committed rows. Each stream
+        # Two generated IDs add one committed row. Each stream
         # crosses both its 64- and 128-token page boundaries.
-        self.assertGreater(r.page_floor(513), r.page_floor(512))
-        for field, value in (("output", base + 7), ("live_pages", 4 * r.page_floor(513) - 1)):
+        self.assertGreater(r.page_floor(PROMPT + 1), r.page_floor(PROMPT))
+        for field, value in (("output", base + 7), ("live_pages", 4 * r.page_floor(PROMPT + 1) - 1)):
             bad = [dict(s, **{field: value}) if s["running"] == 4 else s for s in samples]
-            report = r.assess(result["streams"], bad, 4, 512, GEN)
+            report = r.assess(result["streams"], bad, 4, PROMPT, GEN)
             self.assertTrue(report["stale_samples"])
             self.assertIn("inconclusive", report["failures"][0])
             self.assertIsNone(report["committed_lower_bound_each"])
@@ -279,10 +348,10 @@ class EvidenceTests(unittest.TestCase):
         samples = result["samples"]
         valid = result["summary"]["last_overlap"]
         idx = samples.index(valid)
-        samples.insert(idx, dict(valid, live_pages=4*r.page_floor(512)))
-        report = r.assess(result["streams"], samples, 4, 512, GEN)
+        samples.insert(idx, dict(valid, live_pages=4*r.page_floor(PROMPT)))
+        report = r.assess(result["streams"], samples, 4, PROMPT, GEN)
         self.assertEqual(report["stale_samples"], 1)
-        self.assertEqual(report["committed_lower_bound_each"], [513]*4)
+        self.assertEqual(report["committed_lower_bound_each"], [PROMPT + 1]*4)
         self.assertTrue(report["passed"])
 
     def test_mixed_progress_charged_independently(self):
@@ -294,16 +363,16 @@ class EvidenceTests(unittest.TestCase):
         for s in samples:
             if s["running"] == 4:
                 s["output"] = samples[0]["output"] + 7
-                s["live_pages"] = r.page_floor(512) + 3*r.page_floor(513)
-        report = r.assess(cells, samples, 4, 512, GEN)
-        self.assertEqual(report["committed_lower_bound_each"], [512, 513, 513, 513])
+                s["live_pages"] = r.page_floor(PROMPT) + 3*r.page_floor(PROMPT + 1)
+        report = r.assess(cells, samples, 4, PROMPT, GEN)
+        self.assertEqual(report["committed_lower_bound_each"], [PROMPT] + [PROMPT + 1] * 3)
 
     def test_other_activity_and_preemption(self):
         _, result = wave(4)
         for field in ("prompt", "output", "finished", "preemptions", "cached", "hits"):
             samples = [s.copy() for s in result["samples"]]
             samples[-1][field] += 1
-            report = r.assess(result["streams"], samples, 4, 512, GEN)
+            report = r.assess(result["streams"], samples, 4, PROMPT, GEN)
             self.assertIsNone(report["committed_lower_bound_each"])
             self.assertFalse(report["passed"])
 
@@ -328,7 +397,7 @@ class EvidenceTests(unittest.TestCase):
             return page_text
 
         engine.fetch = preempt
-        args = SimpleNamespace(concurrency=4, prompt_tokens=512, output_tokens=GEN, seed=1214, poll=.002)
+        args = SimpleNamespace(concurrency=4, prompt_tokens=PROMPT, output_tokens=GEN, seed=1214, poll=.002)
         with self.assertRaisesRegex(r.ProbeError, "preemption") as failure:
             r.measure(engine, args)
         self.assertEqual(failure.exception.preemptions, 1)
@@ -337,6 +406,13 @@ class EvidenceTests(unittest.TestCase):
 
 class ClientTests(unittest.TestCase):
     ARGS = ["--run", "--concurrency", "8", "--prompt-tokens", "12288"]
+
+    def test_seed_selection(self):
+        for inputs, expected in (([], 180800), (["--seed", "1214"], 1214)):
+            with (mock.patch.object(r, "measure", return_value={"summary": {"passed": True}}) as probe,
+                  contextlib.redirect_stdout(io.StringIO())):
+                self.assertEqual(r.main(self.ARGS + inputs), 0)
+                self.assertEqual(probe.call_args.args[1].seed, expected)
 
     def test_requires_conscious_run_and_valid_arguments(self):
         with (mock.patch.object(http.client, "HTTPConnection") as connect,
@@ -418,7 +494,7 @@ class ClientTests(unittest.TestCase):
             return original(path, body)
 
         engine.fetch = fetch
-        args = SimpleNamespace(concurrency=2, prompt_tokens=512, output_tokens=GEN, seed=1214, poll=.002)
+        args = SimpleNamespace(concurrency=2, prompt_tokens=PROMPT, output_tokens=GEN, seed=1214, poll=.002)
         with self.assertRaisesRegex(r.ProbeError, "server_load"):
             r.measure(engine, args)
         self.assertTrue(engine.cancelled)
@@ -427,7 +503,7 @@ class ClientTests(unittest.TestCase):
     def test_active_engine_refused_before_prompt_creation(self):
         client = mock.Mock()
         client.fetch.side_effect = [{"data": [{"id": "model"}]}, page(running=1)]
-        args = SimpleNamespace(concurrency=4, prompt_tokens=512, output_tokens=4)
+        args = SimpleNamespace(concurrency=4, prompt_tokens=PROMPT, output_tokens=4)
         with self.assertRaisesRegex(r.ProbeError, "already in use"):
             r.measure(client, args)
         client.request.assert_not_called()
@@ -450,29 +526,17 @@ class ClientTests(unittest.TestCase):
         first = threading.Event()
         engine.request = request
         with mock.patch.object(engine, "fetch", wraps=engine.fetch) as fetch:
-            args = SimpleNamespace(concurrency=2, prompt_tokens=512, output_tokens=GEN, poll=1., seed=1214)
+            args = SimpleNamespace(concurrency=2, prompt_tokens=PROMPT, output_tokens=GEN, poll=1., seed=1214)
             with self.assertRaisesRegex(r.ProbeError, "stream error"):
                 r.measure(engine, args)
             self.assertEqual(sum(c.args[0] == "/metrics" for c in fetch.call_args_list), 2)
         self.assertTrue(engine.cancelled)
 
-    def test_near_maximum_context_uses_bounded_filler(self):
-        lengths = []
+    def test_near_maximum_context_fits_after_trimming(self):
         qa = r.quality_helpers()
-
-        def tokenize(path, body):
-            if "prompt" in body:
-                lengths.append(len(body["prompt"]))
-            if path == "/detokenize":
-                self.assertLess(len(body["tokens"]), 512)
-            return fake_tokenize(path, body)
-
-        with mock.patch.object(r, "FILLER_BYTES", 8192):
-            ids, code, _ = r.make_prompt(tokenize, qa, "m", 65536 - 512, 512, 1214, .9)
+        ids, code, _ = r.make_prompt(fake_tokenize, qa, "m", 65536 - 512, 512, 1214, .9)
         self.assertEqual(len(ids), 65536 - 512)
         self.assertEqual(bytes(ids).decode().count(code), 1)
-        self.assertGreater(len(lengths), 2)
-        self.assertLessEqual(max(lengths), 8192)
 
 
 if __name__ == "__main__":
