@@ -78,6 +78,10 @@ pinned image's implementation and interfaces.
 - asymmetric_embedding.py uses the vLLM 179dd0fa9 vocabulary embedding,
   DSpark model sharing and V2 runner interfaces. tests/check_asymmetric_native.py
   reads the constructor, loader and lookup from a supplied vLLM source tree.
+- fair_prefill.py and its CPU tests target the vLLM V1 scheduler and KV
+  allocator interfaces at 179dd0fa9 (Apache-2.0). The tests exercise the
+  pinned scheduler fixture already included in this repository.
+  https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/v1/core
 - rope_runtime.py uses the DeepSeek-V4.1 RoPE builder and
   DeepseekV4ScalingRotaryEmbedding interfaces in vLLM 179dd0fa9.
   tests/check_rope_native.py compares the pinned cache and key methods

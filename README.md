@@ -186,6 +186,18 @@ The [KV capacity audit](docs/KV_CAPACITY_AUDIT.md) gives the planner inputs. Wit
 
 The [campaign history](docs/BASELINE_1214.md#campaign-variants) includes gateway, draft, vision and memory trade-offs. Several older C8 and C16 results were collected with four scheduler slots. Use `--distinct` and check observed running requests for full-concurrency comparisons.
 
+### Sharing long text prefills
+
+`DSV41_SCHED_FAIR_PREFILL=1` enables experimental sharing for concurrent text prompts. It is off by default and requires a positive `DSV41_SCHED_PREFILL_CAP`. The scheduler reserves current decode rows and DSpark input slots, then divides the remaining rows among eligible prompts. Short prompts leave spare rows for longer ones. The share can shrink again near the cache limit to leave room for in-flight attention windows.
+
+Look for `fair prefill armed` at startup and `fair prefill engaged` when the scheduler first reduces a share. A single request keeps its normal prefill budget. New workloads with images, blocked queues, unknown cache layouts or excessive combined demand start on the original scheduling path. A change to the pinned scheduler source disables sharing.
+
+When text requests are already sharing a step, an oversized or unsupported arrival can wait behind them. The temporary admission boundary follows the largest supported FCFS prefix that fits projected capacity. It expires when the active prompts and their final wide chunks retire. vLLM handles actual allocation, prefix reuse and preemption. This option does not change the configured concurrency limit.
+
+The scheduler wrapper also protects complete speculative verification rows and indivisible multimodal items with their lookahead, including a lone prompt with a small positive `--long-prefill-token-threshold`. The actual step budget must still have room for the item, lookahead and draft slots.
+
+This changes chunk boundaries and can delay the first reply while letting later sessions start earlier. Compare uncached cases at the same lengths and arrival times. Check exact retrieval, overlap after all prompts finish, preemptions, swap-out and first-token latency on every stream. A planner count alone cannot establish concurrent residency or numerical equivalence.
+
 `PREFIX_CACHE_RETENTION_INTERVAL` has no effect on these planner counts. Optional NVMe offload is excluded from the resident capacity figures.
 
 ### Measure simultaneous context
@@ -378,6 +390,7 @@ The base image is `vllm/vllm-openai:deepseekv41-flash-0909@sha256:d84a123255b822
 - `head_inproc.py` implements vLLM's `MultiprocExecutor` and `WorkerProc` startup and shutdown protocol, including the `MessageQueue` and `SpinCondition` shared-memory wakeup contract.
 - `api_inproc.py` uses the [vLLM project's EngineCoreProc, CoreEngineProcManager and AsyncMPClient](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/v1/engine) interfaces at `179dd0fa9` (Apache-2.0). `python3 tests/check_api_inproc_native.py /path/to/vllm` checks the pinned methods from a local package source tree. The CPU check used Brian Granger and Min Ragan-Kelley's [PyZMQ 27.3.0](https://github.com/zeromq/pyzmq) and Jim Crist-Harif's [msgspec 0.23.0](https://github.com/msgspec/msgspec), both BSD-3-Clause.
 - `asymmetric_embedding.py` targets the [vLLM vocabulary embedding](https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/model_executor/layers/vocab_parallel_embedding.py) and DSpark sharing interfaces at `179dd0fa9` (Apache-2.0). `tests/check_asymmetric_native.py` executes selected methods from that local source with CPU stand-ins.
+- `fair_prefill.py` and its CPU tests use the [vLLM scheduler and KV allocator interfaces](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/v1/core) at `179dd0fa9` (Apache-2.0). The local tests use the recipe's existing pinned scheduler fixture.
 - `rope_runtime.py` uses the [vLLM DeepSeek-V4.1 RoPE builder](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/models/deepseek_v4_1/common) and `DeepseekV4ScalingRotaryEmbedding` from `179dd0fa9` (Apache-2.0). `tests/check_rope_native.py` reads those methods from a local copy of the same source.
 - `priority_graphs.py` uses the target and DSpark capture and dispatch interfaces. `dspark_alias.py` uses the shared vocabulary loader. The fused prefill adapters use the math in `fused_inv_rope_fp8_quant.py`.
 - `dspark_resident.py` uses the pinned DSpark loader and DeepGEMM FP4 interfaces. The selector consumes anonymous draft route counters.

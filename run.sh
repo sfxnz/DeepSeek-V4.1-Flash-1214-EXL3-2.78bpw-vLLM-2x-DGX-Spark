@@ -289,6 +289,7 @@ FORWARD_ENVS=(
   DSV41_PREFIX_REPLY_RETAIN=
   DSV41_SCHED_PREFILL_CAP=
   DSV41_SCHED_DECODE_STEPS=
+  DSV41_SCHED_FAIR_PREFILL=0
   DSV41_ENGRAM_WKV_TP=
   DSV41_ROUTER_GEMV=0
   DSV41_ROUTER_GEMV_VERIFY=
@@ -549,6 +550,12 @@ for knob in DSV41_SCHED_PREFILL_CAP DSV41_SCHED_DECODE_STEPS; do
     exit 1
   fi
 done
+
+if [[ ! "$DSV41_SCHED_FAIR_PREFILL" =~ ^[01]$ ]] ||
+     [[ "$DSV41_SCHED_FAIR_PREFILL" == 1 && "$DSV41_SCHED_PREFILL_CAP" =~ ^0+$ ]]; then
+  echo "DSV41_SCHED_FAIR_PREFILL requires 0 or 1 and a positive cap when enabled." >&2
+  exit 1
+fi
 
 # DSpark depth per batch size uses "lo-hi:k" (or "n:k") tiers joined by commas,
 # e.g. 1-2:5,3-4:3,5-8:2,9-16:1. Start at 1 with no gaps or overlaps.
