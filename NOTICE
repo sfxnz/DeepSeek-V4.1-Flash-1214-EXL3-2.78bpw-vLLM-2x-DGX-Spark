@@ -15,6 +15,9 @@ docker/patch/vision_1214.py and the gateway image tests follow the same
 revision's inference/image_processor.py and inference/model.py image layout.
 gateway/dsv41_gateway.py also uses the checkpoint's grid arithmetic and
 the EXIF orientation convention in vLLM 179dd0fa9, multimodal/image.py.
+The gateway uses Pillow ImageOps.exif_transpose to restore orientations lost
+during the pinned deepseek-recipe 0.2.0 low-detail resize. The orientation
+tests draw original synthetic patterns and use no external image assets.
 Pillow, https://github.com/python-pillow/Pillow, release 12.3.0 (MIT-CMU)
 ships in the e23-1214 image. CPU tests also used 10.2.0 (HPND) and 13.0.0
 (MIT-CMU).
