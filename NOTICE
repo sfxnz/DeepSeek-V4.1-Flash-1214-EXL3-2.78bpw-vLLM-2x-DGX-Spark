@@ -52,6 +52,8 @@ https://github.com/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark
 The client and synthetic tests follow vLLM's completions, tokenization
 and cache metrics interfaces at 179dd0fa9 (vLLM project, Apache-2.0).
 https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm
+The optional window estimate follows the same revision of the KV planner.
+https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/v1/core/kv_cache_utils.py
 
 The following docker/patch adapters and their test fixtures reference the
 pinned image's implementation and interfaces.

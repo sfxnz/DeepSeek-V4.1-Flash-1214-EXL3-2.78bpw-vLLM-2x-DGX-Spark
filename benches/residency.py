@@ -19,7 +19,8 @@ All lengths count tokens, including chat formatting. The newest output token may
 still need processing. At a qualifying scrape, count only earlier tokens already
 seen by this client, less one per stream. This assumes ordered, append-only output
 and no preemption, prefix reuse or KV transfer. Prometheus and SSE can lag and
-are not an atomic device snapshot. A missing overlap sample is inconclusive.
+are not an atomic device snapshot. Require two distinct generation updates
+with intervening progress on every stream. Missing evidence is inconclusive.
 """
 from __future__ import annotations
 
@@ -140,7 +141,7 @@ class Client:
             return reply.read().decode() if path == "/metrics" else json.load(reply)
 
 
-def metrics(text):
+def metrics(text, *, plans=None):
     """Accept the pinned vLLM single-engine Prometheus exposition."""
     result = {}
     for key, name in {**GAUGES, **COUNTERS}.items():
@@ -161,10 +162,31 @@ def metrics(text):
     check(labels.get("kv_offloading_size") == "None", "need KV offloading disabled")
     check(labels.get("block_size") == "64" and pages > 1 and pages == budget // PAGE_BYTES and
           labels.get("cache_dtype") in {"fp8", "fp8_ds_mla"}, "expected packed e23 FP8 KV")
+    if plans is not None:
+        plans.add((pages, labels.get("kv_cache_max_concurrency"), labels.get("kv_cache_size_tokens")))
     result["pool_pages"] = pages
     # V1 BlockPool.get_usage excludes the null page.
     result["live_pages"] = round(result["kv"] * (pages - 1))
     return result
+
+
+def full_window_plan(plans, limit, n):
+    """Invert the e23 planner only when every scrape reports the same exact quote."""
+    if len(plans) != 1 or type(limit) is not int or limit <= 0:
+        return None
+    pages, ratio, tokens = next(iter(plans))
+    try:
+        # v1/core/kv_cache_utils.py uses pool pages / whole pages per
+        # max-length request. Rounded log text cannot support this inversion.
+        ratio, tokens = float(ratio), int(tokens)
+        charge = round(pages / ratio)
+        if charge < 1 or pages / charge != ratio or int(ratio * limit) != tokens:
+            return None
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+        return None
+    needed = 1 + n * charge  # one shared null page
+    return dict(window_tokens=limit, planner_tokens=tokens, pages_each=charge,
+                pages_with_null=needed, spare_pages=pages-needed)
 
 
 def quality_helpers():
@@ -329,8 +351,8 @@ def assess(cells, samples, n, prompt, generation):
         failures.append("engine busy at boundary")
     start = max(c["first_s"] for c in cells)
     end = min(c["last_s"] for c in cells)
-    overlap = []
-    stale = 0
+    overlap = independent = stale = 0
+    first_overlap = last_overlap = committed = None
     for s in samples:
         if not (start < s["begin_s"] <= s["end_s"] < end and s["running"] == n
                 and s["waiting"] == 0 and s["finished"] == first["finished"]
@@ -346,22 +368,36 @@ def assess(cells, samples, n, prompt, generation):
             prior = bisect_left(steps, s["begin_s"], key=lambda step: step[0])
             seen.append(steps[prior - 1][1])
         lengths = [prompt + count - 1 for count in seen]
-        if (s["output"] - first["output"] < sum(seen)
+        # With all n requests unfinished, each has generated at most
+        # generation - 1 tokens. A newer counter can race an older gauge.
+        generated = s["output"] - first["output"]
+        if (not sum(seen) <= generated <= n * (generation - 1)
                 or s["live_pages"] < sum(map(page_floor, lengths))):
             stale += 1
             continue
-        overlap.append((s, lengths))
-    if not overlap:
+        overlap += 1
+        # Repeated scrapes of one generation count are one observation.
+        if last_overlap is None or s["output"] > last_overlap["output"]:
+            independent += 1
+            first_overlap = first_overlap or s
+            last_overlap, committed = s, lengths
+    if not independent:
         failures.append("inconclusive: no consistent simultaneous post-prefill sample")
-    committed = None if failures else overlap[-1][1]
+    elif independent < 2 or not all(
+            any(first_overlap["end_s"] < t < last_overlap["begin_s"] for t, _ in cell["steps"])
+            for cell in cells):
+        failures.append("inconclusive: no independent post-prefill progress on every stream")
+    if failures:
+        committed = None
     exact = sum(c["exact"] for c in cells)
     if exact != n:
         failures.append("needle retrieval failed")
     return dict(passed=not failures, failures=failures, concurrency=n, exact=exact,
                 prompt_tokens_each=prompt, forced_output_each=generation,
                 simultaneous_prompt_tokens=n * prompt if committed else None,
-                committed_lower_bound_each=committed, overlap_samples=len(overlap),
-                stale_samples=stale, last_overlap=overlap[-1][0] if overlap else None,
+                committed_lower_bound_each=committed, overlap_samples=overlap,
+                stale_samples=stale, independent_updates=independent,
+                first_overlap=first_overlap, last_overlap=last_overlap,
                 common_stream_interval_s=max(0., end - start),
                 max_running=max(s["running"] for s in samples),
                 max_waiting=max(s["waiting"] for s in samples),
@@ -384,7 +420,8 @@ def measure(client, args):
     model = models[0]["id"]
     if models[0].get("max_model_len"):
         check(prompt + generation <= models[0]["max_model_len"], "total exceeds served context length")
-    initial = metrics(client.fetch("/metrics"))
+    plans = set()
+    initial = metrics(client.fetch("/metrics"), plans=plans)
     check(initial["running"] == initial["waiting"] == 0, "engine already in use")
     check_idle_api(client)
     check(n * page_floor(prompt) < initial["pool_pages"], "compressed sources alone exceed KV pool")
@@ -419,7 +456,7 @@ def measure(client, args):
 
     def sample():
         start = now()
-        point = metrics(client.fetch("/metrics"))
+        point = metrics(client.fetch("/metrics"), plans=plans)
         point.update(begin_s=start, end_s=now())
         samples.append(point)
         return point
@@ -465,6 +502,7 @@ def measure(client, args):
         row["exact"] = exact_answer(client.fetch, model, prefix, code)
         cells.append(row)
     result = assess(cells, samples, n, prompt, generation)
+    result["full_window_plan"] = full_window_plan(plans, models[0].get("max_model_len"), n)
     return dict(summary=result, seed=args.seed, streams=cells, samples=samples)
 
 

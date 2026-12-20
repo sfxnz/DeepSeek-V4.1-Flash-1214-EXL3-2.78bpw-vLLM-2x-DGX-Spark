@@ -142,6 +142,53 @@ class ProtocolTests(unittest.TestCase):
             with self.assertRaises(r.ProbeError):
                 r.metrics(bad)
 
+    def test_optional_planner_charge_round_trip(self):
+        for mib, limit, per, tokens, total in ((768, 65536, 4068, 281540, 16273),
+                                                (3840, 500000, 21042, 2076347, 84169),
+                                                (6144, 500000, 30674, 2278965, 122697)):
+            pages = (mib << 20) // r.PAGE_BYTES
+            text = page().replace("402653184", str(mib << 20)).replace("8738", str(pages))
+            fields = f'kv_cache_max_concurrency="{pages / per}",kv_cache_size_tokens="{tokens}",'
+            plans = set()
+            for _ in range(2):
+                r.metrics(text.replace('block_size="64"', fields + 'block_size="64"'), plans=plans)
+            self.assertEqual(r.full_window_plan(plans, limit, 4),
+                             dict(window_tokens=limit, planner_tokens=tokens, pages_each=per,
+                                  pages_with_null=total, spare_pages=pages-total))
+            self.assertLess(r.full_window_plan(plans, limit, 17)["spare_pages"], 0)
+            self.assertIsNone(r.full_window_plan(plans, limit+1, 4))
+            r.metrics(text, plans=plans)
+            self.assertIsNone(r.full_window_plan(plans, limit, 4))
+        for ratio in (None, "None", "0", "nan", "inf", "4.15", "-1"):
+            self.assertIsNone(r.full_window_plan({(87381, ratio, "2076347")}, 500000, 4))
+
+    def test_optional_planner_fields_and_drift(self):
+        # At fixed 384 MiB and 65,536 tokens, a 2,048-token sync
+        # scheduler and its two-batch async counterpart charge differently.
+        def info(per, tokens):
+            fields = ""
+            if per is not None:
+                fields += f'kv_cache_max_concurrency="{8738 / per}",'
+            if tokens is not None:
+                fields += f'kv_cache_size_tokens="{tokens}",'
+            return page().replace('block_size="64"', fields + 'block_size="64"')
+
+        def quote(*rows):
+            plans = set()
+            for row in rows:
+                self.assertEqual(r.metrics(row, plans=plans)["pool_pages"], 8738)
+            return r.full_window_plan(plans, 65536, 4)
+
+        sync = info(4068, 140770)
+        asynchronous = info(5444, 105189)
+        self.assertEqual(quote(sync)["pages_each"], 4068)
+        self.assertEqual(quote(asynchronous)["pages_each"], 5444)
+        self.assertIsNone(quote(sync, asynchronous, sync))
+        for incomplete in (page(), info(None, 140770), info(4068, None), info(4068, "None"),
+                           info(4068, 105189), info(5444, 140770)):
+            self.assertIsNone(quote(incomplete))
+            self.assertIsNone(quote(sync, incomplete))
+
     def test_metric_series_and_null_page(self):
         m = r.metrics(page(preemptions=3, finished=5, kv=1))
         self.assertEqual((m["preemptions"], m["finished"], m["waiting"]), (3, 7, 0))
@@ -239,6 +286,8 @@ class SimulatedEngine:
     def __init__(self, n):
         self.n = n
         self.ready = self.finished = self.scrapes = 0
+        self.progressed = self.generated = 0
+        self.advance = threading.Event()
         self.salts = set()
         self.lock = threading.Lock()
         self.release = threading.Event()
@@ -250,6 +299,7 @@ class SimulatedEngine:
 
     def cancel(self):
         self.cancelled = True
+        self.advance.set()
         self.release.set()
 
     def fetch(self, path, body=None):
@@ -264,11 +314,15 @@ class SimulatedEngine:
             return fake_tokenize(path, body)
         with self.lock:
             if self.ready == self.n and not self.finished:
-                self.scrapes += 1
-                if self.scrapes >= 3:
+                # Finish a full scrape before releasing each next SSE event.
+                if not self.advance.is_set() or self.progressed == self.n:
+                    self.scrapes += 1
+                if self.scrapes == 2:
+                    self.advance.set()
+                if self.scrapes >= 4:
                     self.release.set()
             return page(running=self.ready-self.finished, prompt=self.ready*PROMPT,
-                        output=self.ready*2+self.finished*(GEN-2), finished=self.finished)
+                        output=self.generated, finished=self.finished)
 
     @contextlib.contextmanager
     def request(self, path, payload):
@@ -284,6 +338,13 @@ class SimulatedEngine:
             with self.lock:
                 self.salts.add(req["cache_salt"])
                 self.ready += 1
+                self.generated += 2
+            if not self.advance.wait(2):
+                raise AssertionError("client failed to poll or cancel")
+            yield next(stream)
+            with self.lock:
+                self.progressed += 1
+                self.generated += len(code) + 1 - 2
             if not self.release.wait(2):
                 raise AssertionError("client failed to poll or cancel")
             yield from stream
@@ -292,6 +353,7 @@ class SimulatedEngine:
         yield lines()
         with self.lock:
             self.finished += 1
+            self.generated += GEN - len(code) - 1
 
 
 def wave(n):
@@ -308,11 +370,29 @@ class EvidenceTests(unittest.TestCase):
             report = result["summary"]
             self.assertTrue(report["passed"], report["failures"])
             self.assertEqual(report["simultaneous_prompt_tokens"], n * PROMPT)
-            self.assertEqual(report["committed_lower_bound_each"], [PROMPT + 1] * n)
+            self.assertEqual(report["committed_lower_bound_each"], [PROMPT + len("ABC-1234-XY")] * n)
+            self.assertGreaterEqual(report["independent_updates"], 2)
             self.assertEqual(report["exact"], n)
             self.assertEqual(len(engine.salts), n)
             self.assertEqual(engine.load_checks, 3)
             self.assertNotIn("vault", json.dumps(result))
+
+    def test_full_window_quote_does_not_cap_a_shorter_wave(self):
+        original = SimulatedEngine.fetch
+
+        def fetch(engine, path, body=None):
+            value = original(engine, path, body)
+            if path == "/v1/models":
+                value["data"][0]["max_model_len"] = 65536
+            if path == "/metrics":
+                quote = f'kv_cache_max_concurrency="{8738 / 5444}",kv_cache_size_tokens="105189",'
+                value = value.replace('block_size="64"', quote + 'block_size="64"')
+            return value
+
+        with mock.patch.object(SimulatedEngine, "fetch", fetch):
+            _, result = wave(8)
+        self.assertTrue(result["summary"]["passed"])
+        self.assertLess(result["summary"]["full_window_plan"]["spare_pages"], 0)
 
     def test_no_overlap_from_early_running_peak(self):
         _, result = wave(8)
@@ -350,22 +430,52 @@ class EvidenceTests(unittest.TestCase):
         idx = samples.index(valid)
         samples.insert(idx, dict(valid, live_pages=4*r.page_floor(PROMPT)))
         report = r.assess(result["streams"], samples, 4, PROMPT, GEN)
-        self.assertEqual(report["stale_samples"], 1)
-        self.assertEqual(report["committed_lower_bound_each"], [PROMPT + 1]*4)
+        self.assertEqual(report["stale_samples"], result["summary"]["stale_samples"] + 1)
+        self.assertEqual(report["committed_lower_bound_each"], result["summary"]["committed_lower_bound_each"])
         self.assertTrue(report["passed"])
 
     def test_mixed_progress_charged_independently(self):
         _, result = wave(4)
-        samples = result["samples"]
-        cells = result["streams"]
-        # One stream has progressed one token, three have progressed two.
-        cells[0]["steps"][0] = (cells[0]["first_s"], 1)
+        rows, cells = result["samples"], result["streams"]
+        first, last = (result["summary"][key] for key in ("first_overlap", "last_overlap"))
+        samples = [rows[0], first, last, rows[-1]]
+        # Two IDs add one committed row. Three IDs add two, crossing the
+        # page boundary for three streams, even at the same output total.
+        for i, cell in enumerate(cells):
+            cell["steps"] = [(cell["first_s"], 1), (cell["steps"][1][0], 2 if not i else 3),
+                             (cell["last_s"], GEN)]
         for s in samples:
+            s["prompt"] -= (s["prompt"] - samples[0]["prompt"]) // PROMPT
             if s["running"] == 4:
-                s["output"] = samples[0]["output"] + 7
+                s["output"] = samples[0]["output"] + (11 if s["output"] > samples[0]["output"] + 8 else 4)
                 s["live_pages"] = r.page_floor(PROMPT) + 3*r.page_floor(PROMPT + 1)
-        report = r.assess(cells, samples, 4, PROMPT, GEN)
+        report = r.assess(cells, samples, 4, PROMPT - 1, GEN)
         self.assertEqual(report["committed_lower_bound_each"], [PROMPT] + [PROMPT + 1] * 3)
+
+    def test_independent_progress_requires_fresh_counters_and_each_stream(self):
+        for n in (1, 4, 8, 16, 17):
+            _, result = wave(n)
+            cells, samples = result["streams"], result["samples"]
+            first = result["summary"]["first_overlap"]
+            last = result["summary"]["last_overlap"]
+            start, end = samples[0], samples[-1]
+            frozen = dict(first, output=last["output"])
+            terminal = dict(last, output=start["output"] + n * (GEN - 1) + 1)
+            low_kv = dict(last, live_pages=n*r.page_floor(PROMPT))
+            low_output = dict(last, output=last["output"] - 1)
+            stalled = dict(cells[0], steps=[cells[0]["steps"][0], cells[0]["steps"][-1]])
+            for kind, rows, points in (
+                    ("single", cells, [start, first, end]),
+                    ("frozen", cells, [start, frozen, last, end]),
+                    ("late counter", cells, [start, first, terminal, end]),
+                    ("old pages", cells, [start, first, low_kv, end]),
+                    ("old counter", cells, [start, first, low_output, end]),
+                    ("stalled", [stalled] + cells[1:], [start, first, last, end])):
+                with self.subTest(n=n, kind=kind):
+                    report = r.assess(rows, points, n, PROMPT, GEN)
+                    self.assertFalse(report["passed"])
+                    self.assertIsNone(report["committed_lower_bound_each"])
+                    self.assertIsNone(report["simultaneous_prompt_tokens"])
 
     def test_other_activity_and_preemption(self):
         _, result = wave(4)
