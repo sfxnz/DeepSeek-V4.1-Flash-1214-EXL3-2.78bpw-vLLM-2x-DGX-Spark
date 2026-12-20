@@ -21,6 +21,7 @@ constexpr int kMt2Fp8 = 128;
 //   - items1[b][]: (expert, first_sorted_row, nrows, 0) for gu_kernel_fp8<b+2>
 //   - items2[b][]: (expert, first_sorted_row, nrows, 0) for dn_kernel_fp8<b+2>
 //   - ctrl[b][4]:  {n_items1_b, n_items2_b, 0, 0}
+template <int DN_ROWS>
 __global__ void __launch_bounds__(1024) worklist_kernel_rmix(
     const int64_t* __restrict__ counts,
     const uint8_t* __restrict__ k_gu,
@@ -42,7 +43,7 @@ __global__ void __launch_bounds__(1024) worklist_kernel_rmix(
     const int bg = (e < n_exp) ? ((int) k_gu[e] - 2) : -1;
     const int bd = (e < n_exp) ? ((int) k_d[e] - 2) : -1;
     const int c1 = (n + kMt1Fp8 - 1) / kMt1Fp8;
-    const int c2 = (n + kMt2Fp8 - 1) / kMt2Fp8;
+    const int c2 = (n + DN_ROWS - 1) / DN_ROWS;
 
     int v[7] = {
         n,
@@ -107,8 +108,8 @@ __global__ void __launch_bounds__(1024) worklist_kernel_rmix(
         if (bd >= 0 && bd < 3) {
             int4* dst2 = (bd == 0) ? items2_2 : ((bd == 1) ? items2_3 : items2_4);
             int p2 = exc[4 + bd];
-            for (int r = 0; r < n; r += kMt2Fp8) {
-                dst2[p2++] = make_int4(e, row0 + r, min(kMt2Fp8, n - r), 0);
+            for (int r = 0; r < n; r += DN_ROWS) {
+                dst2[p2++] = make_int4(e, row0 + r, min(DN_ROWS, n - r), 0);
             }
         }
     }

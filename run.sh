@@ -271,6 +271,8 @@ FORWARD_ENVS=(
   DSV41_MOE_PREFILL_TC_VERIFY=
   DSV41_MOE_PREFILL_BF16_OUT=
   DSV41_MOE_PREFILL_FP8=
+  DSV41_MOE_RMIX_FIXED=0
+  DSV41_MOE_RMIX_FP16_DN=0
   DSV41_MHC_PREFILL_FUSED=
   DSV41_CANDIDATE_MASK_BOUNDED=
   DSV41_CANDIDATE_MASK_VERIFY=
@@ -439,6 +441,24 @@ for fwd in "${FORWARD_ENVS[@]}"; do
     printf -v "$fwd_name" '%s' "${fwd#*=}"
   fi
 done
+
+case "$DSV41_MOE_RMIX_FIXED,$DSV41_MOE_RMIX_FP16_DN" in
+  0,0) ;;
+  0,1|1,0|1,1)
+    if [[ "$DSV41_PATCH_STRICT" != 1 ]]; then
+      echo "DSV41_MOE_RMIX options require DSV41_PATCH_STRICT=1." >&2
+      exit 1
+    fi
+    if [[ "$DSV41_MOE_PREFILL_TC,$DSV41_MOE_PREFILL_FP8,$DSV41_MOE_PREFILL_BF16_OUT" != 1,1,0 ]]; then
+      echo "DSV41_MOE_RMIX options require DSV41_MOE_PREFILL_TC=1 DSV41_MOE_PREFILL_FP8=1 DSV41_MOE_PREFILL_BF16_OUT=0." >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "DSV41_MOE_RMIX_FIXED and DSV41_MOE_RMIX_FP16_DN must be 0 or 1." >&2
+    exit 1
+    ;;
+esac
 
 # A different embedding split on each rank silently drops or doubles rows.
 # Require the TP2 launcher that forwards one environment and verifies both patch trees.
@@ -1517,7 +1537,7 @@ start_gateway() {
 # Grep both ranks' logs (and the gateway's) for the engagement markers kept next to each patch.
 audit_engagement() {
   [[ "$AUDIT" == off ]] && return 0
-  local ts name logs=() envs=(ENFORCE_EAGER="$ENFORCE_EAGER" API_GATEWAY="$API_GATEWAY")
+  local ts name logs=() envs=(ENFORCE_EAGER="$ENFORCE_EAGER" API_GATEWAY="$API_GATEWAY" NNODES="$NNODES")
   ts="$(date +%Y%m%d-%H%M%S)"
   mkdir -p "$RUN_STATE"
   launch_logs local "$CONTAINER_NAME" >"$RUN_STATE/audit-head-$ts.log" 2>&1 || true

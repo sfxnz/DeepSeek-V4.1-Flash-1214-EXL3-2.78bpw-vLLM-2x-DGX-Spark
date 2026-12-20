@@ -290,6 +290,12 @@ def expectations(env) -> tuple[list[tuple[str, str]], list[str]]:
             expected.extend((name, m) for m in found["LOG_ENGAGED"])
             if name == "head_inproc.py":
                 expected.append((name, HEAD_WAKEUP))
+    fixed = env.get("DSV41_MOE_RMIX_FIXED", "0") or "0"
+    half = env.get("DSV41_MOE_RMIX_FP16_DN", "0") or "0"
+    if "1" in (fixed, half):
+        name = "moe_prefill_tc.py"
+        marker, = markers(PATCH_DIR / name)["LOG_ENGAGED"]
+        expected.append((name, f"{marker} (rmix fixed={fixed} fp16_dn={half} backend=split "))
     if env.get("DSV41_DSPARK_RESIDENT", "0") not in ("", "0"):
         name = "dspark_resident.py"
         expected.extend((name, m) for m in markers(PATCH_DIR / name)["LOG_ENGAGED"])
@@ -298,10 +304,40 @@ def expectations(env) -> tuple[list[tuple[str, str]], list[str]]:
     return expected, disarm
 
 
+def _check_rmix_prefill(logs: dict[str, str], env) -> list[str]:
+    """Require one real eager self-check per rank, including after a boot cache hit."""
+    fixed = env.get("DSV41_MOE_RMIX_FIXED") or "0"
+    half = env.get("DSV41_MOE_RMIX_FP16_DN") or "0"
+    if (fixed, half) == ("0", "0"):
+        return []
+    if fixed not in ("0", "1") or half not in ("0", "1"):
+        return ["invalid mixed-K prefill policy"]
+    marker, = markers(PATCH_DIR / "moe_prefill_tc.py")["LOG_ENGAGED"]
+    policy = f"(rmix fixed={fixed} fp16_dn={half} backend=split tile="
+    tile = r"[1-9][0-9]*" if fixed == "1" else "all"
+    pattern = re.compile(re.escape(policy) + tile + r"\)")
+    required = ("head",) if env.get("NNODES") == "1" else ("head", "worker")
+    problems = []
+    observed = set()
+    for rank in required:
+        if rank not in logs:
+            problems.append(f"{rank}: missing log for mixed-K prefill")
+            continue
+        checks = [line.partition(marker)[2].strip() for line in logs[rank].splitlines() if marker in line]
+        if len(checks) != 1 or not pattern.fullmatch(checks[0]):
+            problems.append(f"{rank}: expected one mixed-K split self-check for fixed={fixed} fp16_dn={half}")
+        else:
+            observed.add(checks[0])
+    if len(observed) > 1:
+        problems.append("mixed-K split tile mismatch across ranks")
+    return problems
+
+
 def audit(logs: dict[str, str], env, pack_config: dict | None = None) -> list[str]:
     """Problems found in {rank: log text}; empty means every rank engaged."""
     expected, disarm = expectations(env)
     problems, per_k, rmix = _coverage(pack_config, env, PATCH_DIR)
+    problems.extend(_check_rmix_prefill(logs, env))
     mask = env.get("DSV41_DSPARK_RESIDENT", "0")
     if mask not in ("", "0"):
         parts = mask.split(":")

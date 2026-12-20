@@ -1613,7 +1613,8 @@ _on_import("vllm.v1.core.sched.async_scheduler", "sched_prefill_cap", _p_sched_p
 
 
 # Env-gated decode levers (docker/patch/decode_levers.py; each is off by default).
-_on_import("vllm.v1.worker.gpu_worker", "decode_levers", lambda: __import__("decode_levers").install())
+_on_import("vllm.v1.worker.gpu_worker", "decode_levers", lambda: __import__("decode_levers").install(),
+           required="1" in (os.environ.get("DSV41_MOE_RMIX_FIXED"), os.environ.get("DSV41_MOE_RMIX_FP16_DN")))
 
 
 # Pre-reserve the KV backing buffer at Worker.load_model entry, then let

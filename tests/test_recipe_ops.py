@@ -223,6 +223,26 @@ class EnvForwardingTests(unittest.TestCase):
                 self.assertIsNone(failed["head"])
                 self.assertIsNone(failed["worker"])
 
+    def test_mixed_k_order_and_precision_on_each_rank(self) -> None:
+        container_env, dry_run, _ = _harness()
+        for fixed, dn in (("1", "0"), ("0", "1"), ("1", "1")):
+            result = dry_run(DSV41_MOE_PREFILL_BF16_OUT="0", DSV41_MOE_RMIX_FIXED=fixed,
+                             DSV41_MOE_RMIX_FP16_DN=dn)
+            self.assertEqual(result["returncode"], 0, result["stderr"])
+            for rank in ("head", "worker"):
+                env = container_env(result[rank])
+                self.assertEqual(env["DSV41_MOE_RMIX_FIXED"], fixed)
+                self.assertEqual(env["DSV41_MOE_RMIX_FP16_DN"], dn)
+        for bad in (dict(DSV41_PATCH_STRICT="0"), dict(DSV41_MOE_RMIX_FIXED="2"),
+                    dict(DSV41_MOE_PREFILL_TC="0"),
+                    dict(DSV41_MOE_PREFILL_BF16_OUT="1"), dict(DSV41_MOE_PREFILL_FP8="0")):
+            env = dict(DSV41_MOE_PREFILL_BF16_OUT="0", DSV41_MOE_RMIX_FIXED="1")
+            result = dry_run(**{**env, **bad})
+            self.assertNotEqual(result["returncode"], 0)
+            self.assertIn("DSV41_MOE_RMIX", result["stderr"])
+            self.assertIsNone(result["head"])
+            self.assertIsNone(result["worker"])
+
     def test_every_patch_env_read_is_forwarded(self) -> None:
         reads = _patch_env_reads()
         self.assertIn("DSV41_ENGRAM_WILLNEED", reads)

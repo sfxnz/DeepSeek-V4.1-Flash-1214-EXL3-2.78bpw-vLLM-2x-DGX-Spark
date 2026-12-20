@@ -132,6 +132,49 @@ class WiringTests(unittest.TestCase):
                 self.assertIn("moe_prefill_3bucket", label)
                 self.assertIn("hasattr(mod, 'moe_prefill_tc_fp8')", df)
                 self.assertIn("hasattr(mod, 'moe_prefill_tc_fp8_rmix')", df)
+                self.assertIn("hasattr(mod, 'moe_prefill_tc_rmix_split')", df)
+                self.assertIn("hasattr(mod, 'moe_prefill_tc_rmix_stripes')", df)
+
+    def test_exact_prebuilt_always_wins(self):
+        self.assertEqual(tc.source_tag(), tc.SPLIT_TAG)
+        for allow in (True, False):
+            with mock.patch.object(tc, "_load_prebuilt", return_value=object()) as loader:
+                self.assertIs(tc._runtime_prebuilt(tc.SPLIT_TAG, allow_e23=allow), loader.return_value)
+                loader.assert_called_once_with(tc.SPLIT_TAG)
+
+    def test_skip_legacy_when_enabled_or_new_source(self):
+        for tag, allow in ((tc.SPLIT_TAG, False), ("new_revision", True)):
+            with mock.patch.object(tc, "_load_prebuilt", return_value=None) as loader:
+                self.assertIsNone(tc._runtime_prebuilt(tag, allow_e23=allow))
+                loader.assert_called_once_with(tag)
+
+    def test_legacy_e23_compatible_only_for_default_dispatch(self):
+        symbols = dict(ABI=1, MT1=64, MT2=64, moe_prefill_tc=object,
+                       moe_prefill_tc_fp8=object, moe_prefill_tc_fp8_rmix=object)
+        for missing in [None, *symbols]:
+            with self.subTest(missing=missing):
+                prior = types.SimpleNamespace(**{k: v for k, v in symbols.items() if k != missing})
+                with mock.patch.object(tc, "_load_prebuilt", side_effect=[None, prior]) as loader:
+                    with redirect_stdout(StringIO()):
+                        candidate = tc._runtime_prebuilt(tc.SPLIT_TAG, allow_e23=True)
+                    self.assertIs(candidate, prior if missing is None else None)
+                    self.assertEqual(loader.call_args_list, [mock.call(tc.SPLIT_TAG), mock.call(tc.E23_TAG)])
+
+    def test_switching_to_split_cannot_reuse_a_stock_extension(self):
+        old = types.SimpleNamespace(ABI=1)
+        partial = types.SimpleNamespace(ABI=1, moe_prefill_tc_rmix_split=object)
+        split = types.SimpleNamespace(ABI=1, moe_prefill_tc_rmix_split=object, moe_prefill_tc_rmix_stripes=object)
+        with mock.patch.dict(sys.modules, {"torch": types.ModuleType("torch")}), \
+                mock.patch.object(tc, "_ext_mod", old), mock.patch.dict(tc._STATE, rmix_policy=None), \
+                mock.patch.object(tc, "_runtime_prebuilt", side_effect=[old, partial, split]) as loader:
+            self.assertIs(tc.ext(), old)
+            tc._STATE["rmix_policy"] = (False, True)
+            with self.assertRaisesRegex(RuntimeError, "split entry point"):
+                tc.ext()
+            with self.assertRaisesRegex(RuntimeError, "split entry point"):
+                tc.ext()
+            self.assertIs(tc.ext(), split)
+            self.assertEqual(loader.call_args_list, [mock.call(tc.SPLIT_TAG, allow_e23=False)] * 3)
 
     def test_source_tag_covers_binding_and_both_headers(self) -> None:
         tag = tc.source_tag()
@@ -307,6 +350,27 @@ class WrapperTests(unittest.TestCase):
             self.assertEqual(self.call(8192), "stock8192")
         self.assertEqual(out.getvalue().count(f"{tc.LOG_DISARMED} this call: codebook flags"), 1)
         self.assertTrue(tc._STATE["armed"])
+
+    def test_requested_mixed_k_fails_closed_only_for_eager_prefill(self) -> None:
+        env = dict(DSV41_MOE_PREFILL_TC="1", DSV41_MOE_PREFILL_FP8="1",
+                   DSV41_MOE_PREFILL_BF16_OUT="0", DSV41_MOE_RMIX_FIXED="1")
+        with mock.patch.dict("os.environ", env):
+            self.install()
+        layer = self.keyed_layer()
+        layer._exl3_is_rmix = True
+        with redirect_stdout(StringIO()), mock.patch.object(tc, "unsupported", return_value="missing K"):
+            self.assertEqual(self.call(8, layer), "stock8")
+            self.capturing = True
+            self.assertEqual(self.call(128, layer), "stock128")
+            self.capturing = False
+            with self.assertRaisesRegex(RuntimeError, "unsupported"):
+                self.call(128, layer)
+        with redirect_stdout(StringIO()), mock.patch.object(tc, "ext", side_effect=RuntimeError("failed build")):
+            with self.assertRaisesRegex(RuntimeError, "failed build"):
+                self.call(128, layer)
+            with self.assertRaisesRegex(RuntimeError, "disarmed"):
+                self.call(128, layer)
+            self.assertEqual(self.call(8, layer), "stock8")
 
     def test_self_check_failure_disarms(self) -> None:
         self.install()

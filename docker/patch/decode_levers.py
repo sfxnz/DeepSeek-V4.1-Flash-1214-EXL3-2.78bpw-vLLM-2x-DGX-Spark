@@ -406,5 +406,9 @@ def install(env=None) -> None:
     ):
         try:
             step(env)
-        except Exception as exc:  # noqa: BLE001 - one lever never blocks the others
+        except Exception as exc:  # noqa: BLE001 - optional levers can fail independently
+            if name == "moe-prefill-tc" and "1" in (
+                    env.get("DSV41_MOE_RMIX_FIXED"), env.get("DSV41_MOE_RMIX_FP16_DN")):
+                # The requested route arithmetic is part of the numerical contract.
+                raise
             print(f"dsv41: decode lever {name} FAILED, lever is OFF: {exc!r}", flush=True)

@@ -114,6 +114,28 @@ The default 1214 launch uses the checkpoint's causal image layout. Each image oc
 
 ## Memory & KV Cache
 
+Two optional prefill switches target the 1214 mixed-K expert pack. Both require
+`DSV41_MOE_PREFILL_BF16_OUT=0` with the default FP8 tensor-core path.
+`DSV41_MOE_RMIX_FIXED=1` sums independent FP32 slots in router order.
+`DSV41_MOE_RMIX_FP16_DN=1` keeps FP8 gate and up projections and uses FP16
+for the down projection. Both are off by default. A fixed route reduction
+alone cannot guarantee end-to-end reproducibility or better perplexity.
+These options require lazy EXL3 scratch metadata. They fail an affected
+eager prefill if a requested mixed-K kernel is unavailable. Captured
+calls and small decode batches keep their usual path.
+Check the rank logs for the selected `fixed`, `fp16_dn` and `backend` values.
+Both switches off will reuse the original e23 kernel when its ABI and tile
+sizes match the audited source pair. Enabling either switch requires the
+new split-index entry point. That kernel reads the original inputs and
+uses one expert sort for either down precision. Fixed mode writes private
+FP32 slots. At 2,177 through 4,096 rows it retains the gate/up projections
+and computes two groups of 2,560 output columns. Longer batches use
+multiple tiles. Valid routes write once and dropped routes contribute zero.
+This implementation expects one routed prefill stream per device, as the
+gate/up scratch is shared. Use `AUDIT=strict` to check both rank receipts.
+Prebuild it or allow a first-use compile before timing.
+Confirm `backend=split` on both ranks.
+
 The [small TP2 validation run](docs/TP2_DIAGNOSTICS.md) combines the experimental switches below and checks direct and gateway cancellation. Use `API_LOCAL_ONLY=1` to bind the HTTP listener to `127.0.0.1` in either topology.
 
 `DSV41_API_INPROC=1 ./run.sh` is an experimental way to reduce duplicate Python memory on the head. It runs EngineCore and rank zero in dedicated threads in vLLM's API process. The optional gateway remains separate. The default is off. Opting in sets `DSV41_HEAD_INPROC=1` and `DSV41_STARTUP_ZYGOTE=0` when unset. Explicit conflicts stop the launch.
@@ -312,6 +334,7 @@ The base image is `vllm/vllm-openai:deepseekv41-flash-0909@sha256:d84a123255b822
 
 - [Tech2Wild / Tony and Kai](https://github.com/tonyd2wild/DeepSeek-V4.1-Flash-TP2-and-TP4-DGX-Sparks/tree/ca662ac35193c69ace9cee37f13a94abf2eff0fc/patch) provided the disk-backed Engram row-read pattern. Two original helpers are retained in `docker/patch/attic` with their [MIT notice](docker/patch/attic/LICENSE.Tech2wild).
 - [MiaAI-Lab's EXL3 kit](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-EXL3-2x-DGX-Sparks/tree/6f7d1590ad49a2b8995188e45d7b9db31e677452) informed page-cache release, allocator trimming, indexer sizing and [mrexodia's prefix retention setting](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-EXL3-2x-DGX-Sparks/pull/21). The [historical cooperative MoE experiment](docker/cooperative/BUILD.md) includes [AGPL-3.0](docker/cooperative/LICENSE.MiaAI-Lab) sources from that kit, with MIT ExLlamaV3 [kernel](https://github.com/turboderp-org/exllamav3/tree/58d4d7322a1b3bd70aae8412487b21cc5e205cf4) and [header](https://github.com/turboderp-org/exllamav3/tree/02aef45cd681b960a00afcd0749a4ab99e6c1bfe) contributions.
+- `moe_rmix_reduce.py` and its checks extend the [sfxnz 1017 prefill kernels](https://github.com/sfxnz/DeepSeek-V4.1-Flash-1017-EXL3-2.7bpw-vLLM-2x-DGX-Spark/tree/98341aa40deb8fc67e7b9179d4e0f7977f9e91bd) (MIT) using the vllm-exl3 routing interface listed above.
 - Earlier sfxnz work includes the [1017 recipe](https://github.com/sfxnz/DeepSeek-V4.1-Flash-1017-EXL3-2.7bpw-vLLM-2x-DGX-Spark/tree/98341aa40deb8fc67e7b9179d4e0f7977f9e91bd) for NCCL and prefill and the [Qwen4 AIO implementation](https://github.com/sfxnz/Qwen4-35B-A3B-FP8-vLLM-DGX-Spark/blob/2243eea5069657af8cadf374a39fd8982c4da78d/kernels/ple_aio_offload.py) for Engram staging. These original contributions are MIT. `engram_cg_overlap.py` adapts the Qwen4 graph extension at development revision `26073c8e2065f25e4d179f61a9e8bc5051c0111e`. [NOTICE](NOTICE) records file hashes for that version and the related `mxfp8_fusion_sm121.cu` wait-and-copy kernel.
 - [Snowflake ArcticInference](https://github.com/snowflakedb/ArcticInference/tree/aca5d9a8a62474035c15d114d40a01abc8c94b51) (Apache-2.0) and [Blumer et al. (1985)](https://www.sciencedirect.com/science/article/pii/0304397585901574) informed suffix automaton drafting.
 
