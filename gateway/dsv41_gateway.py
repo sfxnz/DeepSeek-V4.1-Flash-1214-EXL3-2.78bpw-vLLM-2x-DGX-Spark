@@ -13,7 +13,8 @@ runs it on the head node in front of vLLM:
        request text stays plain text (docs/tokenizer.md). The pack spells id 129264 <｜deepseek_image｜>,
        hence SpecialTokens(image=...).
     3. Images keep vLLM's pixel pipeline. Only explicit low detail sends the resolver's resized bytes,
-       since the token endpoint does not carry the detail flag. Other images keep their original bytes.
+       since the token endpoint does not carry the detail flag. Restore any lost EXIF orientation
+       after the pinned resize. Other detail levels keep their original bytes.
        Data URLs follow the order of the prompt's placeholders. URL images are fetched here
        within the API's count and byte limits (DSV41_GATEWAY_BLOCK_PRIVATE_URLS=1 refuses loopback,
        private, link-local, multicast and reserved addresses, redirects included, and refuses any request
@@ -42,8 +43,9 @@ DSV41_GATEWAY_STRICT=1 returns the API's error instead of falling back. GET /hea
 route is proxied to vLLM as is (raw path, query, headers, body), except vLLM's scale-out routes, which
 serve the gateway only (404).
 
-Text conversion needs deepseek_recipe only. The 1214 image path also uses the serve image's Pillow
-to read image dimensions. The HTTP layer imports starlette, httpx and uvicorn at server startup.
+Text conversion needs deepseek_recipe only. The image path uses the serve image's Pillow
+for 1214 dimensions and low-detail EXIF orientation. The HTTP layer imports starlette, httpx and
+uvicorn at server startup.
 Run with the image's sitecustomize masked to avoid importing vLLM and torch at interpreter start.
 
     python3 dsv41_gateway.py --host 0.0.0.0 --port 8000 --tokenizer <pack>/tokenizer.json \\
@@ -289,8 +291,8 @@ def _grid_tokens_1214(width: int, height: int) -> int:
     return 2 + rows * (cols + 1)
 
 
-def _image_tokens_1214(blob: bytes) -> int:
-    """Inspect the image vLLM receives. Preserve its original encoded bytes."""
+def _image_layout(blob: bytes) -> tuple[int, int, int]:
+    """Return the stored dimensions and display orientation without changing the image."""
     from io import BytesIO
 
     from PIL import Image
@@ -298,15 +300,53 @@ def _image_tokens_1214(blob: bytes) -> int:
     try:
         with Image.open(BytesIO(blob)) as image:
             width, height = image.size
+            orientation = 1
             # vLLM normalizes EXIF orientation. A PNG's eXIf chunk can
             # follow IDAT. Skip getexif() when absent to avoid a full decode.
             if image.format != "PNG" or b"eXIf" in blob:
                 with contextlib.suppress(Exception):  # vLLM ignores malformed EXIF
-                    if image.getexif().get(274) in (5, 6, 7, 8):
-                        width, height = height, width
+                    value = image.getexif().get(274)
+                    if type(value) is int and 2 <= value <= 8:
+                        orientation = value
     except (Image.DecompressionBombError, OSError, SyntaxError, ValueError) as exc:
         raise ValueError("cannot read image dimensions") from exc
+    return width, height, orientation
+
+
+def _image_tokens_1214(blob: bytes) -> int:
+    width, height, orientation = _image_layout(blob)
+    if orientation in (5, 6, 7, 8):
+        width, height = height, width
     return _grid_tokens_1214(width, height)
+
+
+def _orient_low(source: bytes, resized: d.ImageInfo) -> d.ImageInfo:
+    """Apply EXIF once to the pinned resolver's untagged low-detail pixels."""
+    # 0.2.0 resizes in storage order and drops EXIF, including reflections.
+    # Recheck before extending this workaround to another wheel.
+    if getattr(d, "__version__", None) != "0.2.0":
+        return resized
+    _, _, orientation = _image_layout(source)
+    if orientation == 1:
+        return resized
+
+    from io import BytesIO
+
+    from PIL import Image, ImageOps
+
+    try:
+        with Image.open(BytesIO(resized.data)) as thumb:
+            thumb.load()
+            if thumb.getexif().get(274, 1) != 1:
+                return resized  # vLLM will apply a retained tag itself.
+            thumb.getexif()[274] = orientation
+            display = ImageOps.exif_transpose(thumb)
+            display.info.clear()
+            out = BytesIO()
+            display.save(out, "PNG", compress_level=1)
+            return d.ImageInfo(out.getvalue(), *display.size)
+    except (Image.DecompressionBombError, OSError, SyntaxError, ValueError) as exc:
+        raise ValueError("cannot orient resized image") from exc
 
 
 def api_logprobs(content: list, top_n: int) -> list:
@@ -518,16 +558,19 @@ class Gateway:
             # Use exactly the low-detail pixels that contributed to the budget.
             low = resolved.images if any(s.detail == "low" for s in sources) else None
             for i, s in enumerate(sources):
-                if s.detail == "low":
-                    blobs[i] = low[i].data
-                elif blobs[i] is None:
+                if blobs[i] is None:
                     blobs[i] = data_url_bytes(s.data_url)
+                if s.detail == "low":
+                    image = _orient_low(blobs[i], low[i])
+                    blobs[i] = image.data
+                    if not self.vision_no_pad:
+                        low[i] = image  # Legacy budgeting uses the resolver dimensions.
             # The resolver sizes its own copy. With high or automatic detail
             # the engine sees the original, whose rounded grid can differ.
             if self.vision_no_pad:
                 adjust = sum(_image_tokens_1214(blob) - 1 for blob in blobs)
             else:
-                adjust = resolved.image_token_adjustment()
+                adjust = (d.MultiModalData(low) if low is not None else resolved).image_token_adjustment()
         except d.ImageError as e:
             if e.kind == "DestinationRejected":  # never hand the URL to vLLM, which would fetch it
                 raise ApiError(400, error_body(str(e))) from None

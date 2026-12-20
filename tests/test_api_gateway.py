@@ -300,6 +300,116 @@ class CoreTests(unittest.TestCase):
             data = raw[:offset] + chunk + raw[offset:]
             self.assertEqual(self.G._image_tokens_1214(data), 170)
 
+    @staticmethod
+    def oriented_image(orientation, fmt="PNG", mode="RGB", *, late=False):
+        from PIL import Image
+
+        # Asymmetric in both axes, with partially transparent and dark regions.
+        image = Image.new("RGBA", (320, 104), "white")
+        image.paste((0, 20, 90, 155), (40, 13, 200, 34))
+        image.paste((150, 20, 70, 255), (200, 52, 240, 78))
+        image.paste((30, 170, 100, 60), (0, 57, 64, 104))
+        if mode == "I;16":
+            image = image.convert("L").point(lambda x: x * 257, mode="I")
+        exif = Image.Exif()
+        exif[274] = orientation
+        out = io.BytesIO()
+        image.convert(mode).save(out, fmt, exif=exif)
+        blob = out.getvalue()
+        if late:
+            start = blob.index(b"eXIf") - 4
+            end = start + 12 + int.from_bytes(blob[start:start + 4], "big")
+            blob = blob[:start] + blob[end:-12] + blob[start:end] + blob[-12:]
+        return blob
+
+    def test_low_detail_exif_pixels_and_cost(self):
+        from PIL import Image
+
+        G, d = self.G, self.G.d
+        self.assertEqual(d.__version__, "0.2.0", "recheck orientation behavior for a new wheel")
+        gw = G.Gateway(str(TOKENIZER), SERVED, strict=True, vision_no_pad=True)
+        op = Image.Transpose
+        transforms = (None, None, op.FLIP_LEFT_RIGHT, op.ROTATE_180, op.FLIP_TOP_BOTTOM,
+                      op.TRANSPOSE, op.ROTATE_270, op.TRANSVERSE, op.ROTATE_90)
+        for fmt, mode, orientations, late in (
+                ("PNG", "RGB", range(1, 9), False), ("PNG", "RGB", (6, 8), True),
+                ("JPEG", "RGB", (2, 6), False), ("WEBP", "RGB", (4, 7), False),
+                ("PNG", "RGBA", (5,), False), ("PNG", "L", (3,), False), ("PNG", "I;16", (8,), False)):
+            upright = self.oriented_image(1, fmt, mode)
+            baseline = gw.resolver.resolve([d.BytesImageSource(upright, "low")], d.ImageQuota()).images[0]
+            for orientation in orientations:
+                with self.subTest(fmt=fmt, mode=mode, orientation=orientation, late=late):
+                    raw = self.oriented_image(orientation, fmt, mode, late=late)
+                    source = d.BytesImageSource(raw, "low")
+                    # A change here could mean the resolver already rotates its output.
+                    direct = gw.resolver.resolve([source], d.ImageQuota()).images[0]
+                    self.assertEqual(direct.data, baseline.data)
+                    adjust, parts = gw.images([source])
+                    forwarded = G.data_url_bytes(parts[0]["url"])
+                    with Image.open(io.BytesIO(direct.data)) as thumb, Image.open(io.BytesIO(forwarded)) as actual:
+                        self.assertIsNone(thumb.getexif().get(274))
+                        self.assertIsNone(actual.getexif().get(274))
+                        want = thumb if orientation == 1 else thumb.transpose(transforms[orientation])
+                        self.assertEqual((actual.size, actual.mode), (want.size, want.mode))
+                        self.assertEqual(actual.tobytes(), want.tobytes())
+                        self.assertEqual(adjust + 1, G._grid_tokens_1214(*want.size))
+                    if orientation == 1:
+                        self.assertEqual(forwarded, direct.data)
+
+    def test_low_detail_exif_mixed_sources(self):
+        G, d = self.G, self.G.d
+        raw = self.oriented_image(6, late=True)
+        url = "data:image/png;base64," + base64.b64encode(raw).decode()
+        inputs = [d.DataUrlImageSource(url, "low"), d.UrlImageSource("https://example.test/a", "low"),
+                  d.BytesImageSource(raw, "original"), d.BytesImageSource(raw, "auto"), d.BytesImageSource(raw, "high")]
+        gw = G.Gateway(str(TOKENIZER), SERVED, strict=True, vision_no_pad=True)
+        with patch.object(gw, "fetcher") as fetcher:
+            fetcher.fetch.return_value = raw
+            adjust, parts = gw.images(inputs)
+            fetcher.fetch.assert_called_once_with("https://example.test/a")
+        blobs = [G.data_url_bytes(p["url"]) for p in parts]
+        self.assertEqual(blobs[0], blobs[1])
+        self.assertEqual(blobs[2:], [raw] * 3)
+        self.assertEqual(adjust, sum(G._image_tokens_1214(b) - 1 for b in blobs))
+        legacy, _ = self.strict.images(inputs[:1])
+        self.assertEqual(legacy + 1, G._image_tokens_1214(blobs[0]))
+
+    def test_low_detail_exif_context(self):
+        gw = self.G.Gateway(str(TOKENIZER), SERVED, strict=True, vision_no_pad=True)
+        raw = self.oriented_image(6, late=True)
+        url = "data:image/png;base64," + base64.b64encode(raw).decode()
+        for protocol in ("chat", "responses"):
+            if protocol == "chat":
+                item = {"type": "image_url", "image_url": {"url": url, "detail": "low"}}
+                body = {"messages": [{"role": "user", "content": [item]}], "max_tokens": 1}
+            else:
+                item = {"type": "input_image", "image_url": url, "detail": "low"}
+                body = {"input": [{"role": "user", "content": [item]}], "max_output_tokens": 1}
+            case = {"protocol": protocol, "body": {"model": SERVED, **body}}
+            prep = self.prepare(case, gw)
+            # Low 966 x 322 storage becomes 322 x 966, increasing image cost from 194 to 209.
+            tokens = len(prep.greq["token_ids"]) - 1 + 209
+            self.assertEqual(prep.prompt_tokens, tokens)
+            with patch.object(gw, "max_model_len", tokens + 1):
+                self.assertIsNone(self.prepare(case, gw).context_error)
+            with patch.object(gw, "max_model_len", tokens):
+                self.assertEqual(self.prepare(case, gw).context_error.status, 400)
+
+    def test_low_detail_exif_guards(self):
+        G, d = self.G, self.G.d
+        tagged = self.oriented_image(7)
+        untouched = d.ImageInfo(tagged, 320, 104)
+        self.assertIs(G._orient_low(tagged, untouched), untouched)
+        bad = self.oriented_image(9)
+        thumb = self.gw.resolver.resolve([d.BytesImageSource(bad, "low")], d.ImageQuota()).images[0]
+        self.assertIs(G._orient_low(bad, thumb), thumb)
+        with patch.object(d, "__version__", "unknown"):
+            self.assertIs(G._orient_low(tagged, thumb), thumb)
+        with patch("PIL.Image.Image.getexif", side_effect=SyntaxError("invalid EXIF")):
+            self.assertIs(G._orient_low(tagged, thumb), thumb)
+        with self.assertRaises(G.ApiError):
+            self.strict.images([d.BytesImageSource(b"not an image", "low")])
+
     def test_only_explicit_low_detail_changes_original_image_bytes(self):
         d = self.G.d
         original = self.G.data_url_bytes(fx.BLUE)
