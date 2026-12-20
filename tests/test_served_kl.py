@@ -2,6 +2,7 @@
 """tools/served_kl.py on synthetic rows (CPU only, no serve)."""
 from __future__ import annotations
 
+import io
 import json
 import math
 import struct
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -72,9 +74,11 @@ class Rows(unittest.TestCase):
         h = json.dumps(hdr).encode()
         with tempfile.NamedTemporaryFile(suffix=".safetensors", delete=False) as f:
             f.write(struct.pack("<Q", len(h)) + h + blob)
-        nat = sk.TopK(f.name)
-        self.assertEqual(nat.rows(), ["r"])
-        row = nat.row("r")
+        self.addCleanup(Path(f.name).unlink)
+        with sk.TopK(f.name) as nat:
+            self.assertEqual(nat.rows(), ["r"])
+            row = nat.row("r")
+        self.assertTrue(nat.f.closed)
         self.assertEqual(row["pos"], pos)
         plp = [None] * len(tokens)
         for j, p in enumerate(pos):
@@ -87,7 +91,18 @@ class Rows(unittest.TestCase):
         summ = sk.summarize([s])
         self.assertEqual(summ["n"], 2)
         self.assertAlmostEqual(summ["nll_native"], sum(nll) / 2, places=5)
-        Path(f.name).unlink()
+
+    def test_early_errors_close_the_native_dump(self):
+        short = io.BytesIO(b"short")
+        with patch("builtins.open", return_value=short), self.assertRaises(struct.error):
+            sk.TopK("missing-header")
+        self.assertTrue(short.closed)
+
+        valid = io.BytesIO(struct.pack("<Q", 2) + b"{}")
+        with patch("builtins.open", return_value=valid), self.assertRaises(KeyError):
+            with sk.TopK("empty") as nat:
+                nat.row("missing-row")
+        self.assertTrue(valid.closed)
 
 
 if __name__ == "__main__":
