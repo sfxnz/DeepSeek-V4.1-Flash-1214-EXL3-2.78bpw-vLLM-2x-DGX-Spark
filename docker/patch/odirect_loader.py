@@ -14,6 +14,7 @@ single tensors > 128 MiB (e.g. embed.weight 1.32 GB, lm_head.weight 341 MB) or u
 filesystems fall back transparently to stock safe_open.
 
 Env: DSV41_ODIRECT_LOAD=1 (default on in run.sh; 0 = stock iterator).
+DSV41_POST_LOAD_PINNED_TRIM=1 returns unused pinned pages after DSpark loading.
 """
 from __future__ import annotations
 
@@ -33,6 +34,8 @@ from pathlib import Path
 
 ENV_FLAG = "DSV41_ODIRECT_LOAD"
 ENV_COLOAD = "DSV41_ODIRECT_COLOAD"
+ENV_PINNED_TRIM = "DSV41_POST_LOAD_PINNED_TRIM"
+LOG_PINNED_TRIM = "dsv41: post-load pinned trim"
 LOG_ENGAGED = "dsv41: odirect weight loader armed"
 LOG_COLOAD = "dsv41: odirect 2-node RoCE co-load"
 LOG_DISARMED = "dsv41: odirect weight loader DISABLED"
@@ -80,6 +83,56 @@ def _trim_heap() -> None:
             pass
 
 
+def _pinned_stats(cuda):
+    """Return bytes owned by the host allocator and bytes still in use."""
+    stats_fn = getattr(getattr(cuda, "memory", None), "host_memory_stats", None)
+    if not callable(stats_fn):
+        stats_fn = getattr(cuda, "host_memory_stats", None)
+    if callable(stats_fn):
+        try:
+            stats = stats_fn()
+            # Host allocated_bytes includes cached blocks. Some earlier
+            # allocator builds expose their footprint as reserved_bytes.
+            owned = stats.get("allocated_bytes.current", stats.get("reserved_bytes.current"))
+            return owned, stats.get("active_bytes.current")
+        except Exception:
+            pass
+    return None, None
+
+
+def _trim_pinned_after_draft() -> None:
+    """Release only idle host blocks. Never free a loader buffer manually."""
+    try:
+        import torch
+
+        if not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
+            print(f"{LOG_PINNED_TRIM} skipped (no CUDA or active capture)", flush=True)
+            return
+        accelerator = getattr(torch, "accelerator", None)
+        trim = getattr(getattr(accelerator, "memory", None), "empty_host_cache", None)
+        if not callable(trim):
+            trim = getattr(accelerator, "empty_host_cache", None)
+        if not callable(trim):
+            trim = getattr(getattr(torch, "_C", None), "_host_emptyCache", None)
+        if not callable(trim):
+            print(f"{LOG_PINNED_TRIM} skipped (host cache API unavailable)", flush=True)
+            return
+        before, active_before = _pinned_stats(torch.cuda)
+        start = time.perf_counter()
+        trim()
+        elapsed_ms = (time.perf_counter() - start) * 1000
+        after, active_after = _pinned_stats(torch.cuda)
+        released = before - after if before is not None and after is not None else None
+        print(
+            f"{LOG_PINNED_TRIM} done owned_bytes={before}->{after} "
+            f"active_bytes={active_before}->{active_after} released_bytes={released} "
+            f"elapsed_ms={elapsed_ms:.1f}",
+            flush=True,
+        )
+    except Exception as exc:
+        print(f"{LOG_PINNED_TRIM} unavailable ({type(exc).__name__})", flush=True)
+
+
 def _dtype_map() -> dict[str, object]:
     import torch
 
@@ -106,12 +159,23 @@ def _dtype_map() -> dict[str, object]:
     return m
 
 
-def parse_safetensors_header(path: str) -> tuple[int, bool, list[tuple[str, str, list[int], int, int]]]:
-    """Return (data_base, has_engram, [(name, dtype_str, shape, start, end), ...]) sorted by start."""
+def _read_safetensors_header(path: str, *, digest=None):
+    """Parse one header, retaining the size of the same open file for planning."""
     with open(path, "rb") as fh:
-        hdr_len = struct.unpack("<Q", fh.read(8))[0]
-        hdr = json.loads(fh.read(hdr_len))
-    data_base = 8 + hdr_len
+        size = os.fstat(fh.fileno()).st_size
+        length = fh.read(8)
+        if len(length) != 8:
+            raise ValueError(f"Missing header length in {Path(path).name}")
+        hdr_len = struct.unpack("<Q", length)[0]
+        data_base = 8 + hdr_len
+        if data_base > size:
+            raise ValueError(f"Truncated header in {Path(path).name}")
+        raw = fh.read(hdr_len)
+    if len(raw) != hdr_len:
+        raise ValueError(f"Truncated header in {Path(path).name}")
+    if digest is not None:
+        digest.update(raw)
+    hdr = json.loads(raw)
     has_engram = False
     entries: list[tuple[str, str, list[int], int, int]] = []
     for k, v in hdr.items():
@@ -119,10 +183,17 @@ def parse_safetensors_header(path: str) -> tuple[int, bool, list[tuple[str, str,
             continue
         if k.endswith(ENGRAM_SUFFIXES):
             has_engram = True
-        off = v["data_offsets"]
-        entries.append((k, v["dtype"], list(v["shape"]), int(off[0]), int(off[1])))
+        start, end = v["data_offsets"]
+        if type(start) is not int or type(end) is not int or not 0 <= start <= end <= size - data_base:
+            raise ValueError(f"Invalid tensor bounds for {k} in {Path(path).name}")
+        entries.append((k, v["dtype"], list(v["shape"]), start, end))
     entries.sort(key=lambda x: x[3])
-    return data_base, has_engram, entries
+    return data_base, has_engram, entries, size
+
+
+def parse_safetensors_header(path: str) -> tuple[int, bool, list[tuple[str, str, list[int], int, int]]]:
+    """Return (data_base, has_engram, [(name, dtype_str, shape, start, end), ...]) sorted by start."""
+    return _read_safetensors_header(path)[:3]
 
 
 def filter_shards_for_model(hf_folder: str, hf_weights_files: list[str], model) -> list[str]:
@@ -410,11 +481,17 @@ def _plan_coload_shard(
     local_expert_ids,
     dtype_map: dict[str, object],
     win_size: int = WIN_SIZE,
+    local_prefixes: tuple[str, ...] = (),
 ):
     """Return shard metadata dict if eligible for 2-node RoCE co-load, else None."""
-    data_base, _has_engram, entries = parse_safetensors_header(st_file)
+    digest = hashlib.sha256()
+    data_base, _has_engram, entries, file_size = _read_safetensors_header(st_file, digest=digest)
+    # Classify the unfiltered shard using the same header read as the planner.
+    if local_prefixes and all(e[0].startswith(local_prefixes) for e in entries):
+        return None
     filtered = []
-    for ent in entries:
+    selected = bytearray(len(entries))
+    for i, ent in enumerate(entries):
         name, dt_str = ent[0], ent[1]
         if should_skip(name, local_expert_ids):
             continue
@@ -422,41 +499,58 @@ def _plan_coload_shard(
             continue
         if dt_str not in dtype_map:
             return None
+        selected[i] = 1
         filtered.append(ent)
     if not filtered:
         return None
-    file_size = os.path.getsize(st_file)
     chunks = _plan_chunks(data_base, filtered, file_size, win_size=win_size)
     if not chunks:
         return None
     if any((w_end - w_start) > win_size for w_start, w_end, _ in chunks):
         return None
+    # Two filters can select different tensors in the same aligned window.
+    digest.update(selected)
     return {
         "path": st_file,
         "basename": os.path.basename(st_file),
         "data_base": data_base,
         "file_size": file_size,
+        "selection_digest": digest.digest(),
         "chunks": chunks,
     }
 
 
-def _coload_agree(tp_group, eligible_metas: list[dict], o_direct_ok: bool) -> bool:
-    """Confirm both TP ranks see the exact same eligible shard plan and O_DIRECT works."""
+def _coload_signature(eligible_metas: list[dict]) -> int:
+    """Identify the ordered P2P plan. The tensor payloads are not read here."""
+    h = hashlib.sha256()
+    for m in eligible_metas:
+        name = os.fsencode(m["basename"])
+        h.update(struct.pack("<QQQQ", len(name), m["file_size"], m["data_base"], len(m["chunks"])))
+        h.update(name)
+        h.update(m["selection_digest"])
+        for start, end, entries in m["chunks"]:
+            h.update(struct.pack("<QQQ", start, end, len(entries)))
+    # Preserve the existing two-int64 Gloo handshake with older loaders.
+    return int.from_bytes(h.digest()[:8], "little", signed=True)
+
+
+def _coload_agree(tp_group, eligible_metas: list[dict], o_direct_ok: bool | None) -> bool:
+    """Require matching plans and working O_DIRECT. None signals a malformed plan."""
     import torch
     import torch.distributed as dist
 
     cpu_group = getattr(tp_group, "cpu_group", None)
     if cpu_group is None:
         return False
-    h = hashlib.sha256()
-    for m in eligible_metas:
-        h.update(f"{m['basename']}:{m['file_size']}:{len(m['chunks'])};".encode())
-    sig = int.from_bytes(h.digest()[:8], "little", signed=False) & ((1 << 62) - 1)
-    rank = int(tp_group.rank_in_group)
-    local_state = torch.tensor([1 if o_direct_ok else 0, sig], dtype=torch.int64)
+    sig = _coload_signature(eligible_metas)
+    status = -1 if o_direct_ok is None else int(o_direct_ok)
+    local_state = torch.tensor([status, sig], dtype=torch.int64, device="cpu")
     gathered = [torch.zeros_like(local_state) for _ in range(2)]
     dist.all_gather(gathered, local_state, group=cpu_group)
-    if int(gathered[0][0]) != 1 or int(gathered[1][0]) != 1:
+    statuses = [int(t[0]) for t in gathered]
+    if min(statuses) < 0:
+        raise RuntimeError("Invalid safetensors plan on a TP rank, aborting before RoCE co-load")
+    if statuses != [1, 1]:
         return False
     return int(gathered[0][1]) == int(gathered[1][1])
 
@@ -667,11 +761,9 @@ def _try_setup_coload(
     dtype_map: dict[str, object],
 ):
     """Return (tp_group, pynccl, pairs, local_files) or None if co-load cannot engage."""
-    if not coload_enabled() or local_expert_ids is not None or len(sorted_files) < 2:
+    if not coload_enabled() or local_expert_ids is not None:
         return None
     o_direct = getattr(os, "O_DIRECT", 0)
-    if not o_direct:
-        return None
     try:
         from vllm.distributed.parallel_state import get_tp_group
 
@@ -680,44 +772,48 @@ def _try_setup_coload(
             return None
         dev_comm = getattr(tp_group, "device_communicator", None)
         pynccl = getattr(dev_comm, "pynccl_comm", None) if dev_comm is not None else None
-        if pynccl is None or getattr(pynccl, "disabled", True):
-            return None
     except Exception:
         return None
 
-    vision_r0_only = False
-    _is_pure_vision = None
+    if not o_direct or len(sorted_files) < 2 or pynccl is None or getattr(pynccl, "disabled", True):
+        _coload_agree(tp_group, [], False)
+        return None
+
+    local_prefixes = ()
     try:
         import vision_rank0_only as _vr0
 
         split_enabled = getattr(_vr0, "vision_boot_split_enabled", _vr0.enabled)()
         if split_enabled:
-            vision_r0_only = True
-            _is_pure_vision = _vr0.is_pure_vision_shard
+            local_prefixes = _vr0.VISION_SKIP_PREFIXES
     except Exception:
         pass
 
     eligible: list[dict] = []
     local_files: list[str] = []
-    for st_file in sorted_files:
-        # Route pure-vision shards symmetrically to local_files on BOTH ranks so _coload_agree
-        # matches and rank > 0 skips reading them via vision_rank0_only.should_skip_local_shard().
-        if vision_r0_only and _is_pure_vision is not None and _is_pure_vision(st_file):
-            local_files.append(st_file)
-            continue
-        meta = _plan_coload_shard(
-            st_file,
-            engram_disk=engram_disk,
-            should_skip=should_skip,
-            local_expert_ids=local_expert_ids,
-            dtype_map=dtype_map,
-        )
-        if meta is None:
-            local_files.append(st_file)
-        else:
-            eligible.append(meta)
+    try:
+        for st_file in sorted_files:
+            # Pure-vision shards stay local on both ranks, including lazy vision.
+            meta = _plan_coload_shard(
+                st_file,
+                engram_disk=engram_disk,
+                should_skip=should_skip,
+                local_expert_ids=local_expert_ids,
+                dtype_map=dtype_map,
+                local_prefixes=local_prefixes,
+            )
+            if meta is None:
+                local_files.append(st_file)
+            else:
+                eligible.append(meta)
+    except Exception:
+        # Propagate planning errors before the peer can issue a P2P transfer.
+        _coload_agree(tp_group, [], None)
+        raise
 
     if len(eligible) < 2:
+        # The peer may have a different header or filter and be waiting in Gloo.
+        _coload_agree(tp_group, [], False)
         return None
 
     # Pair similar-sized shards so neither rank sits idle on a mismatched shard pair.
@@ -770,7 +866,18 @@ def install() -> str:
         prev = getattr(_TLS, "model", None)
         _TLS.model = model
         try:
-            return orig_load_weights(self, model, model_config)
+            result = orig_load_weights(self, model, model_config)
+            # Let DSpark reuse the target's two windows. Only now have both
+            # loaders returned, after the I/O pool joined, the O_DIRECT and
+            # co-load streams drained and the consumer released its last view.
+            # On mmap or safe_open fallback this can still reclaim cached
+            # target buffers. PyTorch retains any blocks still referenced.
+            if (
+                type(model).__name__ == "DSparkDeepseekV4ForCausalLM"
+                and os.environ.get(ENV_PINNED_TRIM) == "1"
+            ):
+                _trim_pinned_after_draft()
+            return result
         finally:
             _TLS.model = prev
 

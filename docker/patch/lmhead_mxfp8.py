@@ -103,6 +103,48 @@ def quantize_weight_mxfp8(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return values, scales
 
 
+def _tile_rows(n: int, k: int) -> int:
+    """Size the FP32 scratch for a single GB10 guard sampling interval."""
+    # 100 ms of the 500 ms projection horizon at the soft to hard margin
+    # (4 GiB to 2 GiB). Reserve the final values, scales and two padded
+    # scale grids used by swizzle_mxfp8_scale. Row tiling only bounds scratch.
+    draw = (2 << 30) // 5
+    blocks = k // MXFP8_BLOCK_SIZE
+    padded = ((n + 127) // 128 * 128) * ((blocks + 3) // 4 * 4)
+    persistent = n * (k + blocks) + 2 * padded
+    # Two FP32 matrices and a byte output, plus FP32 block reductions
+    # and factors and one byte scale. One tile is live on the load stream.
+    row_bytes = 9 * k + 17 * blocks
+    scratch = draw - persistent
+    if scratch < row_bytes:
+        # Larger models can have unavoidable output larger than one interval.
+        # Keep scratch bounded without imposing a vocabulary limit.
+        scratch = draw
+    return max(1, scratch // row_bytes)
+
+
+def _quantize_online(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Preserve the packer's per-32-value math and avoid full FP32 copies."""
+    n, k = w.shape
+    if os.environ.get("DSV41_UMA_POOL_PACING", "0") != "1":
+        return quantize_weight_mxfp8(w)
+    rows = _tile_rows(n, k)
+    if n <= rows:
+        return quantize_weight_mxfp8(w)
+    values = w.new_empty((n, k), dtype=torch.float8_e4m3fn)
+    scales = w.new_empty((n, k // MXFP8_BLOCK_SIZE), dtype=torch.uint8)
+    for start in range(0, n, rows):
+        tile = slice(start, start + rows)
+        # Blocks never span rows. Retain the exact original operations,
+        # including rounding, clamping and uint8 conversion of biased scales.
+        q, s = quantize_weight_mxfp8(w[tile])
+        values[tile].copy_(q)
+        scales[tile].copy_(s)
+        del q, s
+    print(f"dsv41: online LM head quantized in {rows}-row tiles", flush=True)
+    return values, scales
+
+
 def enabled_from_env(env=None) -> bool:
     env = dict(os.environ if env is None else env)
     return env.get(ENV_FLAG, "0") == "1"
@@ -367,8 +409,9 @@ def install() -> bool:
                             orig_pwl(layer)
                         w_bf16 = layer.weight.data
                         N, K = w_bf16.shape
-                        q_w, sc_2d = quantize_weight_mxfp8(w_bf16)
+                        q_w, sc_2d = _quantize_online(w_bf16)
                         layer.weight = Parameter(q_w.contiguous(), requires_grad=False)
+                        del w_bf16
                         layer.weight_scale = Parameter(
                             swizzle_mxfp8_scale(sc_2d, M=N, K=K).contiguous(),
                             requires_grad=False,

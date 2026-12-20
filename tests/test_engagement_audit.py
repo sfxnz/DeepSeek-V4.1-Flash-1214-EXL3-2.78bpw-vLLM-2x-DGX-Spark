@@ -2,17 +2,24 @@
 """tools/engagement_audit.py on canned boot logs (CPU only)."""
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
 import engagement_audit as ea  # noqa: E402
+
+sys.path.insert(0, str(ea.PATCH_DIR))
+import dspark_per_batch_draft as tiers  # noqa: E402
+import rmix_audit  # noqa: E402
 
 DEFAULT_ENV = {
     "DSV41_LMHEAD_MXFP8": "1",
@@ -42,9 +49,11 @@ class MarkerSourceTests(unittest.TestCase):
             src = (ea.PATCH_DIR / name).read_text()
             found = ea.markers(ea.PATCH_DIR / name)
             self.assertIn("LOG_DISARMED", found, name)
-            for marker in found.get("LOG_ENGAGED", ()) + found["LOG_DISARMED"]:
-                # once in the constant, at least once where it is printed
-                self.assertGreaterEqual(src.count(marker), 2, f"{name}: {marker!r}")
+            for key, values in found.items():
+                for marker in values:
+                    # Either repeat the literal or interpolate the constant directly.
+                    interpolated = len(values) == 1 and "{" + key + "}" in src
+                    self.assertTrue(src.count(marker) >= 2 or interpolated, f"{name}: {marker!r}")
 
     def test_gated_patches_define_an_engaged_marker(self) -> None:
         for name, gate in ea.PATCHES.items():
@@ -157,6 +166,61 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(ea.audit({"head": log}, env), [])
         expected, _ = ea.expectations({})
         self.assertEqual([label for label, _ in expected], ["fix_o_proj_woa_fp8.py", "chat_encoder_1214.py"])
+
+    def test_schedule_failure_reports_disarm_despite_filter_only_engagement(self) -> None:
+        def bad_lookup(*args, **kwargs):
+            raise ValueError("invalid schedule")
+
+        spec = SimpleNamespace(uses_dynamic_speculative_decoding=lambda: True,
+                               num_speculative_tokens_per_batch_size=[])
+        with redirect_stdout(io.StringIO()) as output:
+            lookup, filter_only = tiers.draft_lookup_plan(
+                spec, max_num_reqs=16, k_max=5, num_query_per_req=5,
+                sample_from_anchor=True, build_lookup=bad_lookup,
+            )
+        self.assertTrue(filter_only)
+        self.assertEqual(lookup, [0] + [5] * 16)
+        env = dict(DEFAULT_ENV, DSV41_DSPARK_PER_BATCH_DRAFT="1")
+        log = ENGAGED + tiers.LOG_ENGAGED + " (filter-only, uniform k=5, max_num_reqs=16)\n"
+        self.assertEqual(ea.audit({"head": log}, env), [])
+        problems = ea.audit({"head": log + output.getvalue()}, env)
+        self.assertEqual(len(problems), 1)
+        self.assertIn(tiers.LOG_DISARMED, problems[0])
+
+    def test_priority_graphs_need_engagement_on_each_rank(self) -> None:
+        env = dict(DEFAULT_ENV, DSV41_PRIORITY_GRAPHS="1")
+        good = ENGAGED + "dsv41: priority graphs engaged (target FULL 16 to 2, draft FULL 6 to 2)\n"
+        self.assertEqual(ea.audit({"head": good, "worker": good}, env), [])
+        bad = ENGAGED + "dsv41: priority graphs DISABLED -> no per-batch DSpark lookup\n"
+        self.assertEqual(ea.audit({"head": good, "worker": bad}, env), [
+            "worker: missing 'dsv41: priority graphs engaged' (priority_graphs.py)",
+            "worker: dsv41: priority graphs DISABLED -> no per-batch DSpark lookup",
+        ])
+
+    def test_inproc_requires_worker_and_event_binding_on_head_only(self) -> None:
+        env = dict(DEFAULT_ENV, DSV41_HEAD_INPROC="1")
+        started = "dsv41: head in-process worker engaged"
+        self.assertIn(ea.HEAD_WAKEUP, (ea.PATCH_DIR / "head_inproc.py").read_text())
+        good = ENGAGED + started + "\n" + ea.HEAD_WAKEUP + "\n"
+        self.assertEqual(ea.audit({"head": good, "worker": ENGAGED}, env), [])
+        for marker in (started, ea.HEAD_WAKEUP):
+            partial = good.replace(marker, "")
+            self.assertEqual(ea.audit({"head": partial, "worker": good}, env), [
+                f"head: missing {marker!r} (head_inproc.py)",
+            ])
+        disabled = "dsv41: head in-process worker DISABLED (unsupported head configuration)"
+        self.assertEqual(ea.audit({"head": good + disabled}, env), ["head: " + disabled])
+
+    def test_pacing_meters_both_target_ranks(self) -> None:
+        env = dict(DEFAULT_ENV, DSV41_UMA_POOL_PACING="1")
+        marker = "dsv41: UMA EXL3 pool metering active"
+        good = ENGAGED + marker + "\n"
+        self.assertEqual(ea.audit({"head": good, "worker": good}, env), [])
+        for rank in ("head", "worker"):
+            logs = {"head": good, "worker": good, rank: ENGAGED}
+            self.assertEqual(ea.audit(logs, env), [
+                f"{rank}: missing {marker!r} (uma_pool_pacing.py)",
+            ])
 
     def test_cli_warn_exits_0_strict_exits_1(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -299,6 +363,121 @@ class KAwareTests(unittest.TestCase):
             proc = subprocess.run(argv + ["--mode", "strict", "--pack-config", str(cfg), f"head={log}"], env=env,
                                   capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
+class RmixAuditTests(unittest.TestCase):
+    """Exercise the actual observer with CPU stand-ins for the native ABI."""
+
+    @staticmethod
+    def layer(index, gu=(2, 3, 4), down=(2, 2, 3)):
+        return SimpleNamespace(
+            layer_name=f"language_model.model.layers.{index}.ffn.experts",
+            _exl3_k_gu_list=gu, _exl3_k_d_list=down,
+            _exl3_k_gu_arr=object(), _exl3_k_d_arr=object(),
+        )
+
+    @staticmethod
+    def args(layer):
+        return (object(),) * 11 + (layer._exl3_k_gu_arr, layer._exl3_k_d_arr) + (object(),) * 4
+
+    def test_observe_after_native_return_and_restore_after_last_layer(self) -> None:
+        a, b = self.layer(0), self.layer(1)
+        output = io.StringIO()
+        result = object()
+
+        def native(*args):
+            if args[0] == "fail":
+                raise RuntimeError("native dispatch failed")
+            if args[0] is None:
+                return None
+            return result
+
+        module = SimpleNamespace(p2b_fused_moe_rmix=native)
+        with redirect_stdout(output):
+            rmix_audit.observe(module, a)
+            rmix_audit.observe(module, b)
+            with self.assertRaisesRegex(RuntimeError, "native dispatch failed"):
+                module.p2b_fused_moe_rmix("fail", *self.args(a)[1:])
+            self.assertIsNone(module.p2b_fused_moe_rmix(None, *self.args(a)[1:]))
+            module.p2b_fused_moe_rmix(*self.args(a)[:12], *self.args(b)[12:])
+            module.p2b_fused_moe_rmix(*self.args(a)[:-1])
+            self.assertEqual(output.getvalue(), "")
+            self.assertIs(module.p2b_fused_moe_rmix(*self.args(a)), result)
+            module.p2b_fused_moe_rmix(*self.args(a))
+            self.assertIsNot(module.p2b_fused_moe_rmix, native)
+            module.p2b_fused_moe_rmix(*self.args(b))
+            self.assertIs(module.p2b_fused_moe_rmix, native)
+        self.assertEqual(len(output.getvalue().splitlines()), 2)
+        old_image = SimpleNamespace()
+        rmix_audit.observe(old_image, a)
+        self.assertFalse(hasattr(old_image, "p2b_fused_moe_rmix"))
+
+    def receipts(self, count=40):
+        module = SimpleNamespace(p2b_fused_moe_rmix=lambda *args: args[1])
+        layers = [self.layer(i) for i in range(count)]
+        cfg = _pack(expert_bits_per_expert={
+            str(i): {"gu": list(layer._exl3_k_gu_list), "d": list(layer._exl3_k_d_list)}
+            for i, layer in enumerate(layers)
+        })
+        cfg["text_config"] = {"n_routed_experts": 3}
+        output = io.StringIO()
+        with redirect_stdout(output):
+            for layer in layers:
+                rmix_audit.observe(module, layer)
+            for layer in layers:
+                module.p2b_fused_moe_rmix(*self.args(layer))
+        return cfg, output.getvalue()
+
+    def test_require_exact_ordered_k_tables_for_every_layer_and_rank(self) -> None:
+        cfg, receipts = self.receipts()
+        good = ENGAGED + receipts
+        self.assertEqual(ea.audit({"head": good, "worker": good}, COOP, cfg), [])
+        self.assertEqual(ea.audit({"head": good}, COOP, cfg), ["worker: missing log for p2b rmix audit"])
+        wrong = cfg["quantization_config"]["expert_bits_per_expert"]["11"]
+        wrong["gu"] = [3, 2, 4]  # same set of K pairs, wrong expert order
+        worker = ENGAGED + "\n".join(receipts.splitlines()[1:])
+        self.assertEqual(ea.audit({"head": good, "worker": worker}, COOP, cfg), [
+            "head: missing p2b rmix dispatch or K layout mismatch for layers 11",
+            "worker: missing p2b rmix dispatch or K layout mismatch for layers 0,11",
+        ])
+
+    def test_prefill_and_uniform_markers_do_not_prove_rmix_dispatch(self) -> None:
+        cfg, receipts = self.receipts()
+        worker = ENGAGED + (
+            "dsv41: moe prefill tc self-check ok (rmix 3-bucket fp8=1 finite check)\n"
+            "EXL3 MCG trellis engaged for routed experts: bits=3 experts_local=384\n"
+            "dsv41: p2b coop dataflow kernel engaged (DSV41_P2B_COOP=2)\n"
+            "dsv41: exl3 routed experts K_gu/K_d=2/2 layer 0 (bits)\n"
+        )
+        problems = ea.audit({"head": ENGAGED + receipts, "worker": worker}, COOP, cfg)
+        self.assertEqual(problems, ["worker: missing p2b rmix dispatch or K layout mismatch for layers 0-39"])
+        off = "dsv41: p2b coop dataflow lever is OFF for this call\n"
+        problems = ea.audit({"head": ENGAGED + receipts + off, "worker": ENGAGED + receipts}, COOP, cfg)
+        self.assertEqual(problems, ["head: " + off.strip()])
+
+    def test_hybrid_pack_needs_both_bindings(self) -> None:
+        cfg, receipts = self.receipts(1)
+        good = ENGAGED + receipts + (
+            "dsv41: p2b coop dataflow kernel engaged (DSV41_P2B_COOP=2)\n"
+            "dsv41: exl3 routed experts K_gu/K_d=2/2 layer 1 (bits)\n"
+        )
+        self.assertEqual(ea.audit({"head": good, "worker": good}, COOP, cfg), [])
+        problems = ea.audit({"head": good, "worker": ENGAGED + receipts}, COOP, cfg)
+        self.assertEqual(len(problems), 2)
+        self.assertIn("widen_p2b_dataflow.py", problems[0])
+        self.assertIn("K_gu/K_d=2/2", problems[1])
+
+    def test_malformed_layout_and_missing_rmix_kernel_fail_coverage(self) -> None:
+        cfg, _ = self.receipts(1)
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "widen_p2b_kbits.py").write_text(KBITS_PATCH)
+            problems, _ = ea.coverage(cfg, COOP, Path(d))
+            self.assertIn("requires the p2b rmix kernel", problems[0])
+        entry = cfg["quantization_config"]["expert_bits_per_expert"]["0"]
+        for gu, down in (([], []), ([2], [2, 3]), ([2], [2]), (2, 2)):
+            entry.update(gu=gu, d=down)
+            problems, _ = ea.coverage(cfg, COOP)
+            self.assertIn("malformed routed-expert K layout", problems[0])
 
 
 if __name__ == "__main__":

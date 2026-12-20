@@ -24,6 +24,7 @@ import collections.abc
 import ctypes
 import functools
 import hashlib
+import math
 import os
 import struct
 import subprocess
@@ -37,7 +38,7 @@ from typing import Any
 ENV_FLAG = "DSV41_FAST_LOAD"
 ENV_DIRECT_LOADER = "DSV41_DIRECT_LOADER"
 LOG_ENGAGED = "dsv41: fast weight load armed"
-LOG_DISARMED = "dsv41: fast weight load DISABLED"
+LOG_DISARMED = ("dsv41: fast weight load DISABLED", "dsv41: p2b rmix audit DISABLED")
 
 HERE = Path(__file__).resolve().parent
 DIRECT_CPP = HERE / "dsv41_direct_loader.cpp"
@@ -80,11 +81,59 @@ class _ParamSlot:
     elem_size: int
     shape: tuple[int, ...]
     strides_bytes: tuple[int, ...]
+    capacity_bytes: int
     tp_rank: int
     tp_size: int
     owner: Any
     suffix: str
     param: Any = None
+
+
+def _rmix_slot(layer, param, expert: int, projection: str) -> tuple[int, tuple[int, int, int]]:
+    """Return a checked int16 word offset and rank-local trellis shape.
+
+    A flat pool has no per-expert shape. Derive it from the layer allocation,
+    independently of the checkpoint, and check both ends before any raw copy.
+    """
+    layout = layer._exl3_pool_layout
+    hidden, hidden_rem = divmod(layer._exl3_hidden_size, 16)
+    inter, inter_rem = divmod(layer._exl3_intermediate_local, 16)
+    if hidden_rem or inter_rem or hidden <= 0 or inter <= 0:
+        raise ValueError("EXL3 mixed-K dimensions must be positive multiples of 16")
+    if not 0 <= expert < len(layout.k_gu) or len(layout.k_gu) != len(layout.k_d):
+        raise ValueError(f"Invalid EXL3 mixed-K expert index {expert}")
+    last = expert + 1 == len(layout.k_gu)
+    if projection == "w2":
+        offset = layout.w2_word_offsets[expert]
+        total = layout.w2_total_words
+        end = total if last else layout.w2_word_offsets[expert + 1]
+        shape = (inter, hidden, 16 * layout.k_d[expert])
+    elif projection in ("w1", "w3"):
+        total = layout.w13_total_words
+        if projection == "w1":
+            offset = layout.w13_gate_word_offsets[expert]
+            end = layout.w13_up_word_offsets[expert]
+        else:
+            offset = layout.w13_up_word_offsets[expert]
+            end = total if last else layout.w13_gate_word_offsets[expert + 1]
+        shape = (hidden, inter, 16 * layout.k_gu[expert])
+    else:
+        raise ValueError(f"Unknown EXL3 projection {projection!r}")
+    if (
+        tuple(param.shape) != (total,)
+        or param.element_size() != 2
+        or shape[2] not in (32, 48, 64)
+        or not 0 <= offset < end <= total
+        or end - offset != hidden * inter * shape[2]
+        or param._exl3_rmix_offsets[int(projection == "w3")][expert] != offset
+    ):
+        raise ValueError(f"Invalid EXL3 mixed-K pool slot for {projection} expert {expert}")
+    return offset, shape
+
+
+def _rmix_view(layer, param, expert: int, projection: str):
+    offset, shape = _rmix_slot(layer, param, expert, projection)
+    return param.data.narrow(0, offset, shape[0] * shape[1] * shape[2]).view(shape)
 
 
 class DirectExl3ChunkScatter:
@@ -133,6 +182,7 @@ class DirectExl3ChunkScatter:
                 elem_size=elem_size,
                 shape=tuple(int(d) for d in param.shape),
                 strides_bytes=tuple(int(s) * elem_size for s in param.stride()),
+                capacity_bytes=math.prod(param.shape) * elem_size,
                 tp_rank=tp_rank,
                 tp_size=tp_size,
                 owner=owner,
@@ -219,14 +269,18 @@ class DirectExl3ChunkScatter:
         tp_size = slot.tp_size
         es = slot.elem_size
         s_tuple = tuple(int(d) for d in shape)
+        if not 0 <= tp_rank < tp_size or local_id < 0:
+            raise ValueError("Invalid EXL3 TP geometry or local expert index")
+        is_pool = slot.suffix == "trellis" and len(slot.shape) == 1
+        if is_pool:
+            offset, dest_shape = _rmix_slot(slot.owner, slot.param, local_id, shard_id)
+            dst_byte_off = offset * es
+        elif local_id >= slot.shape[0]:
+            raise ValueError(f"EXL3 expert {local_id} outside {slot.param_name}")
 
         if shard_id in ("w1", "w3"):
             shard_idx = 0 if shard_id == "w1" else 1
-            _rmix_offs = getattr(slot.param, "_exl3_rmix_offsets", None)
-            if _rmix_offs is not None and slot.suffix == "trellis":
-                dst_byte_off = int(_rmix_offs[shard_idx][local_id]) * es
-                dest_shape = (s_tuple[0], s_tuple[1] // tp_size, s_tuple[2]) if tp_size > 0 else ()
-            else:
+            if not is_pool:
                 dst_byte_off = local_id * slot.strides_bytes[0] + shard_idx * slot.strides_bytes[1]
                 dest_shape = slot.shape[2:]
             if slot.suffix in ("mcg", "mul1"):
@@ -270,11 +324,7 @@ class DirectExl3ChunkScatter:
             else:
                 return None, None, False
         elif shard_id == "w2":
-            _rmix_offs = getattr(slot.param, "_exl3_rmix_offsets", None)
-            if _rmix_offs is not None and slot.suffix == "trellis":
-                dst_byte_off = int(_rmix_offs[0][local_id]) * es
-                dest_shape = (s_tuple[0] // tp_size, s_tuple[1], s_tuple[2]) if tp_size > 0 else ()
-            else:
+            if not is_pool:
                 dst_byte_off = local_id * slot.strides_bytes[0]
                 dest_shape = slot.shape[1:]
             if slot.suffix in ("mcg", "mul1"):
@@ -315,6 +365,13 @@ class DirectExl3ChunkScatter:
         else:
             return None, None, False
 
+        copy_bytes = nbytes
+        if shard_op in (SHARD_OP_ROW_TP, SHARD_OP_COL_TP):
+            copy_bytes //= tp_size
+        elif shard_op == SHARD_OP_SCALAR_I32:
+            copy_bytes = 4
+        if dst_byte_off < 0 or dst_byte_off + copy_bytes > slot.capacity_bytes:
+            raise ValueError(f"EXL3 copy exceeds {slot.param_name} allocation")
         op_bytes = pack_direct_slot_op(
             shard_id=0,
             dst_param_id=slot.param_id,
@@ -653,22 +710,29 @@ class _LazyExl3Inners(collections.abc.Sequence):
             return cached
         lay = self._layer
         g_mcg, g_mul1, u_mcg, u_mul1, d_mcg, d_mul1 = self._flags
+        if getattr(lay, "_exl3_is_rmix", False):
+            gate_t = _rmix_view(lay, lay.w13_trellis, idx, "w1")
+            up_t = _rmix_view(lay, lay.w13_trellis, idx, "w3")
+            down_t = _rmix_view(lay, lay.w2_trellis, idx, "w2")
+        else:
+            gate_t, up_t = lay.w13_trellis[idx, 0], lay.w13_trellis[idx, 1]
+            down_t = lay.w2_trellis[idx]
         gate = self._make_linear(
-            lay.w13_trellis[idx, 0],
+            gate_t,
             lay.w13_suh[idx, 0],
             lay.w13_svh[idx, 0],
             lay.w13_mcg[idx, 0] if g_mcg else None,
             lay.w13_mul1[idx, 0] if g_mul1 else None,
         )
         up = self._make_linear(
-            lay.w13_trellis[idx, 1],
+            up_t,
             lay.w13_suh[idx, 1],
             lay.w13_svh[idx, 1],
             lay.w13_mcg[idx, 1] if u_mcg else None,
             lay.w13_mul1[idx, 1] if u_mul1 else None,
         )
         down = self._make_linear(
-            lay.w2_trellis[idx],
+            down_t,
             lay.w2_suh[idx],
             lay.w2_svh[idx],
             lay.w2_mcg[idx] if d_mcg else None,
@@ -979,24 +1043,18 @@ def install_exl3_fast_load() -> str:
                 dest.zero_()
             return True if return_success else None
 
-        _rmix_offs = getattr(param, "_exl3_rmix_offsets", None)
         if shard_id in ("w1", "w3"):
-            shard_idx = 0 if shard_id == "w1" else 1
             sharded = exl3_mod.shard_exl3_col(loaded, suffix, tp_rank, tp_size)
-            if _rmix_offs is not None:
-                _off = _rmix_offs[shard_idx][expert_id]
-                dest = param.data[_off : _off + sharded.numel()].view(sharded.shape)
-            else:
-                dest = param.data[expert_id, shard_idx]
         elif shard_id == "w2":
             sharded = exl3_mod.shard_exl3_row(loaded, suffix, tp_rank, tp_size)
-            if _rmix_offs is not None:
-                _off = _rmix_offs[0][expert_id]
-                dest = param.data[_off : _off + sharded.numel()].view(sharded.shape)
-            else:
-                dest = param.data[expert_id]
         else:
             raise ValueError(f"unknown EXL3 shard_id={shard_id}")
+        if suffix == "trellis" and len(param.shape) == 1:
+            dest = _rmix_view(owner, param, expert_id, shard_id)
+        elif shard_id == "w2":
+            dest = param.data[expert_id]
+        else:
+            dest = param.data[expert_id, int(shard_id == "w3")]
 
         if tuple(dest.shape) != tuple(sharded.shape):
             raise RuntimeError(
@@ -1099,6 +1157,16 @@ def install_exl3_fast_load() -> str:
                 print(f"dsv41: fast weight load DISABLED -> stock fused_state ({exc!r})", flush=True)  # LOG_DISARMED
                 fused_err = repr(exc)
                 layer._exl3_ptrs = None
+
+        if (fused_ok and has_native and getattr(layer, "_exl3_is_rmix", False)
+                and os.environ.get("DSV41_P2B_COOP") == "2"):
+            try:
+                import rmix_audit
+
+                rmix_audit.observe(exl3_mod._load_native_exl3_ext(), layer)
+            except Exception as exc:
+                # Missing receipts fail the strict audit without changing inference.
+                print(f"dsv41: p2b rmix audit DISABLED ({exc!r})", flush=True)
 
         if not self._logged and self.bits != self.quant_config.bits:
             exl3_mod.logger.info(

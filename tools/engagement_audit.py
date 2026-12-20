@@ -24,7 +24,10 @@ module constants DATAFLOW_K (tuple of K) / DATAFLOW_MIXED_K (bool) in a
 docker/patch file; otherwise only K = 2 is covered (widen_p2b_dataflow.py). An uncovered pair is a
 problem even without a log line (exl3_moe takes such layers silently). If a
 patch declares LOG_ENGAGED_K (format keys {kgu} {kd}), its line is expected
-on every rank for every covered pair. A dataflow "lever is OFF" line stays a
+on every rank for each covered uniform-layer pair. The 1214 per-expert
+binding skips both uniform log sites. Require a native dispatch receipt
+matching every such layer's ordered K tables on each rank instead.
+A dataflow "lever is OFF" line stays a
 disarm whatever its K: on an image that covers the pack's K it is genuine.
 --coverage-only prints just the pack coverage problems (tools/disarm_scan.sh).
 """
@@ -32,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import json
 import os
 import sys
@@ -88,10 +92,13 @@ PATCHES = {
     "prefix_end_fallback.py": {"DSV41_PREFIX_END_FALLBACK": "1"},
     "prefix_reply_retain.py": {"DSV41_PREFIX_REPLY_RETAIN": "1"},
     "sched_prefill_cap.py": {"DSV41_SCHED_PREFILL_CAP": "2048"},  # every process; other caps: disarm markers only
+    "priority_graphs.py": {"DSV41_PRIORITY_GRAPHS": "1"},
     "startup_fast_load.py": {"DSV41_FAST_LOAD": "1"},
     "startup_kv_planner_fast.py": {"DSV41_FAST_KV_PLANNER": "1"},
     "startup_boot_cache.py": {"DSV41_BOOT_SELFTEST_CACHE": "1"},
     "startup_zygote.py": {"DSV41_STARTUP_ZYGOTE": "1"},
+    "head_inproc.py": {"DSV41_HEAD_INPROC": "1"},
+    "uma_pool_pacing.py": {"DSV41_UMA_POOL_PACING": "1"},
     "uma_headless_exec.py": {"DSV41_HEADLESS_INPROC": "1"},
     "vision_rank0_only.py": {
         "DSV41_VISION_RANK0_ONLY": "1",
@@ -109,6 +116,7 @@ PATCHES = {
 }
 # Scheduler/EngineCore-only patches run on head only (headless worker has no EngineCore).
 HEAD_ONLY_PATCHES = frozenset({
+    "head_inproc.py",
     "prefix_end_fallback.py",
     "prefix_reply_retain.py",
     "sched_prefill_cap.py",
@@ -133,6 +141,9 @@ BACKBONE_LAYERS = 40
 # vLLM's own line (vllm/compilation/breakable_cudagraph.py:290 in the pinned image).
 BREAKABLE_CUDAGRAPH = "Breakable CUDA graph enabled"
 BREAKABLE_GATE = {"VLLM_USE_BREAKABLE_CUDAGRAPH": "1", "ENFORCE_EAGER": "0"}
+# The worker announces READY before the executor binds its SHM endpoints.
+# Both messages are needed to prove the low-latency in-process path.
+HEAD_WAKEUP = "dsv41: rank-zero local SHM event wakeups engaged"
 # The API gateway runs in its own container without the image's sitecustomize: its startup line
 # (deepseek-recipe imported, tokenizer loaded) is expected in its log only.
 GATEWAY_SRC = Path(__file__).resolve().parents[1] / "gateway" / "dsv41_gateway.py"
@@ -180,23 +191,36 @@ def dataflow_support(patch_dir: Path | None = None) -> dict:
     return {"k": ks, "mixed": mixed, "engaged_k": engaged}
 
 
-def pack_k_layers(config: dict) -> dict[tuple[int, int], list[int]]:
-    """(K_gu, K_d) -> backbone layers, from expert_bits_per_expert / expert_bits / layer_bits / bits."""
+def _pack_layout(config: dict) -> tuple[dict[tuple[int, int], list[int]], dict[int, tuple[bytes, bytes]]]:
+    """Routed K pairs and, for rmix layers, the exact ordered per-expert K tables."""
     q = config.get("quantization_config") or {}
     bits = int(q.get("bits", 2))
     lb = {int(k): int(v) for k, v in (q.get("layer_bits") or {}).items()}
     eb = {int(k): tuple(int(x) for x in v) for k, v in (q.get("expert_bits") or {}).items()}
     ebpe = {int(k): v for k, v in (q.get("expert_bits_per_expert") or {}).items()}
+    count = (config.get("text_config") or config).get("n_routed_experts")
     out: dict[tuple[int, int], list[int]] = {}
+    tables = {}
     for layer in range(BACKBONE_LAYERS):
         if layer in ebpe:
-            pairs = sorted({(int(g), int(d)) for g, d in zip(ebpe[layer]["gu"], ebpe[layer]["d"])})
-            for pair in pairs:
+            gu = bytes(iter(ebpe[layer]["gu"]))
+            down = bytes(iter(ebpe[layer]["d"]))
+            if not gu or len(gu) != len(down) or (count is not None and len(gu) != int(count)):
+                raise ValueError(f"layer {layer} invalid expert counts gu={len(gu)} d={len(down)} expected={count}")
+            tables[layer] = (gu, down)
+            for pair in sorted(set(zip(gu, down))):
                 out.setdefault(pair, []).append(layer)
         else:
-            pair = eb.get(layer) or (lb.get(layer, bits),) * 2
+            pair = eb.get(layer, (lb.get(layer, bits),) * 2)
+            if len(pair) != 2:
+                raise ValueError(f"layer {layer} expected a pair of expert bits")
             out.setdefault(pair, []).append(layer)
-    return out
+    return out, tables
+
+
+def pack_k_layers(config: dict) -> dict[tuple[int, int], list[int]]:
+    """(K_gu, K_d) -> backbone layers, from expert_bits_per_expert / expert_bits / layer_bits / bits."""
+    return _pack_layout(config)[0]
 
 
 def _span(layers: list[int]) -> str:
@@ -210,21 +234,42 @@ def _span(layers: list[int]) -> str:
     return ",".join(runs)
 
 
-def coverage(config: dict | None, env, patch_dir: Path | None = None) -> tuple[list[str], list[tuple[str, str]]]:
-    """(problems, [(label, expected engaged-per-K marker)]) for the pack's routed-expert K."""
+def _coverage(config: dict | None, env, patch_dir: Path):
+    """Return problems, uniform-layer markers and per-expert dispatch markers."""
     if config is None or not all(env.get(k, "") == v for k, v in DATAFLOW_GATE.items()):
-        return [], []
+        return [], [], {}
+    try:
+        pairs, tables = _pack_layout(config)
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as exc:
+        return [f"pack: malformed routed-expert K layout ({exc})"], [], {}
     sup = dataflow_support(patch_dir)
-    problems, expected = [], []
-    for (kgu, kd), layers in sorted(pack_k_layers(config).items()):
+    problems, expected, rmix = [], [], {}
+    if tables:
+        observer = patch_dir / "rmix_audit.py"
+        if not (patch_dir / "widen_p2b_rmix.py").is_file():
+            problems.append("pack: per-expert K requires the p2b rmix kernel (widen_p2b_rmix.py)")
+        if not observer.is_file():
+            problems.append("pack: missing per-expert K dispatch observer (rmix_audit.py)")
+        else:
+            prefix, = markers(observer)["LOG_ENGAGED"]
+            for layer, (gu, down) in tables.items():
+                digest = hashlib.sha256(gu + down).hexdigest()
+                rmix[layer] = f"{prefix} layer={layer} experts={len(gu)} layout={digest}"
+    for (kgu, kd), layers in sorted(pairs.items()):
         ok = kgu in sup["k"] and kd in sup["k"] and (kgu == kd or sup["mixed"])
         if not ok:
             problems.append(f"pack: K_gu/K_d={kgu}/{kd} (layers {_span(layers)}) has no p2b dataflow kernel in this "
                             f"patch set (DATAFLOW_K={sorted(sup['k'])}, mixed={sup['mixed']}); those layers run the "
                             f"SORT=0 / exl3_moe fallback with DSV41_P2B_COOP=2")
-        else:
+        elif any(layer not in tables for layer in layers):
             expected += [("p2b dataflow K", t.format(kgu=kgu, kd=kd)) for t in sup["engaged_k"]]
-    return problems, expected
+    return problems, expected, rmix
+
+
+def coverage(config: dict | None, env, patch_dir: Path | None = None) -> tuple[list[str], list[tuple[str, str]]]:
+    """(problems, [(label, expected marker)]) for the pack's routed-expert K."""
+    problems, expected, rmix = _coverage(config, env, patch_dir or PATCH_DIR)
+    return problems, expected + [("rmix_audit.py", marker) for marker in rmix.values()]
 
 
 def expectations(env) -> tuple[list[tuple[str, str]], list[str]]:
@@ -236,6 +281,8 @@ def expectations(env) -> tuple[list[tuple[str, str]], list[str]]:
         disarm.extend(found.get("LOG_DISARMED", ()))
         if gate is not None and all(env.get(k, "") == v for k, v in gate.items()):
             expected.extend((name, m) for m in found["LOG_ENGAGED"])
+            if name == "head_inproc.py":
+                expected.append((name, HEAD_WAKEUP))
     if all(env.get(k, "") == v for k, v in BREAKABLE_GATE.items()):
         expected.append(("vllm", BREAKABLE_CUDAGRAPH))
     return expected, disarm
@@ -244,7 +291,14 @@ def expectations(env) -> tuple[list[tuple[str, str]], list[str]]:
 def audit(logs: dict[str, str], env, pack_config: dict | None = None) -> list[str]:
     """Problems found in {rank: log text}; empty means every rank engaged."""
     expected, disarm = expectations(env)
-    problems, per_k = coverage(pack_config, env)
+    problems, per_k, rmix = _coverage(pack_config, env, PATCH_DIR)
+    if len(rmix) == BACKBONE_LAYERS:
+        # Only the uniform binding emits the generic dataflow marker.
+        expected = [(label, m) for label, m in expected if label != "widen_p2b_dataflow.py"]
+    if rmix and env.get("NNODES", "2") == "2":
+        for rank in ("head", "worker"):
+            if rank not in logs:
+                problems.append(f"{rank}: missing log for p2b rmix audit")
     expected = expected + per_k
     if all(env.get(k, "") == v for k, v in GATEWAY_GATE.items()):
         for marker in markers(GATEWAY_SRC)["LOG_ENGAGED"]:
@@ -253,6 +307,9 @@ def audit(logs: dict[str, str], env, pack_config: dict | None = None) -> list[st
     for rank, text in logs.items():
         if rank == GATEWAY_RANK:
             continue
+        missing = [layer for layer, marker in rmix.items() if marker not in text]
+        if missing:
+            problems.append(f"{rank}: missing p2b rmix dispatch or K layout mismatch for layers {_span(missing)}")
         for label, marker in expected:
             if rank == "worker" and label in HEAD_ONLY_PATCHES:
                 continue
@@ -283,7 +340,7 @@ def main(argv: list[str] | None = None) -> int:
             pack = json.loads(Path(args.pack_config).read_text())
         except (OSError, ValueError) as exc:
             print(f"WARNING audit pack: cannot read {args.pack_config}: {exc}", file=sys.stderr)
-            if args.coverage_only:
+            if args.coverage_only or args.mode == "strict":
                 return 1
     if args.coverage_only:
         problems, _ = coverage(pack, os.environ)

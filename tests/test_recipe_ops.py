@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import asyncio
+import fcntl
 import importlib.util
+import json
 import os
 import re
 import socket
@@ -30,8 +33,7 @@ def _env(**extra: str) -> dict[str, str]:
     env.pop("FORCE_UNSAFE_QUANT", None)
     env.pop("VALIDATE_ONLY", None)
     env.pop("RESOLVE_SNAPSHOT_ONLY", None)
-    # Tests run the real stop.sh with the real docker (with a made-up CONTAINER_NAME); stop.sh also removes the
-    # gateway by name, so the default name would remove a live serve's gateway.
+    # Keep recipe operations away from real gateway names, even in dry runs.
     env["GATEWAY_CONTAINER_NAME"] = "dsv41-ops-test-gateway"
     env.update(extra)
     return env
@@ -72,11 +74,10 @@ def _load_tool(rel: str, name: str):
 
 
 HUB_MODEL = "sfxnz/DeepSeek-V4.1-Flash-1214-EXL3"
-HUB_REV = "2.7bpw-mcg-hq"
+HUB_REV = "72eafca558ce82ae241ee81e9937a64e843ce26c"
 SERVED_NAME = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
-IMAGE_TAG = "dsv41-flash-exl3-sm121:e22-perf7"
-PROMOTED_BOOT = "results/2026-12-03-1017-perf7/boot.sh"  # perf7 defaults; earlier results/ stay as history
-RELEASE_KV_CACHE_MEMORY = "8589934592"  # 8.0 GiB (3.04M KV tokens, 4x256K soak verified)
+IMAGE_TAG = "dsv41-flash-exl3-sm121:e23-1214"
+RELEASE_KV_CACHE_MEMORY = "6442450944"  # 6 GiB, 2,278,965 planned tokens at 8192
 HUB_DIRNAME = "models--sfxnz--DeepSeek-V4.1-Flash-1214-EXL3"
 HUB_PACK_URL = "https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3"
 DEFAULTS_BEGIN = (
@@ -151,6 +152,9 @@ def _gateway_envs() -> list[str]:
 
 # Env names read under docker/patch/ that are deliberately NOT forwarded.
 PATCH_ENV_NOT_FORWARDED = {
+    "VLLM_USE_SPINLOOP_EXT": "head_inproc rejects vLLM's native spinloop when present in the image",
+    "DSV41_VL_MODEL_LOCK": "g8_stream_feed patch-installation lock inside the container",
+    "DSV41_ASYNC_SCHEDULING": "uma_rank_env unit helper only. run.sh forwards ASYNC_SCHEDULING via argv",
     "DSV41_VL_MODEL_PATH": "g8_stream_feed install-time path override (offline tests), not a serve knob",
     "NCCL_GRAPH_MIXING_SUPPORT": "written by nccl_eager_twin only when its twin is armed; alone it is unsafe here",
     "DSV41_SKIP_SITECUSTOMIZE": "internal escape hatch for subprocesses/tools that must bypass sitecustomize",
@@ -268,6 +272,9 @@ class EnvForwardingTests(unittest.TestCase):
         self.assertEqual(res["returncode"], 0, res["stdout"] + res["stderr"])
         head, worker = container_env(res["head"]), container_env(res["worker"])
         self.assertNotEqual(head.pop("VLLM_HOST_IP"), worker.pop("VLLM_HOST_IP"))
+        for env in (head, worker):
+            self.assertRegex(env["DSV41_BOOT_RUNTIME_ID"], r"^[0-9a-f]{64}$")
+        self.assertNotEqual(head.pop("DSV41_BOOT_RUNTIME_ID"), worker.pop("DSV41_BOOT_RUNTIME_ID"))
         self.assertEqual(head, worker)
         for name, default in _forward_envs().items():
             if default:
@@ -282,6 +289,21 @@ class EnvForwardingTests(unittest.TestCase):
         self.assertEqual(worker_tail[worker_tail.index("--mm-processor-cache-gb") + 1], "0")
         worker_tail[worker_tail.index("--mm-processor-cache-gb") + 1] = "0.25"
         self.assertEqual(head_tail, worker_tail)
+
+    def test_1214_runtime_overrides_reach_both_ranks(self) -> None:
+        container_env, dry_run, image_and_args = _harness()
+        switches = dict(DSV41_CED_WAVEFRONT="1", DSV41_VISION_STREAM_BLOCKS="1",
+                        DSV41_DSPARK_TIER_FAST="1", DSV41_HEAD_INPROC="1")
+        res = dry_run(ASYNC_SCHEDULING="0", MAX_NUM_BATCHED_TOKENS="4096",
+                      DSV41_PREFILL_EMPTY_CACHE_TOKENS="8192", **switches)
+        self.assertEqual(res["returncode"], 0, res["stderr"])
+        for role in ("head", "worker"):
+            argv = res[role]
+            env = container_env(argv)
+            self.assertIn("--no-async-scheduling", image_and_args(argv)[1], role)
+            self.assertEqual(argv[argv.index("--oom-score-adj") + 1], "500", role)
+            self.assertEqual(env["DSV41_PREFILL_EMPTY_CACHE_TOKENS"], "0", role)
+            self.assertEqual({k: env[k] for k in switches}, switches, role)
 
     def test_patch_strict_is_forwarded_to_both_ranks(self) -> None:
         container_env, dry_run, _ = _harness()
@@ -298,6 +320,9 @@ class EnvForwardingTests(unittest.TestCase):
 
         extra = '--override-generation-config {"note":"it\'s"} --enable-prompt-tokens-details'
         with tempfile.TemporaryDirectory() as patch_dir:
+            for name in ("sitecustomize.py", "launch_drain.py"):
+                (Path(patch_dir) / name).write_text(_read("docker/patch/" + name))
+            (Path(patch_dir) / "a file with spaces").write_text("payload")
             res = dry_run(
                 DSV41_PATCH_DIR=patch_dir,
                 DSV41_ENGRAM_GATHER_V2_MAX_ROWS="256",
@@ -305,10 +330,8 @@ class EnvForwardingTests(unittest.TestCase):
                 EXTRA_ARGS=extra,
             )
         self.assertEqual(res["returncode"], 0, res["stdout"] + res["stderr"])
-        self.assertTrue(
-            any(cmd[-4:] == ["-q", "-r", patch_dir, "dryrun-no-such-host:.cache/dsv41-patch"] for cmd in res["scp"]),
-            res["scp"],
-        )
+        self.assertIn(f"{patch_dir}:/opt/dsv41-patch:ro", res["head"])
+        self.assertRegex(" ".join(res["worker"]), r"/patches/[a-f0-9]{64}:/opt/dsv41-patch:ro")
         for role in ("head", "worker"):
             env = container_env(res[role])
             self.assertEqual(env["DSV41_ENGRAM_GATHER_V2_MAX_ROWS"], "256", role)
@@ -430,7 +453,9 @@ ENGAGED_LOG = "\n".join(
         "(Worker_TP0 pid=1) dsv41: fast weight load armed (O(1) dispatch, async mcg/copy, lazy inners + strided ptrs)",
         "dsv41: boot self-test cache: miss (full self-tests armed) sig=0123456789abcdef",
         "(Worker_TP0 pid=1) dsv41: dspark block2 worker armed (tau_b1=0.80, tau_b2_tok=0.00)",
-        "(Worker_TP0 pid=1) dsv41: vision rank0-only: rank 0 owns full Vision+Aligner (local encode + RoCE broadcast)",
+        "(Worker_TP0 pid=1) dsv41: vision lazy-both: rank 0 stubbed Vision+Aligner",
+        "(Worker_TP0 pid=1) dsv41: engram cg overlap armed (tables=2, cap=32 tokens, row_bytes=6144)",
+        "(Worker pid=1) dsv41: dspark per-batch draft armed (filter-only, uniform k=5, max_num_reqs=128)",
     ]
 )
 # The API gateway container's startup (gateway/dsv41_gateway.py LOG_ENGAGED, then uvicorn).
@@ -455,6 +480,49 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(res["run_state"].get("worker_host", "").strip(), "dryrun-no-such-host")
         self.assertNotIn("sleep 25", _read("run.sh"))
         self.assertIn("connecting to", res["stdout"])
+        launch_id = res["run_state"]["launch_id"].strip()
+        self.assertRegex(launch_id, r"^[a-f0-9-]{36}$")
+        for role in ("head", "worker", "gateway"):
+            argv = res[role]
+            self.assertEqual(argv[argv.index("--label") + 1], "dsv41.recipe.launch=" + launch_id)
+        self.assertFalse(any(c["tool"] == "sudo" for c in res["calls"]))
+
+    def test_name_collisions_after_preflight_never_stop_or_read_another_launch(self) -> None:
+        _, dry_run, _ = _harness()
+        for role in ("worker", "head", "gateway"):
+            with self.subTest(role=role):
+                res = dry_run(STUB_COLLISION=role)
+                self.assertEqual(res["returncode"], 125, res["stderr"])
+                node = "head" if role == "gateway" else role
+                name = res["env"]["GATEWAY_CONTAINER_NAME" if role == "gateway" else "CONTAINER_NAME"]
+                for verb in ("stop", "rm", "logs"):
+                    for argv in _docker(res, node, verb):
+                        self.assertNotEqual(argv[-1], f"{node}-{name}-id")
+                if role != "worker":
+                    self.assertEqual(_docker(res, "worker", "rm"), [["rm", "worker-dsv41-dryrun-harness-id"]])
+                if role == "gateway":
+                    self.assertEqual(_docker(res, "head", "rm"), [["rm", "head-dsv41-dryrun-harness-id"]])
+
+    def test_preexisting_rank_refused_before_worker_patch_copy(self) -> None:
+        _, dry_run, _ = _harness()
+        import run_sh_harness as h
+
+        for node in ("worker", "head"):
+            with self.subTest(node=node):
+                res = dry_run(running={node: [h.CONTAINER]})
+                self.assertEqual(res["returncode"], 1, res["stderr"])
+                self.assertIn("already exists", res["stderr"])
+                self.assertFalse(any("publish_worker_patch" in " ".join(c["argv"]) for c in res["calls"]
+                                     if c["tool"] == "ssh"))
+                self.assertFalse(any(c["tool"] == "docker" and c["argv"][0] in {"run", "stop", "rm"}
+                                     for c in res["calls"]))
+
+    def test_manual_head_failure_drains_locally(self) -> None:
+        _, dry_run, _ = _harness()
+        res = dry_run(ORCHESTRATE="0", API_GATEWAY="0", STUB_HEAD_EXITS="1", STUB_CURL_FAIL="1")
+        self.assertEqual(res["returncode"], 1, res["stderr"])
+        self.assertEqual(_docker(res, "head", "rm"), [["rm", "head-dsv41-dryrun-harness-id"]])
+        self.assertFalse(any(c["tool"] == "ssh" for c in res["calls"]))
 
     def test_worker_preflight_failure_starts_nothing(self) -> None:
         _, dry_run, _ = _harness()
@@ -481,7 +549,7 @@ class OrchestrationTests(unittest.TestCase):
         self.assertIsNone(res["head"], "head must not start after the worker died")
         self.assertIn("CUDA out of memory on rank 1", _worker_log(res))
         self.assertIn("CUDA out of memory on rank 1", res["stderr"])
-        self.assertTrue(any("rm" == a[0] and "-f" in a for a in _docker(res, "worker", "rm")))
+        self.assertEqual(_docker(res, "worker", "rm"), [["rm", "worker-dsv41-dryrun-harness-id"]])
         self.assertEqual(_docker(res, "head", "rm"), [], "no head was started, none is removed")
 
     def test_worker_death_during_wait_ready_fails_fast(self) -> None:
@@ -500,10 +568,22 @@ class OrchestrationTests(unittest.TestCase):
         # The loaded head rank goes too, after its logs are saved.
         head_logs = [text for name, text in res["run_state"].items() if name.startswith("head-")]
         self.assertEqual(head_logs, ["head waiting on the rendezvous\n"])
-        logs = _call_index(res, lambda c: c["tool"] == "docker" and c["role"] == "head" and c["argv"][:1] == ["logs"])
-        rm = _call_index(res, lambda c: c["tool"] == "docker" and c["role"] == "head" and c["argv"][:2] == ["rm", "-f"])
-        self.assertTrue(0 <= logs < rm, (logs, rm))
-        self.assertIn("dsv41-dryrun-harness", res["calls"][rm]["argv"])
+        head_id = "head-dsv41-dryrun-harness-id"
+        logs = _call_index(res, lambda c: c["tool"] == "docker" and c["argv"] == ["logs", head_id])
+        gateway = _call_index(res, lambda c: c["tool"] == "docker" and c["argv"] == ["rm", "head-dsv41-dryrun-gateway-id"])
+        rm = _call_index(res, lambda c: c["tool"] == "docker" and c["argv"] == ["rm", head_id])
+        self.assertTrue(0 <= logs < gateway < rm, (logs, gateway, rm))
+
+    def test_another_api_cannot_impersonate_a_dead_rank(self) -> None:
+        _, dry_run, _ = _harness()
+        for opts in ({"STUB_HEAD_EXITS": "1"}, {"STUB_WORKER_PS_OK": "1"}):
+            with self.subTest(opts=opts):
+                res = dry_run(**opts)
+                self.assertEqual(res["returncode"], 1, res["stderr"])
+                self.assertIn("Could not verify", res["stderr"])
+                self.assertNotIn("Ready ->", res["stdout"])
+                self.assertIn(["rm", "worker-dsv41-dryrun-harness-id"], _docker(res, "worker", "rm"))
+                self.assertIn(["rm", "head-dsv41-dryrun-harness-id"], _docker(res, "head", "rm"))
 
     def test_head_failure_trap_saves_worker_logs_then_removes_worker(self) -> None:
         _, dry_run, _ = _harness()
@@ -537,14 +617,81 @@ class OrchestrationTests(unittest.TestCase):
         self.assertFalse(any(m.startswith(f"{res['env']['HF_CACHE']}:") for m in mounts), mounts)
         self.assertNotIn("token_env", _read("run.sh"))
 
-    def test_worker_patch_dir_is_per_user(self) -> None:
+    def test_worker_script_is_streamed_and_patches_are_content_addressed(self) -> None:
         _, dry_run, _ = _harness()
         res = dry_run()
-        self.assertTrue(any(a[-1] == "dryrun-no-such-host:.cache/dsv41-patch" for a in res["scp"]), res["scp"])
+        self.assertEqual(res["returncode"], 0, res["stderr"])
+        self.assertEqual(res["scp"], [])
         ssh_cmds = [c["argv"][-1] for c in res["calls"] if c["tool"] == "ssh"]
-        start = [c for c in ssh_cmds if c.endswith("bash /tmp/dsv41-exl3-run.sh") and "PREFLIGHT_ONLY" not in c]
-        self.assertEqual(len(start), 1)
-        self.assertIn("DSV41_PATCH_DIR=$HOME/.cache/dsv41-patch ", start[0])
+        self.assertFalse(any("rm -rf" in cmd or "/tmp/dsv41-exl3-run.sh" in cmd for cmd in ssh_cmds))
+        starts = [c for c in ssh_cmds if c.startswith("ROLE=worker ") and c.endswith("bash -s")]
+        self.assertEqual(len(starts), 2)
+        self.assertIn("PREFLIGHT_ONLY=1", starts[0])
+        self.assertIn("SKIP_LOCAL_PREFLIGHT=1", starts[1])
+        patch = re.search(r"DSV41_PATCH_DIR=\$HOME/(\.cache/dsv41-1214/patches/([a-f0-9]{64})) ", starts[1])
+        self.assertIsNotNone(patch)
+        self.assertIn("DSV41_PATCH_SHA=" + patch[2], starts[0])
+        self.assertIn(f"{res['env']['HOME']}/{patch[1]}:/opt/dsv41-patch:ro", res["worker"])
+
+    def test_corrupt_worker_patch_tree_fails_before_docker_run(self) -> None:
+        _, dry_run, _ = _harness()
+        res = dry_run(STUB_PATCH_CORRUPT="1")
+        self.assertNotEqual(res["returncode"], 0)
+        self.assertIn("Worker patch tree failed content verification", res["stderr"])
+        self.assertEqual((res["head"], res["worker"], res["gateway"]), (None, None, None))
+
+    def test_reuse_requires_the_actual_cached_bytes(self) -> None:
+        _, dry_run, _ = _harness()
+        with tempfile.TemporaryDirectory() as patch_dir:
+            names = ("sitecustomize.py", "launch_drain.py")
+            for name in names:
+                (Path(patch_dir) / name).write_text(_read("docker/patch/" + name))
+            first = dry_run(DSV41_PATCH_DIR=patch_dir)
+            self.assertEqual(first["returncode"], 0, first["stderr"])
+            dest = re.search(r"(\.cache/dsv41-1214/patches/[a-f0-9]{64}):/opt/dsv41-patch", " ".join(first["worker"]))
+            self.assertIsNotNone(dest)
+            cached = {f"{dest[1]}/{name}": (Path(patch_dir) / name).read_bytes() for name in names}
+            ok = dry_run(DSV41_PATCH_DIR=patch_dir, home_files=cached)
+            self.assertEqual(ok["returncode"], 0, ok["stderr"])
+            self.assertIn("Reusing worker patch tree", ok["stdout"])
+            self.assertFalse(any("publish_worker_patch" in " ".join(c["argv"]) for c in ok["calls"]
+                                 if c["tool"] == "ssh"))
+            cached[f"{dest[1]}/sitecustomize.py"] = b"changed"
+            bad = dry_run(DSV41_PATCH_DIR=patch_dir, home_files=cached)
+            self.assertNotEqual(bad["returncode"], 0)
+            self.assertIn("Worker patch tree failed content verification", bad["stderr"])
+            self.assertEqual((bad["worker"], bad["head"]), (None, None))
+
+    def test_runtime_id_captures_requested_verify_counts_and_geometry(self) -> None:
+        container_env, dry_run, _ = _harness()
+
+        def key(**opts):
+            res = dry_run(ORCHESTRATE="0", API_GATEWAY="0", **opts)
+            self.assertEqual(res["returncode"], 0, res["stderr"])
+            return container_env(res["head"])["DSV41_BOOT_RUNTIME_ID"]
+
+        default = key()
+        self.assertEqual(default, key(), "fresh launch IDs and temporary paths must not poison cache reuse")
+        for override in ({"DSV41_MOE_PREP_VERIFY": "0"}, {"ASYNC_SCHEDULING": "0"},
+                         {"KV_CACHE_MEMORY": "2147483648"}, {"EXTRA_ARGS": "--disable-log-stats"}):
+            with self.subTest(override=override):
+                self.assertNotEqual(default, key(**override))
+
+    def test_head_only_load_tracking_and_read_only_admission_file(self) -> None:
+        _, dry_run, _ = _harness()
+        res = dry_run()
+        self.assertEqual(res["returncode"], 0, res["stderr"])
+        marker = "admission-" + res["run_state"]["launch_id"].strip()
+        self.assertEqual(res["run_state"][marker], "")
+        self.assertIn("--enable-server-load-tracking", res["head"])
+        self.assertIn("launch_drain.DrainGate", res["head"])
+        mounts = [x for x in res["head"] if x.endswith(":/run/dsv41-admission:ro")]
+        self.assertEqual(len(mounts), 1)
+        self.assertIn(marker, mounts[0])
+        for role in ("worker", "gateway"):
+            self.assertNotIn("--enable-server-load-tracking", res[role])
+            self.assertNotIn("launch_drain.DrainGate", res[role])
+            self.assertNotIn(mounts[0], res[role])
 
     def test_refuse_busy_port_points_at_stop_sh(self) -> None:
         self.assertIn("./stop.sh", _func_body(_read("run.sh"), "refuse_busy_port"))
@@ -680,7 +827,9 @@ class ApiGatewayTests(unittest.TestCase):
         env = res["env"]
         repo = Path(env["STUB_RUN_SH"]).parent
         self.assertEqual(res["gateway"], [
-            "run", "-d", "--name", env["GATEWAY_CONTAINER_NAME"], "--restart", "on-failure:3", "--network", "host",
+            "run", "-d", "--name", env["GATEWAY_CONTAINER_NAME"],
+            "--label", "dsv41.recipe.launch=" + res["run_state"]["launch_id"].strip(),
+            "--restart", "on-failure:3", "--network", "host",
             "--memory", "3g", "--cpus", "4",
             "-v", "/dev/null:/usr/lib/python3.12/sitecustomize.py:ro",
             "-v", f"{env['HOME']}/.cache/dsv41-gateway/{GATEWAY_SITE}:/opt/dsr:ro",
@@ -726,7 +875,12 @@ class ApiGatewayTests(unittest.TestCase):
         self.assertEqual(args[i : i + 4], ["--host", "0.0.0.0", "--port", ports["PORT"]])
 
         def norm(res: dict, role: str) -> list[str]:
-            return [a.replace(res["env"]["HOME"], "<home>") for a in res[role]]
+            launch_id = res["run_state"]["launch_id"].strip()
+            return [
+                re.sub(r"^dsv41\.recipe\.admission=\d+:\d+$", "dsv41.recipe.admission=<inode>",
+                       a.replace(res["env"]["HOME"], "<home>").replace(launch_id, "<launch>"))
+                for a in res[role]
+            ]
 
         def without_gateway_items(argv: list[str], head: bool) -> list[str]:
             argv = list(argv)
@@ -799,7 +953,7 @@ class ApiGatewayTests(unittest.TestCase):
             self.assertTrue(any(n.startswith("head-") for n in res["run_state"]), sorted(res["run_state"]))
             for role, name in (("head", res["env"]["GATEWAY_CONTAINER_NAME"]), ("head", res["env"]["CONTAINER_NAME"]),
                                ("worker", res["env"]["CONTAINER_NAME"])):
-                self.assertTrue(any(name in a for a in _docker(res, role, "rm")), (role, name))
+                self.assertIn(["rm", f"{role}-{name}-id"], _docker(res, role, "rm"))
         # Never healthy: a minute (240 polls 0.25 s apart) after vLLM was ready.
         polls = [c for c in res["calls"] if c["tool"] == "curl" and c["argv"][-1] == f"http://127.0.0.1:{port}/health"]
         self.assertEqual(len(polls), 240)
@@ -817,27 +971,26 @@ class ApiGatewayTests(unittest.TestCase):
             res = dry_run(VLLM_PORT=busy, API_GATEWAY="0")  # vLLM is on PORT then
             self.assertEqual(res["returncode"], 0, res["stdout"] + res["stderr"])
 
-    def test_a_gateway_left_from_an_earlier_boot_cannot_block_the_next_boot(self) -> None:
-        """Docker restarts a crashed or OOM-killed gateway (on-failure:3), so one can outlive its head. It is ours
-        (its image env names NVIDIA; not a foreign GPU serve), and without its head it serves nothing: the next
-        ./run.sh removes it before the port check. With the head up the serve is live: refused, nothing removed."""
+    def test_only_a_gateway_left_by_this_checkout_can_be_drained(self) -> None:
         _, dry_run, _ = _harness()
         import run_sh_harness as h
 
         inspect = 'null null ["NVIDIA_VISIBLE_DEVICES=all"]'
         res = dry_run(running={"head": [h.GATEWAY]}, STUB_INSPECT=inspect)
+        self.assertEqual(res["returncode"], 1, res["stderr"])
+        self.assertIn("Refusing to stop", res["stderr"])
+        self.assertEqual(_docker(res, "head", "stop"), [])
+        self.assertEqual(_docker(res, "head", "rm"), [])
+        res = dry_run(running={"head": [h.GATEWAY]}, STUB_INSPECT=inspect,
+                      STUB_ORPHAN_OWNER="previous", home_files={"repo/.run-state/launch_id": b"previous"})
         self.assertEqual(res["returncode"], 0, res["stdout"] + res["stderr"])
-        self.assertIn(f"Removing {h.GATEWAY} left from an earlier boot", res["stdout"])
-        rm = _call_index(res, lambda c: c["tool"] == "docker" and c["argv"][:2] == ["rm", "-f"] and h.GATEWAY in c["argv"])
+        self.assertIn(f"Stopping local {h.GATEWAY}", res["stdout"])
+        rm = _call_index(res, lambda c: c["tool"] == "docker" and c["argv"] == ["rm", f"head-{h.GATEWAY}-id"])
         preflight = _call_index(res, lambda c: c["tool"] == "ssh" and "PREFLIGHT_ONLY=1" in " ".join(c["argv"]))
         self.assertTrue(0 <= rm < preflight < _call_index(res, _is_gateway_run(res)), (rm, preflight))
-        with socket.socket() as s:  # a live vLLM behind it
-            s.bind(("127.0.0.1", 0))
-            s.listen(1)
-            vllm = str(s.getsockname()[1])
-            res = dry_run(running={"head": [h.CONTAINER, h.GATEWAY]}, STUB_INSPECT=inspect, VLLM_PORT=vllm)
-        self.assertEqual(res["returncode"], 1, res["stdout"] + res["stderr"])
-        self.assertIn(f"Port {vllm} is already in use", res["stderr"])
+        res = dry_run(running={"head": [h.CONTAINER, h.GATEWAY]}, STUB_INSPECT=inspect,
+                      STUB_ORPHAN_OWNER="previous", home_files={"repo/.run-state/launch_id": b"previous"})
+        self.assertEqual(res["returncode"], 1, res["stderr"])
         self.assertEqual(_docker(res, "head", "rm"), [], "a live serve's gateway is not removed")
         res = dry_run(running={"head": ["someone-elses-vllm"]}, STUB_INSPECT=inspect)
         self.assertEqual(res["returncode"], 1, res["stdout"] + res["stderr"])
@@ -852,36 +1005,358 @@ class ApiGatewayTests(unittest.TestCase):
         self.assertIn("VLLM_PORT=8001 is PORT", proc.stderr)
         self.assertEqual(_run_sh(PORT="8001", VLLM_PORT="8001", API_GATEWAY="0").returncode, 0)
 
-    def test_stop_sh_removes_the_gateway_then_the_head(self) -> None:
+
+class AdmissionTests(unittest.IsolatedAsyncioTestCase):
+    """Use real kernel locks on local temporary files, without serving HTTP."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.marker = Path(directory.name) / "admission"
+        self.marker.touch()
+        self.gate = _load_tool("docker/patch/launch_drain.py", "launch_drain").DrainGate
+        self.gate.admission_file = self.marker
+        self.sent = []
+
+    async def send(self, message) -> None:
+        self.sent.append(message)
+
+    async def test_read_only_probes_and_lifespan_stay_live_during_drain(self) -> None:
+        calls = []
+
+        async def app(scope, receive, send):
+            calls.append(scope.get("path", scope["type"]))
+
+        gate = self.gate(app)
+        self.marker.write_text("draining\n")
+        await gate({"type": "lifespan"}, None, self.send)
+        for path in ("/load", "/health", "/metrics", "/metrics/"):
+            await gate({"type": "http", "method": "GET", "path": path}, None, self.send)
+        await gate({"type": "http", "method": "POST", "path": "/load"}, None, self.send)
+        await gate({"type": "websocket", "path": "/load"}, None, self.send)
+        self.assertEqual(calls, ["lifespan", "/load", "/health", "/metrics", "/metrics/"])
+        self.assertEqual(self.sent[0]["status"], 503)
+        self.assertEqual(self.sent[-1], {"type": "websocket.close", "code": 1013})
+
+    async def test_stream_finishes_while_late_arrivals_are_fenced(self) -> None:
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def app(scope, receive, send):
+            self.assertFalse(started.is_set(), "a late request reached vLLM")
+            await send({"type": "http.response.start", "status": 200})
+            started.set()
+            await release.wait()
+            await send({"type": "http.response.body", "body": b"done"})
+
+        gate = self.gate(app)
+        scope = {"type": "http", "method": "POST", "path": "/v1/chat/completions"}
+        stream = asyncio.create_task(gate(scope, None, self.send))
+        await asyncio.wait_for(started.wait(), 1)
+        with self.marker.open("ab", buffering=0) as host:
+            host.write(b"draining\n")
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(host, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            await gate(scope, None, self.send)
+            self.assertEqual(self.sent[1]["status"], 503)
+            release.set()
+            await asyncio.wait_for(stream, 1)
+            self.assertEqual(self.sent[-1]["body"], b"done")
+            fcntl.flock(host, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            await gate(scope, None, self.send)
+            self.assertEqual(self.sent[-2]["status"], 503)
+
+    async def test_disconnect_releases_admission_and_lost_file_fails_closed(self) -> None:
+        running = asyncio.Event()
+
+        async def app(scope, receive, send):
+            running.set()
+            await asyncio.Future()
+
+        gate = self.gate(app)
+        scope = {"type": "http", "method": "POST", "path": "/inference/v1/generate"}
+        task = asyncio.create_task(gate(scope, None, self.send))
+        await asyncio.wait_for(running.wait(), 1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        with self.marker.open("ab") as host:
+            fcntl.flock(host, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            await gate(scope, None, self.send)
+            self.assertEqual(self.sent[0]["status"], 503)
+        self.marker.unlink()
+        await asyncio.wait_for(gate(scope, None, self.send), 1)
+        self.assertEqual(self.sent[-2]["status"], 503)
+        with self.assertRaises(FileNotFoundError):
+            self.gate(app)
+
+
+class StopTests(unittest.TestCase):
+    """All Docker and SSH calls stay inside a temporary fake two-rank lab."""
+
+    def stop(self, **options: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         with tempfile.TemporaryDirectory() as d:
-            log = Path(d) / "docker.log"
-            stub = Path(d) / "docker"
-            stub.write_text('#!/bin/sh\necho "$*" >>"$STUB_DOCKER_LOG"\n'
-                            '[ "$1" = ps ] && printf "dsv41-flash-exl3\\ndsv41-api-gateway\\n"\nexit 0\n')
-            stub.chmod(0o755)
-            env = _env(PATH=f"{d}{os.pathsep}{os.environ['PATH']}", ORCHESTRATE="0", STUB_DOCKER_LOG=str(log))
-            env.pop("CONTAINER_NAME", None)
-            env.pop("GATEWAY_CONTAINER_NAME", None)
-            proc = subprocess.run(_script("stop.sh"), capture_output=True, text=True, cwd=str(ROOT), env=env)
+            log = Path(d) / "events"
+            log.touch()
+            script = Path(d) / "stop.sh"
+            script.write_text(_read("stop.sh"))
+            script.chmod(0o755)
+            state = Path(d) / ".run-state"
+            state.mkdir()
+            (state / "launch_id").write_text("ours\n")
+            admission = state / "admission-ours"
+            admission.touch()
+            if options.get("CUSTOM_STATE"):
+                (state / "launch_config").write_text("ours\nrank-custom\nproxy-custom\nmodel-override\n0\nworker.invalid\n")
+            stubs = {
+                "hostname": 'echo "$STUB_HOST"',
+                "curl": r"""
+[ -s "$ADMISSION" ] || exit 22
+case "$*" in
+  *127.0.0.1:12345/load)
+    echo load >>"$EVENTS"
+    case "${DRAIN:-idle}" in
+      offline) exit 7 ;;
+      bad-load) echo '{"server_load":false}'; exit 0 ;;
+      negative|negative-busy) echo '{"server_load":-1}'; exit 0 ;;
+      load-missing) echo '{}'; exit 0 ;;
+      tokenizing)
+        if [ ! -e "$EVENTS.tok" ]; then
+          touch "$EVENTS.tok"
+          echo '{"server_load":1}'
+          exit 0
+        fi ;;
+    esac
+    echo '{"server_load":0}'
+    exit 0 ;;
+  *127.0.0.1:12345/metrics) echo metrics >>"$EVENTS" ;;
+  *) exit 22 ;;
+esac
+case "${DRAIN:-idle}" in
+  offline) exit 7 ;;
+  waiting)
+    if [ ! -e "$EVENTS.busy" ]; then
+      touch "$EVENTS.busy"
+      echo 'vllm:num_requests_running{model_name="x"} 0.0'
+      echo 'vllm:num_requests_waiting{model_name="x"} 1.0'
+      exit 0
+    fi ;;
+  negative-busy)
+    echo 'vllm:num_requests_running 1.0'
+    echo 'vllm:num_requests_waiting 0.0'
+    exit 0 ;;
+  missing) echo 'vllm:num_requests_waiting 0.0'; exit 0 ;;
+esac
+echo 'vllm:num_requests_running{model_name="x"} 0.0'
+echo 'vllm:num_requests_waiting{model_name="x"} 0.0'
+""",
+                "ssh": r"""
+echo ssh >>"$EVENTS"
+if [ "${SSH_FAIL:-}" = 1 ]; then exit 255; fi
+export RANK=worker
+exec bash -seuo pipefail
+""",
+                "docker": r"""
+echo "$RANK $*" >>"$EVENTS"
+case "$1" in
+  ps)
+    [ "${FAIL_PS:-}" != "$RANK" ] || exit 1
+    [ "${EMPTY:-}" != 1 ] || exit 0
+    echo "other unrelated"
+    echo "old dsv41-flash-exl3-previous"
+    if [ "${CUSTOM_STATE:-}" = 1 ]; then
+      echo "model rank-custom"
+      echo "gw proxy-custom"
+    else
+      echo "model dsv41-flash-exl3"
+      if [ "$RANK" = head ]; then echo "gw dsv41-api-gateway"; fi
+    fi
+    ;;
+  inspect)
+    for id in "$@"; do :; done
+    case "$*" in *State.Running*) echo "${RUNNING:-true}"; exit 0 ;; esac
+    if [ "${OWNER_MISMATCH:-}" = "$id" ]; then echo theirs; else echo ours; fi
+    if [ "${BAD_INODE:-}" = 1 ]; then echo 0:0; else stat -c '%d:%i' "$ADMISSION"; fi
+    case "$id" in
+      gw) echo /opt/dsv41-gateway/dsv41_gateway.py ;;
+      model)
+        echo --node-rank
+        if [ "$RANK" = head ]; then echo 0; echo --port; echo 12345; else echo 1; echo --headless; fi
+        ;;
+      *) exit 2 ;;
+    esac
+    echo --served-model-name
+    if [ "${CUSTOM_STATE:-}" = 1 ]; then
+      echo model-override
+    elif [ "${FOREIGN:-}" = "$id" ]; then
+      echo deepseek-ai/DeepSeek-V4.1-Flash-1017
+    else
+      echo deepseek-ai/DeepSeek-V4.1-Flash-1214
+    fi
+    ;;
+  stop)
+    for id in "$@"; do :; done
+    [ "${FAIL_STOP:-}" != "$RANK-$id" ] || exit 1
+    if [ "${STALL:-}" = "$id" ]; then sleep 10; fi
+    if [ "${BARRIER:-}" = 1 ] && [ "$id" = model ]; then
+      touch "$EVENTS.$RANK"
+      # Both stop commands must be in flight before either can return.
+      tries=0
+      while ! [ -e "$EVENTS.head" ] || ! [ -e "$EVENTS.worker" ]; do
+        tries=$((tries+1))
+        [ "$tries" -lt 200 ] || exit 3
+        sleep 0.01
+      done
+    fi
+    ;;
+  rm) [ "${FAIL_RM:-}" != "$RANK-$2" ] || exit 1 ;;
+  *) exit 2 ;;
+esac
+""",
+            }
+            for name, body in stubs.items():
+                path = Path(d) / name
+                path.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
+                path.chmod(0o755)
+            env = dict(PATH=f"{d}{os.pathsep}{os.defpath}", EVENTS=str(log), RANK="head",
+                       STUB_HOST="spark1", WORKER_HOST="worker.invalid")
+            env.update(options)
+            env["ADMISSION"] = str(admission)
+            with admission.open("rb") as held:
+                if options.get("IN_FLIGHT"):
+                    fcntl.flock(held, fcntl.LOCK_SH)
+                proc = subprocess.run([str(script)], capture_output=True, text=True,
+                                      cwd=d, env=env, timeout=5)
+            return proc, log.read_text().splitlines()
+
+    def test_stop_sh_removes_the_gateway_then_the_head(self) -> None:
+        proc, events = self.stop(ORCHESTRATE="0")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        calls = [x for x in events if x.startswith(("head stop ", "head rm "))]
+        self.assertEqual(calls, [
+            "head stop --signal SIGTERM --time -1 gw", "head rm gw",
+            "head stop --signal SIGTERM --time -1 model", "head rm model",
+        ])
+        self.assertNotIn("ssh", events)
+
+    def test_gateway_drains_before_concurrent_ranks(self) -> None:
+        proc, events = self.stop(BARRIER="1")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for rank in ("head", "worker"):
+            stop = events.index(f"{rank} stop --signal SIGTERM --time -1 model")
+            self.assertLess(events.index("head rm gw"), stop)
+            self.assertLess(stop, events.index(f"{rank} rm model"))
+        self.assertFalse(any("other" in line or "old" in line for line in events))
+
+    def test_no_remove_after_stop_failure(self) -> None:
+        for failed in ("head-gw", "head-model", "worker-model"):
+            with self.subTest(failed=failed):
+                proc, events = self.stop(FAIL_STOP=failed)
+                self.assertNotEqual(proc.returncode, 0, events)
+                rank, name = failed.split("-")
+                self.assertNotIn(f"{rank} rm {name}", events)
+                if name == "gw":
+                    self.assertNotIn("ssh", events)
+                    self.assertFalse(any(x.endswith(" model") for x in events))
+                else:
+                    other = "head" if rank == "worker" else "worker"
+                    self.assertIn(f"{other} rm model", events)
+
+    def test_docker_errors_are_not_reported_as_absent(self) -> None:
+        for rank in ("head", "worker"):
+            for opts in ({"FAIL_PS": rank}, {"FAIL_RM": rank + "-model"}):
+                with self.subTest(opts=opts):
+                    proc, _ = self.stop(**opts)
+                    self.assertNotEqual(proc.returncode, 0)
+
+    def test_foreign_release_with_same_name_is_left_alone(self) -> None:
+        proc, events = self.stop(FOREIGN="model")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Refusing", proc.stderr)
+        self.assertFalse(any(" stop " in x and x.endswith(" model") for x in events))
+        self.assertFalse(any(" rm model" in x for x in events))
+
+    def test_same_model_in_a_different_launch_is_left_alone(self) -> None:
+        proc, events = self.stop(OWNER_MISMATCH="model")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Refusing", proc.stderr)
+        self.assertFalse(any((" stop " in x or " rm " in x) and x.endswith(" model") for x in events))
+
+    def test_drain_waits_for_the_direct_engine(self) -> None:
+        proc, events = self.stop(DRAIN="waiting")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(events.count("metrics"), 2)
+        self.assertLess(events.index("head rm gw"), events.index("metrics"))
+        for rank in ("head", "worker"):
+            stop = events.index(f"{rank} stop --signal SIGTERM --time -1 model")
+            self.assertEqual(events[:stop].count("metrics"), 2)
+        proc, events = self.stop(DRAIN="offline", RUNNING="false")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("head rm model", events)
+
+    def test_a_live_rank_needs_valid_load_tracking_even_with_idle_metrics(self) -> None:
+        for mode in ("offline", "bad-load", "load-missing"):
+            with self.subTest(mode=mode):
+                proc, events = self.stop(DRAIN=mode, STOP_TIMEOUT="1")
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("Could not confirm idle", proc.stderr)
+                self.assertNotIn("head rm model", events)
+                self.assertNotIn("ssh", events)
+        proc, events = self.stop(DRAIN="tokenizing")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(events.count("load"), 2)
+        self.assertLess(events.index("head rm gw"), events.index("load"))
+        self.assertEqual(events[:events.index("metrics")].count("load"), 2)
+
+    def test_negative_disconnect_drift_requires_the_fence_and_idle_scheduler(self) -> None:
+        proc, events = self.stop(DRAIN="negative")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("negative vLLM /load", proc.stderr)
+        self.assertIn("head rm model", events)
+        proc, events = self.stop(DRAIN="negative-busy", STOP_TIMEOUT="1")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("head rm model", events)
+        self.assertNotIn("ssh", events)
+
+    def test_fence_must_match_and_obtain_exclusive_ownership(self) -> None:
+        for opts in ({"BAD_INODE": "1"}, {"IN_FLIGHT": "1"}):
+            with self.subTest(opts=opts):
+                proc, events = self.stop(**opts, STOP_TIMEOUT="1")
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertNotIn("load", events)
+                self.assertNotIn("head rm model", events)
+                self.assertNotIn("ssh", events)
+
+    def test_stop_restores_custom_names_and_local_mode(self) -> None:
+        proc, events = self.stop(CUSTOM_STATE="1")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("head rm model", events)
+        self.assertIn("head rm gw", events)
+        self.assertNotIn("ssh", events)
+
+    def test_missing_metrics_never_pass_as_idle(self) -> None:
+        proc, events = self.stop(DRAIN="missing", STOP_TIMEOUT="1")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Could not confirm idle", proc.stderr)
+        self.assertFalse(any(x.endswith(" model") and " stop " in x for x in events))
+
+    def test_stop_timeout_never_escalates_or_removes_a_stalled_container(self) -> None:
+        proc, events = self.stop(STALL="gw", STOP_TIMEOUT="1")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Could not confirm graceful stop", proc.stderr)
+        self.assertFalse(any(" rm " in line or " kill " in line or "SIGKILL" in line for line in events))
+
+    def test_stop_sh_orchestrate_zero_or_spark2_is_local_only(self) -> None:
+        for opts in ({"ORCHESTRATE": "0"}, {"STUB_HOST": "spark2"}):
+            proc, events = self.stop(EMPTY="1", **opts)
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            rms = [line for line in log.read_text().splitlines() if line.startswith("rm ")]
-        self.assertEqual(rms, ["rm -f dsv41-api-gateway", "rm -f dsv41-flash-exl3"])
-        self.assertIn("Stopped local dsv41-api-gateway", proc.stdout)
+            self.assertNotIn("ssh", events)
+            self.assertFalse(any(" stop " in x or " rm " in x for x in events))
 
-
-class RecipeOpsTests(unittest.TestCase):
-    def test_real_stop_sh_runs_never_name_the_live_gateway(self) -> None:
-        # A suite run on a host with a live serve once removed its gateway (stop.sh run for real, gateway name unset).
-        self.assertEqual(_env()["GATEWAY_CONTAINER_NAME"], "dsv41-ops-test-gateway")
-        self.assertNotEqual(_env()["GATEWAY_CONTAINER_NAME"], _recipe()["serve"]["env"]["GATEWAY_CONTAINER_NAME"])
-
-    def test_stop_sh_ssh_probe_has_else_exit_1(self) -> None:
-        stop = _read("stop.sh")
-        self.assertRegex(
-            stop,
-            r"ssh -o BatchMode=yes.*\n(?:.*\n)*?\s+else\n(?:.*\n)*?\s+exit 1",
-        )
-        self.assertIn(">&2", stop)
+    def test_stop_sh_ssh_fails_loudly_and_reaps_head(self) -> None:
+        proc, events = self.stop(SSH_FAIL="1")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("worker.invalid", proc.stderr)
+        self.assertIn("head rm model", events)
 
     def test_stop_sh_reads_worker_host_state_then_default(self) -> None:
         stop = _read("stop.sh")
@@ -890,49 +1365,18 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertNotIn("${PWD}", stop)
         self.assertLess(stop.find("$RUN_STATE/worker_host"), stop.find('WORKER_HOST:-spark2'))
 
-    def test_stop_sh_orchestrate_zero_is_local_only(self) -> None:
-        stop = _read("stop.sh")
-        self.assertRegex(stop, re.compile(r'ORCHESTRATE" == "0".*exit 0', re.S))
-        proc = subprocess.run(
-            _script("stop.sh"),
-            check=False,
-            capture_output=True,
-            text=True,
-            cwd=str(ROOT),
-            env=_env(
-                ORCHESTRATE="0",
-                CONTAINER_NAME="dsv41-ops-test-no-such-container",
-            ),
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
 
-    def test_stop_sh_ssh_probe_fails_loud_when_not_spark2(self) -> None:
-        host = socket.gethostname().split(".", 1)[0].lower()
-        if host.startswith("spark2"):
-            self.skipTest("this host is spark2")
-        proc = subprocess.run(
-            _script("stop.sh"),
-            check=False,
-            capture_output=True,
-            text=True,
-            cwd=str(ROOT),
-            env=_env(
-                ORCHESTRATE="auto",
-                WORKER_HOST="no-such-host-xyz",
-                CONTAINER_NAME="dsv41-ops-test-no-such-container",
-            ),
-        )
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertTrue(proc.stderr.strip())
-
+class RecipeOpsTests(unittest.TestCase):
     def test_run_sh_worker_ssh_forwards_snapshot_and_revision(self) -> None:
         run = _read("run.sh")
         config = _worker_config()
         for name in ("SNAPSHOT_SHA", "HF_CACHE", "MODEL", "QUANTIZATION", "EXTRA_ARGS", "COMPILATION_CONFIG"):
             self.assertIn(name, config)
-        self.assertIn('worker_env="ROLE=worker ORCHESTRATE=0 DSV41_PATCH_DIR=\\$HOME/$WORKER_PATCH_DIR"', run)
-        self.assertIn('worker_ssh "$worker_env SKIP_LOCAL_PREFLIGHT=1 bash /tmp/dsv41-exl3-run.sh"', run)
-        self.assertIn('scp "${SSH_MUX_OPTS[@]}" -q -r "$PATCH_DIR" "${WORKER_HOST}:$WORKER_PATCH_DIR"', run)
+        self.assertIn('worker_env="ROLE=worker ORCHESTRATE=0 DSV41_PATCH_DIR=\\$HOME/$WORKER_PATCH_DIR ', run)
+        self.assertIn('worker_ssh "$worker_env SKIP_LOCAL_PREFLIGHT=1 bash -s" <<<"$worker_script"', run)
+        self.assertIn('stage_worker_patch', run)
+        self.assertNotIn('rm -rf', run)
+        self.assertNotIn("/tmp/dsv41-exl3-run.sh", run)
         self.assertNotIn("/tmp/dsv41-patch", run)
         self.assertNotIn('scp -q -r "$SCRIPT_DIR/docker/patch"', run)
         self.assertIn("/opt/dsv41-patch:ro", run)
@@ -1011,17 +1455,17 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertNotIn("assemble_pack.sh", readme)
         self.assertTrue((ROOT / "tools/build_pack_1214.py").is_file())
 
-    def test_head_preflight_before_worker_scp(self) -> None:
+    def test_head_preflight_before_worker_staging(self) -> None:
         run = _read("run.sh")
         idx = run.find('ORCHESTRATE" == "auto" && "$ROLE" == "head"')
         self.assertGreater(idx, 0)
         block = run[idx:]
-        scp = block.find("scp ")
-        self.assertGreater(scp, 0)
+        staging = block.find("stage_worker_patch")
+        self.assertGreater(staging, 0)
         self.assertGreater(block.find("refuse_foreign_serve"), -1)
         self.assertGreater(block.find("refuse_busy_port"), -1)
-        self.assertLess(block.find("refuse_foreign_serve"), scp)
-        self.assertLess(block.find("refuse_busy_port"), scp)
+        self.assertLess(block.find("refuse_foreign_serve"), staging)
+        self.assertLess(block.find("refuse_busy_port"), staging)
         wait = _func_body(run, "wait_ready")
         self.assertIn("$SERVED_NAME", wait)
         self.assertIn("/health", wait)
@@ -1048,7 +1492,7 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertEqual(k, "5")  # uniform k=5 default (NUM_SPECULATIVE_TOKENS_PER_BATCH=0)
         self.assertEqual(_recipe()["serve"]["env"]["NUM_SPECULATIVE_TOKENS_PER_BATCH"], "0")
         self.assertIn("spec_tokens=5", proc.stdout)
-        self.assertIn('"cudagraph_capture_sizes":[1,5,6,10,12,15,18,20,24,40,48,80,96]', proc.stdout)
+        self.assertIn('"cudagraph_capture_sizes":[1,5,6,10,12,15,18,20,24]', proc.stdout)
         self.assertIn("seqs=128", proc.stdout)  # vLLM's SchedulerConfig.DEFAULT_MAX_NUM_SEQS
         self.assertIn("eager=0", proc.stdout)
         self.assertIn("lm_only=0", proc.stdout)
@@ -1102,9 +1546,8 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertIn(f"compilation_config={explicit}", proc.stdout)
 
     def test_targeted_graph_concurrency_keeps_c1_c4_c8_c16_without_a_cap(self) -> None:
-        # C16 gets exact verify/draft graphs, while MAX_NUM_SEQS stays a free concurrency bound:
-        # 16/32/256 produce the same priority graph list, and uncaptured sizes bucket or run eager.
-        want = '"cudagraph_capture_sizes":[1,5,6,10,12,15,18,20,24,40,48,80,96]'
+        # Uniform k=5 uses eager execution at C8 and C16. MAX_NUM_SEQS remains independent.
+        want = '"cudagraph_capture_sizes":[1,5,6,10,12,15,18,20,24]'
         for seqs in ("16", "32", "256", "1024"):
             proc = _run_sh(MAX_NUM_SEQS=seqs)
             self.assertEqual(proc.returncode, 0, (seqs, proc.stderr))
@@ -1113,10 +1556,10 @@ class RecipeOpsTests(unittest.TestCase):
         # The priority list is overridable; s beyond MAX_NUM_SEQS is ignored.
         proc = _run_sh(MAX_NUM_SEQS="16", DSV41_GRAPH_CONCURRENCY="1,4,8,16")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn('"cudagraph_capture_sizes":[1,5,6,20,24,40,48,80,96]', proc.stdout)
+        self.assertIn('"cudagraph_capture_sizes":[1,5,6,20,24]', proc.stdout)
         proc = _run_sh(MAX_NUM_SEQS="8")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn('"cudagraph_capture_sizes":[1,5,6,10,12,15,18,20,24,40,48]', proc.stdout)
+        self.assertIn('"cudagraph_capture_sizes":[1,5,6,10,12,15,18,20,24]', proc.stdout)
         # Empty (unset) falls back to the recipe default; spaces are stripped, so a spaced
         # list is valid. Malformed entries and empty effective lists are refused loudly.
         self.assertEqual(_run_sh(DSV41_GRAPH_CONCURRENCY="").returncode, 0)
@@ -1130,11 +1573,30 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("targets no concurrency", proc.stderr)
 
+    def test_large_exl3_widths_are_eager_without_capping_concurrency(self) -> None:
+        for seqs, k, targets in (("128", "5", "1-4,8,16"), ("1024", "1", "1,16,17,32,1024"),
+                                 ("16", "5", "8,16"), ("256", "9", "1-4,16,128")):
+            with self.subTest(seqs=seqs, k=k, targets=targets):
+                proc = _run_sh(MAX_NUM_SEQS=seqs, NUM_SPECULATIVE_TOKENS=k,
+                               DSV41_GRAPH_CONCURRENCY=targets, DSV41_SHORT_PROMPT_GRAPH_SIZE="33")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn(f"seqs={seqs}", proc.stdout)
+                self.assertIn("run eager", proc.stderr)
+                raw = proc.stdout.split("compilation_config=", 1)[1].split(" spec_config=", 1)[0]
+                sizes = json.loads(raw)["cudagraph_capture_sizes"]
+                self.assertIn(1, sizes)
+                self.assertLessEqual(max(sizes), 32)
+                if k == "1":
+                    self.assertIn(32, sizes)
+                if targets == "8,16":
+                    self.assertEqual(sizes, [1])
+
     def test_per_batch_tiers_keep_verify_width_inside_p2b_wide_rows(self) -> None:
         # Lead strategy: 1-2:5,3-4:3,5-8:2,9-16:1 with per-batch draft. Verify widths are
         # 6,16,24,32 at C1,C4,C8,C16 (all <= P2B_WIDE_ROWS=32); the tail above 16 carries k=1.
         tiers = "1-2:5,3-4:3,5-8:2,9-16:1"
-        proc = _run_sh(NUM_SPECULATIVE_TOKENS_PER_BATCH=tiers, DSV41_DSPARK_PER_BATCH_DRAFT="1")
+        proc = _run_sh(NUM_SPECULATIVE_TOKENS_PER_BATCH=tiers, DSV41_DSPARK_PER_BATCH_DRAFT="1",
+                       DSV41_GRAPH_CONCURRENCY="1-4,8,16")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("seqs=128", proc.stdout)
         self.assertIn('"cudagraph_capture_sizes":[1,2,3,4,5,6,8,9,10,12,16,24,32]', proc.stdout)
@@ -1149,7 +1611,7 @@ class RecipeOpsTests(unittest.TestCase):
         long = _run_sh(NUM_SPECULATIVE_TOKENS_PER_BATCH="1-2:5,3-16:3", MAX_NUM_SEQS="16")
         self.assertEqual(short.returncode, 0, short.stderr)
         self.assertEqual(long.returncode, 0, long.stderr)
-        want = '"cudagraph_capture_sizes":[1,4,5,6,8,10,12,15,16,20,32,40,64,80]'
+        want = '"cudagraph_capture_sizes":[1,4,5,6,8,9,10,12,16]'
         self.assertIn(want, short.stdout)
         self.assertIn(want, long.stdout)
 
@@ -1191,28 +1653,9 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertEqual(res["returncode"], 0, res["stderr"])
         self.assertNotIn("dsv41.recipe.patches", res["stderr"])
 
-    def test_defaults_match_promoted_boot(self) -> None:
-        """A plain ./run.sh reproduces the promoted boot (PROMOTED_BOOT), and the boot names every lever.
-
-        results/2026-10-19-1017-c4/boot.sh exports the defaults of the perf2 stack (its header lists
-        what each perf2 change moved against the D1/r1 release boot). Every export must equal what
-        the dry-run head container and argv get, and every DSV41_* default in recipe.yaml serve.env
-        must be exported there with that value: a change that adds or moves a lever default writes
-        it into the promoted boot. DSV41_ALLOW_CUDA_GRAPHS is the CUDA-graph switch, not a lever.
-        The only allowed delta is FORCE_UNSAFE_CTX, should a boot script ever set it: the default
-        stays 0 (ARMS.md). results/2026-10-18-1017/boot.sh stays as the D1/r1 evidence copy
-        (MAX_NUM_SEQS=2, 1M).
-        """
-        import json
-        import shlex
-
-        allowed = {"FORCE_UNSAFE_CTX"}
-        boot = {}
-        for line in _read(PROMOTED_BOOT).splitlines():
-            if line.startswith("export "):
-                name, _, value = line[len("export ") :].partition("=")
-                boot[name] = shlex.split(value)[0]
-        self.assertIn("NCCL_PROTO", boot)
+    def test_defaults_match_pinned_1214_recipe(self) -> None:
+        """Check the actual docker argv and env against the 1214 source of truth."""
+        boot = _recipe()["serve"]["env"]
         container_env, dry_run, image_and_args = _harness()
         res = dry_run()
         self.assertEqual(res["returncode"], 0, res["stdout"] + res["stderr"])
@@ -1239,13 +1682,19 @@ class RecipeOpsTests(unittest.TestCase):
                     "num_speculative_tokens_per_batch_size", [])
             ) or "0",
         )
-        for name, value in boot.items():
-            if name in allowed:
-                continue
-            self.assertEqual(effective.get(name), value, name)
-        levers = {k: v for k, v in _recipe()["serve"]["env"].items()
-                  if k.startswith("DSV41_") and k not in ("DSV41_ALLOW_CUDA_GRAPHS", "DSV41_SHORT_PROMPT_GRAPH_SIZE")}
-        self.assertEqual({k: boot.get(k) for k in levers}, levers)
+        tested = {
+            "IMAGE", "SNAPSHOT_SHA", "API_GATEWAY", "MAX_NUM_BATCHED_TOKENS", "KV_CACHE_MEMORY",
+            "MAX_MODEL_LEN", "MAX_NUM_SEQS", "MM_PROCESSOR_CACHE_GB", "PREFIX_CACHE_RETENTION_INTERVAL",
+            "UTIL", "NUM_SPECULATIVE_TOKENS", "NUM_SPECULATIVE_TOKENS_PER_BATCH",
+        }
+        tested.update(name for name in boot if name.startswith(("DSV41_", "NCCL_")))
+        # The short-prompt override is consumed while constructing COMPILATION_CONFIG.
+        tested.remove("DSV41_SHORT_PROMPT_GRAPH_SIZE")
+        self.assertEqual(boot["DSV41_SHORT_PROMPT_GRAPH_SIZE"], "0")
+        self.assertEqual(json.loads(effective["COMPILATION_CONFIG"])["cudagraph_capture_sizes"],
+                         [1, 5, 6, 10, 12, 15, 18, 20, 24])
+        for name in sorted(tested):
+            self.assertEqual(effective.get(name), boot[name], name)
 
     def test_force_unsafe_defaults_are_off(self) -> None:
         env = _recipe()["serve"]["env"]
@@ -1319,15 +1768,16 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertIn("lm_only=0", proc.stdout)
         self.assertNotIn("--language-model-only", proc.stdout)
 
-    def test_default_prefill_batch_is_8192_and_hub_rev_is_mcg_1017(self) -> None:
+    def test_default_prefill_batch_is_8192_and_hub_rev_is_mcg_1214(self) -> None:
         env = _recipe()["serve"]["env"]
         self.assertEqual(env["MAX_NUM_BATCHED_TOKENS"], "8192")
         self.assertEqual(env["MM_ENCODER_TP_MODE"], "data")
         self.assertEqual(env["SNAPSHOT_SHA"], HUB_REV)
         self.assertEqual(env["MODEL"], HUB_MODEL)
         self.assertEqual(env["SERVED_NAME"], SERVED_NAME)
-        self.assertIn("mcg", HUB_REV)
-        self.assertNotIn("mul1", HUB_REV)
+        self.assertRegex(HUB_REV, r"^[0-9a-f]{40}$")
+        self.assertIn("MCG", _recipe()["model"]["quant"])
+        self.assertNotIn("MUL1", _recipe()["model"]["quant"])
         run = _read("run.sh")
         self.assertIn('MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"', run)
         self.assertIn('MM_ENCODER_TP_MODE="${MM_ENCODER_TP_MODE:-data}"', run)
@@ -1339,15 +1789,10 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertIn(f"hf download {HUB_MODEL} --revision {HUB_REV}", readme)
 
     def test_concurrency_defaults(self) -> None:
-        """MAX_NUM_SEQS=128 is vLLM's own default; the 4x256K soak stays the KV qualification.
-
-        The 4-session KV math (4 x 500K at the 3.875 GiB 1017 pool, 500,000 not 2^19) is
-        unchanged; with 2,278,965 FP8 tokens at 6.0 GiB, four full 500K sessions still fit
-        with margin, while KV bounds the admitted concurrency instead of an arbitrary cap.
-        """
+        """Keep scheduler slots distinct from residency and graph targets."""
         env = _recipe()["serve"]["env"]
         self.assertEqual(env["MAX_NUM_SEQS"], "128")
-        self.assertEqual(env["DSV41_GRAPH_CONCURRENCY"], "1-4,8,16")
+        self.assertEqual(env["DSV41_GRAPH_CONCURRENCY"], "1-4")
         self.assertEqual(env["MAX_MODEL_LEN"], "500000")
         self.assertEqual(env["MAX_NUM_BATCHED_TOKENS"], "8192")
         self.assertEqual(env["DSV41_KV_PACKED_GROUPS"], "1")
@@ -1396,8 +1841,6 @@ class RecipeOpsTests(unittest.TestCase):
         back to guidance breaks every later required or named tool_choice until restart), cached-token
         usage, and the API's 16 stop strings (vLLM's default is 4).
         """
-        import json
-
         self.assertEqual(_recipe()["serve"]["env"]["VLLM_MAX_STOP_STRINGS"], "16")
         container_env, dry_run, image_and_args = _harness()
         res = dry_run()
@@ -1472,9 +1915,9 @@ class RecipeOpsTests(unittest.TestCase):
 
 
 class PublishPackTests(unittest.TestCase):
-    def test_allow_omits_official_non_serve_trees(self) -> None:
+    def test_allow_keeps_1214_encoding_and_omits_non_serve_trees(self) -> None:
         pub = _load_tool("tools/publish_pack.py", "publish_pack")
-        for bad in ("inference/", "encoding/", "evaluation/", "assets/", "README.md"):
+        for bad in ("inference/", "evaluation/", "assets/", "README.md"):
             self.assertNotIn(bad, pub.ALLOW)
         with tempfile.TemporaryDirectory() as d:
             src = Path(d)
@@ -1485,7 +1928,8 @@ class PublishPackTests(unittest.TestCase):
             for rel in (
                 "README.md",
                 "inference/run.py",
-                "encoding/enc.bin",
+                "encoding/encoding.py",
+                "build-1214-manifest.json",
                 "evaluation/eval.py",
                 "assets/logo.png",
             ):
@@ -1495,7 +1939,8 @@ class PublishPackTests(unittest.TestCase):
             allowed = {p.relative_to(src).as_posix() for p in pub.iter_allowed(src)}
         self.assertEqual(
             allowed,
-            {"config.json", "LICENSE", "tokenizer.json", "model-00001-of-00048.safetensors"},
+            {"config.json", "LICENSE", "tokenizer.json", "model-00001-of-00048.safetensors",
+             "encoding/encoding.py", "build-1214-manifest.json"},
         )
 
 
@@ -1516,7 +1961,7 @@ class ReadmeHowToTests(unittest.TestCase):
         self.assertIn(f"hf download {HUB_MODEL} --revision {HUB_REV}", readme)
         self.assertIn(f"docker build -f docker/Dockerfile -t {IMAGE_TAG} docker", readme)
         self.assertIn("tools/build_pack_1214.py plan", readme)
-        self.assertIn("--alloc tools/calib/alloc/expert_bits_2.70.json", readme)
+        self.assertIn("alloc_expert_2.780.json", readme)
         self.assertIn("--hessian-mode real", readme)
         for sept in ("--codebook mul1", "2.0bpw-mul1", "assemble_pack.sh"):
             self.assertNotIn(sept, readme)

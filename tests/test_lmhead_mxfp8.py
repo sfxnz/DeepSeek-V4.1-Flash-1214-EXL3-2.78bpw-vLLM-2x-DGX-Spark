@@ -286,6 +286,35 @@ class _MMRecorder:
     """Capture mm_mxfp8 args; emulate the GEMM with row-major scales."""
 
 
+class TestOnlineMxFP8(unittest.TestCase):
+    def test_tiling_preserves_both_byte_streams_and_input(self):
+        import os
+        from unittest.mock import patch
+        lm = _load(PATCH, "_lmhead_tiled")
+        self.assertLess(lm._tile_rows(64640, 5120), 64640)
+        generator = torch.Generator().manual_seed(1214)
+        for dtype in (torch.bfloat16, torch.float16):
+            x = torch.randn((37, 128), generator=generator).to(dtype)
+            x[0] = 0
+            x[1] = torch.finfo(dtype).max
+            x[2] = torch.finfo(dtype).tiny
+            x[3, :7] = torch.tensor([0, .5, -.5, 223, -224, 448, -448], dtype=dtype)
+            saved = x.clone()
+            ref = lm.quantize_weight_mxfp8(x)
+            for rows in (1, 11, 36, 37):
+                with self.subTest(dtype=dtype, rows=rows), \
+                        patch.dict(os.environ, DSV41_UMA_POOL_PACING="1"), \
+                        patch.object(lm, "_tile_rows", return_value=rows):
+                    got = lm._quantize_online(x)
+                    self.assertEqual(len(got), 2)
+                    for result, expected in zip(got, ref):
+                        self.assertTrue(result.is_contiguous())
+                        self.assertEqual(result.dtype, expected.dtype)
+                        self.assertTrue(torch.equal(result.view(torch.uint8),
+                                                    expected.view(torch.uint8)))
+                    self.assertTrue(torch.equal(x, saved))
+
+
 class TestLMHeadMxfp8(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
