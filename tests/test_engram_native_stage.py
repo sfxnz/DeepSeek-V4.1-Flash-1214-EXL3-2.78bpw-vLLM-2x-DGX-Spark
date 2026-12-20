@@ -156,6 +156,38 @@ class NativeGatherTests(unittest.TestCase):
                     owned = int(((ids >= v0) & (ids < v1)).sum())
                     self.assertEqual(st[:2], [n * lh, owned])
 
+    def test_direct_decode_aio_matches_stock_bits(self) -> None:
+        # Exercise the production C ABI with unaligned rows and an unpadded EOF.
+        nat = ens._NativeStager.__new__(ens._NativeStager)
+        nat.lib = self.lib
+        nat.tables = [(self.fd, W_OFF, self.fd, self.s_off, DIM, SB, 0, self.NROWS, 0, None)]
+        nat.lut = types.SimpleNamespace(data_ptr=lambda: self.lut.ctypes.data)
+        nat.heads_valid, nat.local_heads = 11, 12
+        nat._dio_ready = False
+        with mock.patch("atexit.register"):
+            nat._init_short_direct()
+        if not nat._dio_ready:
+            self.skipTest("test filesystem lacks O_DIRECT or Linux AIO")
+        self.addCleanup(nat._close_short_direct)
+        rng = np.random.default_rng(51)
+        for n in (1, 6, 16, 24, 32):
+            # The native path takes a strided per-layer view. CG uses packed IDs.
+            for stride in (nat.heads_valid, 2 * nat.heads_valid):
+                ids = rng.integers(0, self.NROWS, (n, stride), dtype=np.int32)
+                ids[0, :6] = (-1, 0, 1, 2, self.NROWS - 1, self.NROWS - 1)
+                rows = n * nat.local_heads
+                out = np.full((rows, DIM), 0xABCD, np.uint16)
+                sw = np.empty((rows, DIM), np.uint8)
+                ss = np.empty((rows, SB), np.uint8)
+                stats = (ctypes.c_int64 * ens.NSTATS)()
+                ok = nat._direct_gather(
+                    0, ids.ctypes.data, stride, n, out.ctypes.data, sw.ctypes.data, ss.ctypes.data, stats
+                )
+                self.assertTrue(ok, (n, stride))
+                self.assertEqual(stats[4], 2)  # Linux AIO path
+                ref = self.reference(ids[:, :nat.heads_valid], nat.local_heads, 0, self.NROWS)
+                np.testing.assert_array_equal(out, ref)
+
     def test_nan_rows_keep_torch_bits(self) -> None:
         ids = np.array([[0, 1, 2]], np.int32)  # NaN, -NaN, 0 x inf
         rc, got, _ = self.gather(ids, 3, 0, 3)

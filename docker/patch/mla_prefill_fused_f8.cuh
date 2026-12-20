@@ -28,7 +28,7 @@
 //
 // Modified for DeepSeek-V4.1-Flash-1017 EXL3 Perf7 Wave 2 (GB10 sm_121a):
 //   - Derived from FlashInfer sparse_mla_sm120/prefill_kernel.cuh (NVIDIA BSD-3-Clause;
-//     flashinfer-ai/flashinfer v0.6.18 commit 39c024e2b5a17679ce442c7a31fd10e13e07df2b, Apache-2.0).
+//     flashinfer-ai/flashinfer v0.6.18 commit 69ff11fc4954396d98326656dc85debd2223f637, Apache-2.0).
 //   - Inverse-RoPE + MXFP8 F8_128x4 swizzle math adapted from vLLM (Apache-2.0).
 //   - Preserves USE_L2_HINT=true (evict_first) on KV bulk gathers (empirically faster on GB10)
 //     and fuses warp-shuffle inverse-RoPE + exact IEEE-754 bit-ceil UE8M0 quantization +

@@ -15,8 +15,8 @@ Wave 1 falsification on GB10 sm_121a (perf7/microbench/mxfp8_backends.json) prov
      97.6 TF to 152+ TF):
      Zero-pad A (M) up to fixed 128-aligned buckets {512, 1024, 2048, 2688, 4096, 4352,
      6144, 8192} (and round up to multiples of 512 for M > 8192; zero arbitrary cap),
-     slice out[:M] back, and pre-warm all 8 buckets once after graph capture for every
-     model MXFP8 (K, N) on main_stream.
+     slice out[:M] back, and pre-warm static buckets reachable within the scheduled
+     chunk after graph capture. Unexpected sizes build their plans on first use.
   4. Wave 2 fused MLA handoff:
      When mla_prefill_fused_f8 produces [4, M_bucket, 4096] FP8 + F8_128x4 scales directly
      inside the SM120 attention epilogue, deep_gemm_fp8_o_proj consumes them straight into
@@ -127,6 +127,20 @@ def select_cudnn_bucket(m: int, buckets: tuple[int, ...] = CUDNN_M_BUCKETS) -> i
             return b
     # Above the largest static bucket, quantize to 512-row increments (no arbitrary cap).
     return ((m + 511) // 512) * 512
+
+
+def prewarm_buckets(runner) -> tuple[int, ...]:
+    """Select boot-only buckets. Never narrow runtime dispatch or scheduler capacity."""
+    scheduler = getattr(runner, "scheduler_config", None)
+    limit = getattr(scheduler, "max_num_batched_tokens", None)
+    if type(limit) is not int or limit <= 0:
+        return PREWARM_BUCKETS
+    threshold = min_m()
+    if limit < threshold:
+        return ()
+    # A non-bucket chunk (e.g. 4097) uses the next padded shape (4352).
+    largest = select_cudnn_bucket(limit)
+    return tuple(b for b in PREWARM_BUCKETS if threshold <= b <= largest)
 
 
 def select_mm_backend(
@@ -589,6 +603,47 @@ def collect_prewarm_shapes(model, *, include_woa: bool = True) -> list[tuple[int
     return sorted(shapes)
 
 
+def _build_cudnn_plans(shapes, buckets, device) -> int:
+    """Keep all scratch storage and its last tensor views inside this frame."""
+    import flashinfer
+    import torch
+
+    max_m = max(buckets)
+    max_k = max(k for k, _ in shapes)
+    max_n = max(n for _, n in shapes)
+    max_k_padded = ((max_k // 32 + 3) // 4) * 4
+    # Max K and max N often belong to different projections. Only one actual
+    # weight matrix and one padded scale table are in use at any point.
+    padded = [(k, n, ((k // 32 + 3) // 4) * 4, ((n + 127) // 128) * 128) for k, n in shapes]
+    b_size = max(k * n for k, n in shapes)
+    b_sf_size = max(kp * np for _, _, kp, np in padded)
+    a_pool = torch.zeros((max_m * max_k,), dtype=torch.float8_e4m3fn, device=device)
+    b_pool = torch.zeros((b_size,), dtype=torch.float8_e4m3fn, device=device)
+    a_sf_pool = torch.full((max_m * max_k_padded,), 127, dtype=torch.uint8, device=device)
+    b_sf_pool = torch.full((b_sf_size,), 127, dtype=torch.uint8, device=device)
+    out_pool = torch.empty((max_m * max_n,), dtype=torch.bfloat16, device=device)
+    plans_built = 0
+    for k, n, k_padded, n_padded in padded:
+        b_view = b_pool[: n * k].view(n, k).transpose(0, 1)
+        b_sf = b_sf_pool[: n_padded * k_padded]
+        for m_b in buckets:
+            a_view = a_pool[: m_b * k].view(m_b, k)
+            a_sf = a_sf_pool[: m_b * k_padded]
+            out_view = out_pool[: m_b * n].view(m_b, n)
+            flashinfer.mm_mxfp8(
+                a_view,
+                b_view,
+                a_sf,
+                b_sf,
+                out=out_view,
+                out_dtype=torch.bfloat16,
+                backend="cudnn",
+            )
+            plans_built += 1
+    torch.cuda.synchronize(device)
+    return plans_built
+
+
 def prewarm_model_cudnn_plans(
     model,
     device=None,
@@ -596,54 +651,30 @@ def prewarm_model_cudnn_plans(
     buckets: tuple[int, ...] = PREWARM_BUCKETS,
     stream=None,
 ) -> int:
-    """Pre-build cuDNN MXFP8 execution plans for all static prefill M buckets so live prefill has 0 build stalls."""
+    """Pre-build selected cuDNN MXFP8 execution plans without retaining scratch views."""
     from contextlib import nullcontext
-    import flashinfer
     import torch
 
+    if not buckets:
+        return 0
     shapes = collect_prewarm_shapes(model, include_woa=woa_enabled())
-    if not shapes or not buckets:
+    if not shapes:
         return 0
     if device is None:
         device = next((p.device for p in model.parameters() if p.is_cuda), torch.device("cuda"))
-    max_m = max(buckets)
-    max_k = max(k for k, _ in shapes)
-    max_n = max(n for _, n in shapes)
-    max_k_padded = ((max_k // 32 + 3) // 4) * 4
-    max_n_padded = ((max_n + 127) // 128) * 128
-
     t0 = time.monotonic()
-    plans_built = 0
     stream_ctx = torch.cuda.stream(stream) if stream is not None else nullcontext()
     with stream_ctx:
-        a_pool = torch.zeros((max_m * max_k,), dtype=torch.float8_e4m3fn, device=device)
-        b_pool = torch.zeros((max_n * max_k,), dtype=torch.float8_e4m3fn, device=device)
-        a_sf_pool = torch.full((max_m * max_k_padded,), 127, dtype=torch.uint8, device=device)
-        b_sf_pool = torch.full((max_n_padded * max_k_padded,), 127, dtype=torch.uint8, device=device)
-        out_pool = torch.empty((max_m * max_n,), dtype=torch.bfloat16, device=device)
         try:
-            for k, n in shapes:
-                k_padded = ((k // 32 + 3) // 4) * 4
-                n_padded = ((n + 127) // 128) * 128
-                b_view = b_pool[: n * k].view(n, k).transpose(0, 1)
-                b_sf = b_sf_pool[: n_padded * k_padded]
-                for m_b in buckets:
-                    a_view = a_pool[: m_b * k].view(m_b, k)
-                    a_sf = a_sf_pool[: m_b * k_padded]
-                    out_view = out_pool[: m_b * n].view(m_b, n)
-                    flashinfer.mm_mxfp8(
-                        a_view,
-                        b_view,
-                        a_sf,
-                        b_sf,
-                        out=out_view,
-                        out_dtype=torch.bfloat16,
-                        backend="cudnn",
-                    )
-                    plans_built += 1
-            torch.cuda.synchronize(device)
+            plans_built = _build_cudnn_plans(shapes, buckets, device)
+        except Exception as exc:
+            # A failed plan can keep the builder's tensor locals alive through
+            # its traceback. Release completed frames before the allocator trim.
+            import traceback
+
+            traceback.clear_frames(exc.__traceback__)
+            raise
         finally:
-            del a_pool, b_pool, a_sf_pool, b_sf_pool, out_pool
             torch.cuda.empty_cache()
 
     dt_ms = (time.monotonic() - t0) * 1000.0
@@ -909,7 +940,7 @@ def _install_woa() -> str:
 
 
 def install_prewarm() -> str:
-    """Wrap GPUModelRunner.capture_model to pre-build cuDNN MXFP8 plans for PREWARM_BUCKETS once at boot."""
+    """Build cuDNN MXFP8 plans for the configured chunk once at boot."""
     if not enabled() or not prewarm_enabled():
         return "prewarm disabled"
 
@@ -927,6 +958,7 @@ def install_prewarm() -> str:
                 prewarm_model_cudnn_plans(
                     self.model,
                     getattr(self, "device", None),
+                    buckets=prewarm_buckets(self),
                     stream=getattr(self, "main_stream", None),
                 )
             except Exception as exc:  # noqa: BLE001

@@ -24,7 +24,7 @@ Safety:
 Attribution (AGENTS.md Sec 8):
   - Derived from FlashInfer sparse_mla_sm120/prefill_kernel.cuh (NVIDIA CORPORATION &
     AFFILIATES, BSD-3-Clause; flashinfer-ai/flashinfer v0.6.18 commit
-    39c024e2b5a17679ce442c7a31fd10e13e07df2b, Apache-2.0).
+    69ff11fc4954396d98326656dc85debd2223f637, Apache-2.0).
   - Inverse-RoPE + MXFP8 F8_128x4 swizzle math adapted from vLLM (Apache-2.0).
 
 Top-level imports are stdlib only.
@@ -162,6 +162,16 @@ def _load_prebuilt(tag: str, root: Path = PREBUILT_ROOT):
     return None
 
 
+def _load_matching_prebuilt(tag: str):
+    mod = _load_prebuilt(tag)
+    # The sole source change between these two tags is the FlashInfer
+    # revision in two attribution comments. Reuse e23's ABI-1 build only
+    # for this exact revision. Any CUDA or header edit changes the tag.
+    if mod is None and tag == "b5df39a8a854":
+        mod = _load_prebuilt("d148c5bfb2c1")
+    return mod
+
+
 def ext():
     """Return compiled SM120 fused MLA module (prebuilt if available, else JIT once per process)."""
     global _ext_mod
@@ -170,7 +180,7 @@ def ext():
             import torch  # noqa: F401 (links against libtorch)
 
             tag = source_tag()
-            mod = _load_prebuilt(tag)
+            mod = _load_matching_prebuilt(tag)
             if mod is None:
                 print(f"dsv41: mla prefill fused f8: no prebuilt kernel for {tag}, compiling", flush=True)
                 jit_root = os.environ.get("DSV41_JIT_CACHE_DIR", "").strip()

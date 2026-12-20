@@ -5,28 +5,29 @@ In stock vLLM (dflash/speculator.py:346-428), DSpark runs combine_hidden_states
 (~21 ms), and draft generation + lm_head (~15 ms) on EVERY chunk of a multi-chunk
 prefill, even intermediate chunks where num_sampled == 0.
 
-Because DSpark uses sliding_window=128 SWA stored in the 43 SWA groups retained at
-PREFIX_CACHE_RETENTION_INTERVAL (default 4096), only two sets of positions in any
-chunk can EVER be attended to by DSpark (either on a subsequent chunk, at decode
-start, or on a future prefix-cache hit at a retained 4096-token boundary):
-  1. For every retention boundary B = k * retention_interval with pos_start < B <= pos_end:
-     the sliding_window (128) positions ending at B - 1: [max(pos_start, B - W), B).
+DSpark reads a 128-token context window. Preserve the union of:
+  1. For every periodic retention boundary B, write [B-128, B+64) across
+     every intersecting chunk, including the EAGLE peek block.
   2. The trailing sliding_window (128) positions of the chunk itself:
      [max(pos_start, pos_end - W), pos_end).
      (Essential for BOTH the final chunk's decode start AND intermediate chunks whose
       end e.g. 8188 feeds a retention boundary like 8192 in the next chunk!)
+  3. The prompt-end and shared-prefix junction windows. For each aligned
+     boundary P the scheduler can also return P-128 (prefix_end_fallback).
+     Write [P-256, P+64) across all intersecting chunks, even when periodic
+     checkpoints are disabled. A hit at P drops the peek, but e15 can
+     reuse it by hash as a window block at P+128.
+  4. All rows on dense retention or resumed generation, where the reply
+     retention patch may make every generated block reachable.
 
 Additionally, when ALL requests in the batch are strictly intermediate prefill chunks
 (num_computed + num_sched < prefill_len -> zero sampled tokens this step), we skip
 _build_draft_attn_metadata + _generate_draft + lm_head + Markov sampling completely
 and return self.draft_tokens[:num_reqs] immediately after storing the sliced context KV.
 
-Result:
-  - Cuts ~8,188 rows -> ~256 rows (3.1%) on 8K prefill chunks (~58-63 ms/chunk saved,
-    ~26 ms saved on 4K prefill).
-  - 100% prefix-cache coherent at every PREFIX_CACHE_RETENTION_INTERVAL checkpoint.
-  - Zero GPU syncs (uses pure CPU numpy arrays on InputBatch).
-  - Never activates during dummy_run / profiling / CUDA graph capture.
+An ordinary intermediate 8188-row chunk starting at zero needs 320 rows.
+The plan uses CPU arrays only. Dummy runs, profiling, graph capture and
+unknown cache boundaries take the stock path.
 
 Attribution (AGENTS.md Sec 8):
   - Hooks vLLM DFlashSpeculator.propose (vllm-project/vllm, Apache-2.0).
@@ -76,7 +77,8 @@ def compute_keep_indices(
     num_target_tokens: int,
     *,
     sliding_window: int = 128,
-    retention_interval: int = 4096,
+    retention_interval: int | None = 4096,
+    prefix_boundaries=None,
 ) -> tuple[list[int], bool]:
     """Compute sorted batch-row indices to retain for DSpark SWA context KV + all_intermediate flag.
 
@@ -88,7 +90,10 @@ def compute_keep_indices(
         num_reqs: active requests in batch.
         num_target_tokens: total active target tokens in batch.
         sliding_window: DSpark SWA window (128).
-        retention_interval: PREFIX_CACHE_RETENTION_INTERVAL (4096; 0 disables checkpoints).
+        retention_interval: periodic checkpoint interval (None dense, 0 no periodic checkpoints).
+        prefix_boundaries: (original prompt lengths, raw shared junctions) in
+            batch order. Standalone callers can omit this for fresh prompts
+            without a junction. The runtime only slices with known boundaries.
 
     Returns:
         (keep_indices, all_intermediate_prefill)
@@ -112,26 +117,46 @@ def compute_keep_indices(
         if pos_end >= p_len:
             all_intermediate = False
 
-        # Small scheduled span: keep all rows for this request (e.g. decode req in mixed batch).
-        if n_sched <= sliding_window:
+        prompt_len, junction = (p_len, 0) if prefix_boundaries is None else (
+            int(prefix_boundaries[0][r]), int(prefix_boundaries[1][r])
+        )
+        # A resumed request can also prefill generated tokens. Prefix reply
+        # retention makes those blocks reachable independently of checkpoints.
+        if (n_sched <= sliding_window or retention_interval is None or
+                p_len != prompt_len or junction < 0 or pos_end > p_len):
             keep_ranges.append((q0, q1))
             continue
 
         req_spans: list[tuple[int, int]] = []
-        # 1) Keep sliding_window positions ending at every retention boundary B in (pos_start, pos_end].
+        # 1) Preserve every cacheable periodic window and its peek, including
+        # when pos_start lies inside the previous boundary's peek block.
+        peek = sliding_window // 2
         if retention_interval > 0:
-            first_k = (pos_start // retention_interval) + 1
+            first_k = max(1, pos_start // retention_interval)
             b = first_k * retention_interval
-            while b <= pos_end:
+            while b < pos_end + sliding_window:
                 lo_pos = max(pos_start, b - sliding_window)
-                hi_pos = b
-                req_spans.append((q0 + (lo_pos - pos_start), q0 + (hi_pos - pos_start)))
+                hi_pos = min(pos_end, b + peek)
+                if lo_pos < hi_pos:
+                    req_spans.append((q0 + (lo_pos - pos_start), q0 + (hi_pos - pos_start)))
                 b += retention_interval
 
         # 2) Always keep the trailing sliding_window positions of this request's chunk
         #    (covers decode start on final chunk AND cross-chunk SWA tail for next chunk's checkpoint).
         tail_lo = max(pos_start, pos_end - sliding_window)
         req_spans.append((q0 + (tail_lo - pos_start), q1))
+
+        # 3) Prefix-end replay and junction fallback. At N=4041, the regular
+        # hit is P=3968 and the fallback is 3840. A trailing 128 alone writes
+        # [3913,4041), missing most of the former and all of the latter.
+        for boundary in (prompt_len - 1, junction):
+            aligned = (boundary // sliding_window) * sliding_window
+            first = max(pos_start, aligned - 2 * sliding_window)
+            if not aligned:
+                continue
+            end = min(pos_end, aligned + peek)
+            if first < end:
+                req_spans.append((q0 + first - pos_start, q0 + end - pos_start))
 
         # Merge overlapping/adjacent spans within this request.
         req_spans.sort()
@@ -149,6 +174,30 @@ def compute_keep_indices(
     for a, b_idx in keep_ranges:
         keep_indices.extend(range(a, b_idx))
     return keep_indices, all_intermediate
+
+
+def plan_prefill(input_batch, cache_config, window: int):
+    """Return None when the pinned 128-aligned hit geometry is unavailable."""
+    from decoder_replay import BATCH_PREFIX_ATTR
+
+    boundaries = getattr(input_batch, BATCH_PREFIX_ATTR, None)
+    retention = getattr(cache_config, "prefix_cache_retention_interval", None)
+    if (boundaries is None or window != 128 or retention is None
+            or getattr(cache_config, "block_size", None) != 64):
+        return None
+    retention = int(retention)
+    if retention < 0 or retention % window:
+        return None
+    return compute_keep_indices(
+        input_batch.query_start_loc_np,
+        input_batch.num_computed_tokens_np,
+        input_batch.prefill_len_np,
+        int(input_batch.num_reqs),
+        int(input_batch.num_tokens),
+        sliding_window=window,
+        retention_interval=retention,
+        prefix_boundaries=boundaries,
+    )
 
 
 def _disarm(reason: str) -> None:
@@ -226,20 +275,12 @@ def install() -> str:
             num_reqs = int(input_batch.num_reqs)
             hf_cfg = getattr(self.draft_model_config, "hf_config", None)
             window = int(getattr(hf_cfg, "sliding_window", 128) or 128)
-            retention = int(
-                getattr(self.vllm_config.cache_config, "prefix_cache_retention_interval", 4096) or 0
-            )
-            keep_list, all_intermediate = compute_keep_indices(
-                input_batch.query_start_loc_np,
-                input_batch.num_computed_tokens_np,
-                input_batch.prefill_len_np,
-                num_reqs,
-                num_target_tokens,
-                sliding_window=window,
-                retention_interval=retention,
-            )
+            plan = plan_prefill(input_batch, self.vllm_config.cache_config, window)
         except Exception as exc:  # noqa: BLE001
             _disarm(f"index compute failed: {exc!r}")
+            plan = None
+
+        if plan is None or (len(plan[0]) >= num_target_tokens and not plan[1]):
             return orig_propose(
                 self, input_batch, attn_metadata, slot_mappings,
                 last_hidden_states, aux_hidden_states, num_sampled, num_rejected,
@@ -249,17 +290,7 @@ def install() -> str:
                 mm_inputs=mm_inputs, is_profile=is_profile,
             )
 
-        # If almost all rows are kept anyway and we still need draft generation, take stock path.
-        if len(keep_list) >= num_target_tokens and not all_intermediate:
-            return orig_propose(
-                self, input_batch, attn_metadata, slot_mappings,
-                last_hidden_states, aux_hidden_states, num_sampled, num_rejected,
-                last_sampled, next_prefill_tokens, temperature, seeds,
-                dp_sync=dp_sync, dummy_run=dummy_run,
-                skip_attn_for_dummy_run=skip_attn_for_dummy_run,
-                mm_inputs=mm_inputs, is_profile=is_profile,
-            )
-
+        keep_list, all_intermediate = plan
         num_query_tokens = num_reqs * self.num_query_per_req
         max_seq_len = int(input_batch.seq_lens_cpu_upper_bound[:num_reqs].max().item())
         self.draft_max_seq_len = min(max_seq_len + self.num_query_per_req, self.max_model_len)
@@ -323,7 +354,8 @@ def install() -> str:
             _STATE["logged"] = True
             print(
                 f"dsv41: prefill dspark slice engaged (T={num_target_tokens} -> kept={len(keep_list)}, "
-                f"window={window}, retention={retention}, all_intermediate={all_intermediate})",
+                f"window={window}, retention={self.vllm_config.cache_config.prefix_cache_retention_interval}, "
+                f"all_intermediate={all_intermediate})",
                 flush=True,
             )
 
