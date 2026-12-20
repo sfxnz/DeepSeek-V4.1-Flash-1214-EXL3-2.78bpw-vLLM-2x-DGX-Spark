@@ -19,7 +19,8 @@ All lengths count tokens, including chat formatting. The newest output token may
 still need processing. At a qualifying scrape, count only earlier tokens already
 seen by this client, less one per stream. This assumes ordered, append-only output
 and no preemption, prefix reuse or KV transfer. Prometheus and SSE can lag and
-are not an atomic device snapshot. A missing overlap sample is inconclusive.
+are not an atomic device snapshot. Require two distinct generation updates
+with intervening progress on every stream. Missing evidence is inconclusive.
 """
 from __future__ import annotations
 
@@ -329,8 +330,8 @@ def assess(cells, samples, n, prompt, generation):
         failures.append("engine busy at boundary")
     start = max(c["first_s"] for c in cells)
     end = min(c["last_s"] for c in cells)
-    overlap = []
-    stale = 0
+    overlap = independent = stale = 0
+    first_overlap = last_overlap = committed = None
     for s in samples:
         if not (start < s["begin_s"] <= s["end_s"] < end and s["running"] == n
                 and s["waiting"] == 0 and s["finished"] == first["finished"]
@@ -346,22 +347,36 @@ def assess(cells, samples, n, prompt, generation):
             prior = bisect_left(steps, s["begin_s"], key=lambda step: step[0])
             seen.append(steps[prior - 1][1])
         lengths = [prompt + count - 1 for count in seen]
-        if (s["output"] - first["output"] < sum(seen)
+        # With all n requests unfinished, each has generated at most
+        # generation - 1 tokens. A newer counter can race an older gauge.
+        generated = s["output"] - first["output"]
+        if (not sum(seen) <= generated <= n * (generation - 1)
                 or s["live_pages"] < sum(map(page_floor, lengths))):
             stale += 1
             continue
-        overlap.append((s, lengths))
-    if not overlap:
+        overlap += 1
+        # Repeated scrapes of one generation count are one observation.
+        if last_overlap is None or s["output"] > last_overlap["output"]:
+            independent += 1
+            first_overlap = first_overlap or s
+            last_overlap, committed = s, lengths
+    if not independent:
         failures.append("inconclusive: no consistent simultaneous post-prefill sample")
-    committed = None if failures else overlap[-1][1]
+    elif independent < 2 or not all(
+            any(first_overlap["end_s"] < t < last_overlap["begin_s"] for t, _ in cell["steps"])
+            for cell in cells):
+        failures.append("inconclusive: no independent post-prefill progress on every stream")
+    if failures:
+        committed = None
     exact = sum(c["exact"] for c in cells)
     if exact != n:
         failures.append("needle retrieval failed")
     return dict(passed=not failures, failures=failures, concurrency=n, exact=exact,
                 prompt_tokens_each=prompt, forced_output_each=generation,
                 simultaneous_prompt_tokens=n * prompt if committed else None,
-                committed_lower_bound_each=committed, overlap_samples=len(overlap),
-                stale_samples=stale, last_overlap=overlap[-1][0] if overlap else None,
+                committed_lower_bound_each=committed, overlap_samples=overlap,
+                stale_samples=stale, independent_updates=independent,
+                first_overlap=first_overlap, last_overlap=last_overlap,
                 common_stream_interval_s=max(0., end - start),
                 max_running=max(s["running"] for s in samples),
                 max_waiting=max(s["waiting"] for s in samples),

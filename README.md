@@ -157,8 +157,8 @@ Use port 8000 if the gateway is disabled. Run a separate wave and choose a fresh
 
 Read the `RESIDENCY` summary and the JSON receipt together.
 
-- `simultaneous_prompt_tokens` requires a sample after every stream produced its first token and before any stream produced its last. The probe checks the prompt counts, active requests and live pages, with no queued requests, preemptions or prefix hits.
-- `committed_lower_bound_each` counts the input plus tokens observed before that sample, excluding the newest token on each stream. This assumes ordered output. The stream and metric counters can lag, so a missed sample is inconclusive.
+- `simultaneous_prompt_tokens` requires two distinct generation updates after every stream produced its first token and before any stream produced its last. Every stream must advance between them. The probe checks prompt counts, active requests and live pages, with no queued requests, preemptions or prefix hits.
+- `committed_lower_bound_each` counts the input plus tokens observed before the last qualifying update, excluding the newest token on each stream. This assumes ordered output. The stream and metric counters can lag, so missing progress is inconclusive. `independent_updates` excludes repeated scrapes of the same generation count.
 - `exact` counts full code matches. A passing wave requires every answer to match, along with the overlap and accounting checks. One successful wave establishes evidence for that workload. Repeat under representative arrival patterns before sizing a service.
 
 ### Test optional DSpark expert residency
