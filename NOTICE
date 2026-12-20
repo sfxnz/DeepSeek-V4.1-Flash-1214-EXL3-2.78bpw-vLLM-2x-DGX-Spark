@@ -46,6 +46,13 @@ subject to the NVIDIA CUDA EULA. The pinned image reports vLLM
 0.1.dev20904+g179dd0fa9.
 vllm/vllm-openai:deepseekv41-flash-0909@sha256:d84a123255b822fc22508635218000187221794f59c0694c33b0650d1e377d58
 
+benches/residency.py and tests/test_residency.py use sfxnz's in-tree
+synthetic needle helpers (MIT).
+https://github.com/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark/blob/54e56d0c3cf4ab625939b7f5480499368f9e0374/tests/quality_eval.py
+The client and synthetic tests follow vLLM's completions, tokenization
+and cache metrics interfaces at 179dd0fa9 (vLLM project, Apache-2.0).
+https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm
+
 The following docker/patch adapters and their test fixtures reference the
 pinned image's implementation and interfaces.
 
