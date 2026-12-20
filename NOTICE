@@ -46,6 +46,9 @@ vllm/vllm-openai:deepseekv41-flash-0909@sha256:d84a123255b822fc22508635218000187
 The following docker/patch adapters and their test fixtures reference the
 pinned image's implementation and interfaces.
 
+- launch_drain.py uses the vLLM project AsyncLLM pause and EngineCoreProc
+  idle protocol at 179dd0fa9 (Apache-2.0).
+  https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/v1/engine
 - startup_tp_guard.py uses vLLM's WorkerProc shutdown protocol, CUDA
   communicator routing, and PyNcclCommunicator.destroy during the
   pinned-cache GPUModelRunner.profile_run on the follower.

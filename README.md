@@ -36,7 +36,9 @@ python3 bench_decode.py --phase prose --concurrency 1
 python3 tools/measure_lail_prose.py
 ```
 
-Use the same checkout on the head node to stop both ranks and the gateway. The stop script restores custom container names from the launch record. It drains the gateway, fences new direct requests with HTTP 503, then waits for active requests. If `STOP_TIMEOUT` expires, admission stays closed. Check the remaining work and repeat the stop command after it finishes.
+Stop a running server from its original checkout before upgrading. The new stop script requires a confirmation that older servers cannot send.
+
+Use the same checkout on the head node to stop both ranks and the gateway. The stop script restores custom container names from the launch record. It drains the gateway, rejects new direct requests with HTTP 503, then waits for active requests. A speculative batch can outlive the last client reply. Before signaling either rank, the script asks the engine to finish its pending batches and synchronize both devices. If the engine fails to confirm completion or `STOP_TIMEOUT` expires, admission stays closed. Check the remaining work and repeat the stop command after it finishes.
 
 ```bash
 ./stop.sh
@@ -292,6 +294,7 @@ The test fixtures also contain [Turboderp's MIT EXL3 MoE header](https://github.
 
 The base image is `vllm/vllm-openai:deepseekv41-flash-0909@sha256:d84a123255b822fc22508635218000187221794f59c0694c33b0650d1e377d58`. It reports [vLLM](https://github.com/vllm-project/vllm) `0.1.dev20904+g179dd0fa9`. The vLLM code and backports below are [Apache-2.0](LICENSES/Apache-2.0.txt). The NVIDIA CUDA EULA applies to the CUDA runtime components.
 
+- `launch_drain.py` uses the [vLLM project’s AsyncLLM and EngineCoreProc pause protocol](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/v1/engine) at 179dd0fa9 (Apache-2.0).
 - `startup_tp_guard.py` uses the [vLLM GPU worker and PyNccl interfaces](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm) at 179dd0fa9 (Apache-2.0) to keep the follower responsive to shutdown during its startup profile.
 - `head_inproc.py` implements vLLM's `MultiprocExecutor` and `WorkerProc` startup and shutdown protocol, including the `MessageQueue` and `SpinCondition` shared-memory wakeup contract.
 - `api_inproc.py` uses the [vLLM project's EngineCoreProc, CoreEngineProcManager and AsyncMPClient](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/v1/engine) interfaces at `179dd0fa9` (Apache-2.0). `python3 tests/check_api_inproc_native.py /path/to/vllm` checks the pinned methods from a local package source tree. The CPU check used Brian Granger and Min Ragan-Kelley's [PyZMQ 27.3.0](https://github.com/zeromq/pyzmq) and Jim Crist-Harif's [msgspec 0.23.0](https://github.com/msgspec/msgspec), both BSD-3-Clause.

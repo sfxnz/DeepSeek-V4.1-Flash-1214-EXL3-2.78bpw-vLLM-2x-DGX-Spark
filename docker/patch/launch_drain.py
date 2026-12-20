@@ -3,12 +3,17 @@
 The launcher bind-mounts one empty regular file read-only into the head. Each
 request keeps a shared lock until ASGI finishes, including body reads, streaming
 and disconnect cleanup. stop.sh writes a permanent marker and waits for an
-exclusive lock on the same inode. No control route or mutable GPU state.
+exclusive lock on the same inode. A loopback challenge on the existing /load
+probe asks the pinned engine to finish queued batches and fence both GPUs.
 """
 from __future__ import annotations
 
+import asyncio
+import errno
 import fcntl
+import hmac
 import os
+import re
 import stat
 
 
@@ -20,11 +25,77 @@ class DrainGate:
 
     def __init__(self, app):
         self.app = app
-        if not stat.S_ISREG(os.stat(self.admission_file, follow_symlinks=False).st_mode):
+        marker = os.stat(self.admission_file, follow_symlinks=False)
+        if not stat.S_ISREG(marker.st_mode):
             raise RuntimeError("Missing launch admission file")
+
+        self._inode = marker.st_dev, marker.st_ino
+        self._fence = None
+
+    def _owner(self, nonce):
+        """Match a fresh stop challenge on the original, exclusively locked inode."""
+        if re.fullmatch(rb"[0-9a-f]{32}", nonce) is None:
+            return False
+        expected = b"draining\nbarrier:" + nonce + b"\n"
+        try:
+            fd = os.open(self.admission_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                marker = os.fstat(fd)
+                if (marker.st_dev, marker.st_ino) != self._inode:
+                    return False
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        return hmac.compare_digest(os.pread(fd, len(expected) + 1, 0), expected)
+                # If a shared lock succeeded, the owner does not hold LOCK_EX.
+                return False
+            finally:
+                os.close(fd)
+        except OSError:
+            return False
+
+    @staticmethod
+    async def _pause(engine):
+        # On vLLM 179dd0fa9 EngineCoreProc waits for has_work(), including its
+        # async batch queue, then calls synchronize_device on every TP worker.
+        # A paused state by itself does not establish that the RPC completed.
+        try:
+            await engine.pause_generation(mode="wait", clear_cache=False)
+            return await engine.is_paused() is True
+        except Exception:
+            return False
+
+    async def _drain(self, scope, send, tokens):
+        client = scope.get("client")
+        if not client or client[0] != "127.0.0.1" or len(tokens) != 1 or not self._owner(tokens[0]):
+            status, body = 403, b"Denied"
+        else:
+            status, body = 503, b"Device drain incomplete"
+            app = scope.get("app")
+            engine = getattr(getattr(app, "state", None), "engine_client", None)
+            if engine is not None:
+                # Keep a single in-flight request across client cancellations.
+                # Retry performs a new full fence once the prior call completed.
+                if self._fence is None or self._fence[1].done():
+                    self._fence = engine, asyncio.create_task(self._pause(engine))
+                owner, task = self._fence
+                if (owner is engine and await asyncio.shield(task)
+                        and app.state.engine_client is engine and self._owner(tokens[0])):
+                    status, body = 200, b"dsv41-drained:" + tokens[0]
+        await send({
+            "type": "http.response.start", "status": status,
+            "headers": [(b"content-type", b"text/plain"), (b"cache-control", b"no-store")],
+        })
+        await send({"type": "http.response.body", "body": body})
 
     async def __call__(self, scope, receive, send):
         kind = scope["type"]
+        if kind == "http" and scope["method"] == "GET" and scope["path"] == "/load":
+            tokens = [v for k, v in scope.get("headers", ()) if k.lower() == b"x-dsv41-drain"]
+            if tokens:
+                await self._drain(scope, send, tokens)
+                return
         if kind not in ("http", "websocket") or (
             kind == "http" and scope["method"] in ("GET", "HEAD") and scope["path"] in self.probes
         ):
