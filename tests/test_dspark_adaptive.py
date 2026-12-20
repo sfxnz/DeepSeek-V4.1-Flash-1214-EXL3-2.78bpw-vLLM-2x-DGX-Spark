@@ -1050,7 +1050,7 @@ class SpecTierRunShTests(unittest.TestCase):
     def test_default_capture_is_c1_c4_for_uniform_k(self) -> None:
         import json
 
-        # Default graph targets are C1-C4 at uniform k=5. C8/C16 stay uncapped and run eager.
+        # Default graph targets are C1-C4 at uniform k=5. Extra scheduler slots can run eager.
         proc = _validate()
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(_field(proc.stdout, "spec_tokens"), "5")
@@ -1094,7 +1094,7 @@ class SpecTierRunShTests(unittest.TestCase):
             ("1-3:5,3-4:3", {}, "should start at batch size 4"),
             ("2-1:5", {}, "should start at batch size 1"),
             ("1-2:5,3-5:3", {"MAX_NUM_SEQS": "4"}, "runs past MAX_NUM_SEQS=4"),
-            ("1-2:5,3-130:3", {}, "runs past MAX_NUM_SEQS=128"),
+            ("1-2:5,3-130:3", {"MAX_NUM_SEQS": "128"}, "runs past MAX_NUM_SEQS=128"),
             ("1-4:3", {"SPEC": "none"}, "needs SPEC=dspark"),
             ("1-4:3", {"SPEC_CONFIG": '{"method":"dspark"}'}, "SPEC_CONFIG is set as well"),
         ):
@@ -1113,7 +1113,7 @@ class SpecTierRunShTests(unittest.TestCase):
         sys.path.insert(0, str(ROOT / "tests"))
         import run_sh_harness as h
 
-        res = h.dry_run(NUM_SPECULATIVE_TOKENS_PER_BATCH="1-2:5,3-4:3,5-8:2,9-16:1",
+        res = h.dry_run(MAX_NUM_SEQS="16", NUM_SPECULATIVE_TOKENS_PER_BATCH="1-2:5,3-4:3,5-8:2,9-16:1",
                         DSV41_GRAPH_CONCURRENCY="1-4,8,16", DSV41_DSPARK_ADAPTIVE="1")
         self.assertEqual(res["returncode"], 0, res["stdout"] + res["stderr"])
         got = {}

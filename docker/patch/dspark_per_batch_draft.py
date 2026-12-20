@@ -47,7 +47,7 @@ def enabled(env=None) -> bool:
 def captured_concurrency(lookup, capture_sizes, max_num_reqs: int) -> list[int]:
     """Batch sizes whose per-batch draft width is in the compiled capture list.
 
-    run.sh targets the priority concurrency levels (default 1-4,8,16) and emits
+    run.sh targets the priority concurrency levels (default 1-4) and emits
     s * k_s for each of them, so only those pairs get draft FULL graphs. Other
     batch sizes bucket into a larger captured descriptor with the same tier k
     or run eager; concurrency is not capped.
@@ -206,13 +206,10 @@ def install(env=None) -> str:
         full_descs = mgr._capture_descs.get(CUDAGraphMode.FULL)
         if not full_descs:
             return
-        levels = captured_concurrency(
-            lookup,
-            getattr(self.vllm_config.compilation_config, "cudagraph_capture_sizes", None),
-            self.max_num_reqs,
-        )
-        if not levels:
+        sizes = getattr(self.vllm_config.compilation_config, "cudagraph_capture_sizes", None)
+        if sizes is None:
             return
+        levels = captured_concurrency(lookup, sizes, self.max_num_reqs)
         wanted = []
         for num_active_loras in mgr.lora_capture_cases:
             for s in levels:
@@ -227,7 +224,13 @@ def install(env=None) -> str:
                     )
                 )
         wanted.sort(key=lambda d: d.num_tokens, reverse=True)
-        mgr._capture_descs[CUDAGraphMode.FULL] = wanted
+        if wanted:
+            mgr._capture_descs[CUDAGraphMode.FULL] = wanted
+        else:
+            # An explicit plan with no matching width must not restore
+            # stock FULL capture for all request slots. needs_capture()
+            # checks for mode keys, even if their descriptors are empty.
+            mgr._capture_descs.pop(CUDAGraphMode.FULL)
         # Rebuild _candidates cleanly from the filtered _capture_descs.
         mgr._candidates.clear()
         for mode in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE):

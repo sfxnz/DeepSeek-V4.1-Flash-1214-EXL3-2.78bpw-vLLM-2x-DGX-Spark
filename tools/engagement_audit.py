@@ -8,7 +8,7 @@ run.sh saves `docker logs` of the head (and the worker over ssh) after
         head=.run-state/audit-head-<ts>.log worker=.run-state/audit-worker-<ts>.log
 
 The marker strings are the LOG_ENGAGED / LOG_DISARMED constants next to each
-patch in docker/patch (read with ast, nothing is imported). A marker is
+patch in DSV41_PATCH_DIR (default docker/patch), read with ast. A marker is
 expected only when its env gate is on. Any disarm line is reported.
 --mode warn prints WARNING lines and exits 0; --mode strict exits 1.
 
@@ -160,6 +160,12 @@ GATEWAY_RANK = "gateway"
 GATEWAY_GATE = {"API_GATEWAY": "1"}
 
 
+def _patch_dir(env) -> Path:
+    """Use the launcher's mounted patch tree for markers, K coverage and module tags."""
+    selected = env.get("DSV41_PATCH_DIR")
+    return Path(selected).resolve() if selected else PATCH_DIR
+
+
 def markers(path: Path) -> dict[str, tuple[str, ...]]:
     """Module-level LOG_ENGAGED / LOG_DISARMED string (or tuple) constants."""
     out: dict[str, tuple[str, ...]] = {}
@@ -298,16 +304,17 @@ def _coverage(config: dict | None, env, patch_dir: Path):
 
 def coverage(config: dict | None, env, patch_dir: Path | None = None) -> tuple[list[str], list[tuple[str, str]]]:
     """(problems, [(label, expected marker)]) for the pack's routed-expert K."""
-    problems, expected, rmix = _coverage(config, env, patch_dir or PATCH_DIR)
+    problems, expected, rmix = _coverage(config, env, patch_dir or _patch_dir(env))
     return problems, expected + [("rmix_audit.py", marker) for marker in rmix.values()]
 
 
 def expectations(env) -> tuple[list[tuple[str, str]], list[str]]:
     """([(label, engaged marker)] expected under env, [disarm markers])."""
+    patch_dir = _patch_dir(env)
     expected: list[tuple[str, str]] = []
     disarm: list[str] = []
     for name, gate in PATCHES.items():
-        found = markers(PATCH_DIR / name)
+        found = markers(patch_dir / name)
         disarm.extend(found.get("LOG_DISARMED", ()))
         if gate is not None and all(env.get(k, "") == v for k, v in gate.items()):
             expected.extend((name, m) for m in found["LOG_ENGAGED"])
@@ -317,11 +324,11 @@ def expectations(env) -> tuple[list[tuple[str, str]], list[str]]:
     half = env.get("DSV41_MOE_RMIX_FP16_DN", "0") or "0"
     if "1" in (fixed, half):
         name = "moe_prefill_tc.py"
-        marker, = markers(PATCH_DIR / name)["LOG_ENGAGED"]
+        marker, = markers(patch_dir / name)["LOG_ENGAGED"]
         expected.append((name, f"{marker} (rmix fixed={fixed} fp16_dn={half} backend=split "))
     if env.get("DSV41_DSPARK_RESIDENT", "0") not in ("", "0"):
         name = "dspark_resident.py"
-        expected.extend((name, m) for m in markers(PATCH_DIR / name)["LOG_ENGAGED"])
+        expected.extend((name, m) for m in markers(patch_dir / name)["LOG_ENGAGED"])
     if all(env.get(k, "") == v for k, v in BREAKABLE_GATE.items()):
         expected.append(("vllm", BREAKABLE_CUDAGRAPH))
     if _tc_only(env) and env.get("VLLM_EXL3_MOE_KERNEL", "").strip().lower() == "exllamav3":
@@ -339,14 +346,15 @@ def _check_rmix_prefill(logs: dict[str, str], env) -> list[str]:
                 for rank, text in logs.items() if rank != GATEWAY_RANK and "(rmix fixed=" in text]
     if fixed not in ("0", "1") or half not in ("0", "1"):
         return ["invalid mixed-K prefill policy"]
-    marker, = markers(PATCH_DIR / "moe_prefill_tc.py")["LOG_ENGAGED"]
+    patch_dir = _patch_dir(env)
+    marker, = markers(patch_dir / "moe_prefill_tc.py")["LOG_ENGAGED"]
     policy = f"(rmix fixed={fixed} fp16_dn={half} backend=split tile="
     tile = r"[1-9][0-9]*" if fixed == "1" else "all"
     # Require the loaded extension, including a JIT hit, to match this patch tree.
-    source = constants(PATCH_DIR / "moe_prefill_tc.py", ("SOURCES", "MODULE_PREFIX"))
+    source = constants(patch_dir / "moe_prefill_tc.py", ("SOURCES", "MODULE_PREFIX"))
     digest = hashlib.sha1()
     for name in source["SOURCES"]:
-        digest.update((PATCH_DIR / name).read_bytes())
+        digest.update((patch_dir / name).read_bytes())
     module = source["MODULE_PREFIX"] + digest.hexdigest()[:12]
     pattern = re.compile(re.escape(policy) + tile + re.escape(f" module={module})"))
     required = ("head",) if env.get("NNODES") == "1" else ("head", "worker")
@@ -369,7 +377,8 @@ def _check_rmix_prefill(logs: dict[str, str], env) -> list[str]:
 def audit(logs: dict[str, str], env, pack_config: dict | None = None) -> list[str]:
     """Problems found in {rank: log text}; empty means every rank engaged."""
     expected, disarm = expectations(env)
-    problems, per_k, rmix = _coverage(pack_config, env, PATCH_DIR)
+    patch_dir = _patch_dir(env)
+    problems, per_k, rmix = _coverage(pack_config, env, patch_dir)
     problems.extend(_check_rmix_prefill(logs, env))
     mask = env.get("DSV41_DSPARK_RESIDENT", "0")
     if mask not in ("", "0"):
@@ -380,7 +389,7 @@ def audit(logs: dict[str, str], env, pack_config: dict | None = None) -> list[st
             counts = tuple(int(p, 16).bit_count() for p in parts)
             # Three TP2 MXFP4 matrices, block-32 scales, six writes per expert.
             saved = (384 - sum(counts)) * (5120 * 1152 * 3 // 32 * 17)
-            marker, = markers(PATCH_DIR / "dspark_resident.py")["LOG_ENGAGED"]
+            marker, = markers(patch_dir / "dspark_resident.py")["LOG_ENGAGED"]
             for index, rank in enumerate(("head", "worker")):
                 if rank not in logs:
                     problems.append(f"{rank}: missing log for DSpark residency")
@@ -392,7 +401,7 @@ def audit(logs: dict[str, str], env, pack_config: dict | None = None) -> list[st
                 if receipts and receipts != [required]:
                     problems.append(f"{rank}: expected one DSpark resident receipt with {required}")
     if env.get("DSV41_ASYM_EMBED") == "1":
-        marker, = markers(PATCH_DIR / "asymmetric_embedding.py")["LOG_ENGAGED"]
+        marker, = markers(patch_dir / "asymmetric_embedding.py")["LOG_ENGAGED"]
         for rank, expected_span in (
             ("head", "rank=0 rows=[0,64) bytes=655360"),
             ("worker", "rank=1 rows=[64,129280) bytes=1323171840"),

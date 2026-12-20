@@ -6,7 +6,8 @@ tokens by wall after first token. median_agg_tok_s preserves the historical
 TTFT-adjusted rate. Use median_wall_tok_s for concurrent request throughput,
 including prefill, queueing and tail latency.
 
-For C1/C4/C8/C16 with distinct prompts and natural EOS:
+Use --concurrency 1 4 with the default four scheduler slots. For the wider
+panel below, launch the server with MAX_NUM_SEQS=16 or more first.
   python3 bench_decode.py --phase prose_long --distinct --concurrency 1 4 8 16 \
     --runs 6 --max-tokens 200 --jsonl waves.jsonl
 

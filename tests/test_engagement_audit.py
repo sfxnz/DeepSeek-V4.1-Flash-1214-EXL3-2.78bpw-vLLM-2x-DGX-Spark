@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,7 @@ import engagement_audit as ea  # noqa: E402
 
 sys.path.insert(0, str(ea.PATCH_DIR))
 import dspark_per_batch_draft as tiers  # noqa: E402
+import moe_prefill_tc  # noqa: E402
 import rmix_audit  # noqa: E402
 
 DEFAULT_ENV = {
@@ -549,6 +551,27 @@ class RmixAuditTests(unittest.TestCase):
         self.assertEqual(ea.audit(logs, coop, cfg), [])
         cfg["quantization_config"]["expert_bits_per_expert"]["4"]["gu"] = [3, 2, 4]
         self.assertTrue(ea.audit(logs, env, cfg))
+
+    def test_split_receipts_match_the_staged_kernel_on_both_ranks(self) -> None:
+        cfg, dispatch = self.receipts()
+        with tempfile.TemporaryDirectory() as d:
+            staged = Path(d) / "alternate patches"
+            shutil.copytree(ea.PATCH_DIR, staged, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            source = staged / "moe_prefill_tc.cu"
+            source.write_bytes(source.read_bytes() + b"\n")
+            old, new = moe_prefill_tc.source_tag(), moe_prefill_tc.source_tag(staged)
+            self.assertNotEqual(old, new)
+            env = dict(COOP, NNODES="2", DSV41_PATCH_DIR=str(staged), DSV41_MOE_PREFILL_TC="1",
+                       DSV41_MOE_RMIX_FP16_DN="1")
+            receipt = (f"{moe_prefill_tc.LOG_ENGAGED} (rmix fixed=0 fp16_dn=1 backend=split "
+                       f"tile=all module={moe_prefill_tc.MODULE_PREFIX}{new})\n")
+            logs = dict.fromkeys(("head", "worker"), ENGAGED + dispatch + receipt)
+            self.assertEqual(ea.audit(logs, env, cfg), [])
+            for rank in logs:
+                stale = {**logs, rank: logs[rank].replace(new, old)}
+                self.assertEqual(ea.audit(stale, env, cfg), [
+                    f"{rank}: expected one mixed-K split self-check for fixed=0 fp16_dn=1"
+                ])
 
     def test_require_exact_ordered_k_tables_for_every_layer_and_rank(self) -> None:
         cfg, receipts = self.receipts()

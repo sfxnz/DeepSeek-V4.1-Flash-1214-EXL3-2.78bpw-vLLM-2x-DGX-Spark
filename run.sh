@@ -24,7 +24,7 @@ HCA="${HCA:-rocep1s0f1,roceP2p1s0f1}"
 TP="${TP:-2}"
 NNODES="${NNODES:-2}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-500000}"
-MAX_NUM_SEQS="${MAX_NUM_SEQS:-128}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-4}"
 UTIL="${UTIL:-0.75}"
 KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-fp8}"
 KV_CACHE_MEMORY="${KV_CACHE_MEMORY:-6442450944}"
@@ -559,7 +559,7 @@ if [[ ! "$DSV41_SCHED_FAIR_PREFILL" =~ ^[01]$ ]] ||
 fi
 
 # DSpark depth per batch size uses "lo-hi:k" (or "n:k") tiers joined by commas,
-# e.g. 1-2:5,3-4:3,5-8:2,9-16:1. Start at 1 with no gaps or overlaps.
+# e.g. 1-2:5,3-4:3,5-8:2,9-16:1 with MAX_NUM_SEQS=16. Start at 1 with no gaps or overlaps.
 # vLLM carries the last k through MAX_NUM_SEQS. Reserve the largest k for
 # drafting and share SPEC_CONFIG and COMPILATION_CONFIG between ranks.
 # 0 selects one k and allows SPEC=none or a custom SPEC_CONFIG.
@@ -698,11 +698,11 @@ if [[ "$API_GATEWAY" == 1 ]]; then
 fi
 
 # Cudagraph capture sizes are targeted to the priority concurrency list DSV41_GRAPH_CONCURRENCY
-# (default 1-4: C1..C4 get exact graphs; this is a capture target, not a cap). C8 and C16 are
-# served without a concurrency cap; by default they run eager. To capture exact C8/C16 graphs,
+# (default 1-4). The graph list is independent of scheduler slots. For C8/C16,
+# increase MAX_NUM_SEQS. For exact C8/C16 graphs,
 # set a per-batch tier schedule that keeps the target verify width at or below P2B_WIDE_ROWS=32
 # and extend DSV41_GRAPH_CONCURRENCY, for example
-#   NUM_SPECULATIVE_TOKENS_PER_BATCH=1-2:5,3-4:3,5-8:2,9-16:1 DSV41_GRAPH_CONCURRENCY=1-4,8,16
+#   MAX_NUM_SEQS=16 NUM_SPECULATIVE_TOKENS_PER_BATCH=1-2:5,3-4:3,5-8:2,9-16:1 DSV41_GRAPH_CONCURRENCY=1-4,8,16
 # Uniform k=5 at C8/C16 has verify widths 48/96, above P2B_WIDE_ROWS=32, so those targets must
 # not be captured with uniform drafting (the EXL3 lock-buffer fallback is illegal inside capture).
 # For each targeted s: {s*k, s*(k+1)} (the drafter's full block and the verify width; k=5 at s=1..4
@@ -711,6 +711,29 @@ fi
 # this step's batch size c and the decode batch can only shrink in between (1-2:5,3-4:3 at 4 seqs
 # gives [1,4,5,6,8,10,12,15,16,20]). Uncaptured batch sizes bucket to the next captured size
 # through vLLM's padded dispatch or run eager; concurrency is never capped.
+# If EXL3 discarded every requested draft width, the remaining sentinel
+# (one token) cannot serve those drafts. Priority capture also requires
+# a target at the same concurrency. Keep scheduler slots unchanged.
+check_draft_graph_widths() {
+  local limit="$1" s draft_k verify_k
+  [[ "$SPEC" == dspark && "$ENFORCE_EAGER" != 1 ]] || return 0
+  for s in "${graph_concs[@]}"; do
+    verify_k="${spec_tier_k[s]:-$spec_k}"
+    draft_k="$spec_k"
+    if [[ "${DSV41_DSPARK_PER_BATCH_DRAFT:-0}" == 1 ]]; then
+      draft_k="$verify_k"
+    fi
+    if ((s * draft_k <= limit)); then
+      if [[ "${DSV41_PRIORITY_GRAPHS:-0}" != 1 ]] || ((s * (verify_k + 1) <= limit)); then
+        return 0
+      fi
+    fi
+  done
+  echo "EXL3 has no compatible DSpark graph for DSV41_GRAPH_CONCURRENCY=$DSV41_GRAPH_CONCURRENCY at $limit rows. Using eager execution." >&2
+  ENFORCE_EAGER=1
+  DSV41_PRIORITY_GRAPHS=0
+}
+
 capture_list=  # Nonempty only for the graph plan generated in this invocation.
 if [[ -z "${COMPILATION_CONFIG:-}" ]]; then
   graph_conc_raw="${DSV41_GRAPH_CONCURRENCY// /}"
@@ -787,8 +810,9 @@ if [[ -z "${COMPILATION_CONFIG:-}" ]]; then
       fi
     done
     if ((${#safe_sizes[@]} != ${#capture_sizes[@]})); then
-      echo "EXL3 verify widths above 32 run eager. For C8/C16 graphs use NUM_SPECULATIVE_TOKENS_PER_BATCH=1-2:5,3-4:3,5-8:2,9-16:1." >&2
+      echo "EXL3 verify widths above 32 run eager. For C8/C16 graphs use MAX_NUM_SEQS=16 NUM_SPECULATIVE_TOKENS_PER_BATCH=1-2:5,3-4:3,5-8:2,9-16:1." >&2
       capture_sizes=("${safe_sizes[@]}")
+      check_draft_graph_widths 32
     fi
   fi
   capture_list="$(printf '%s\n' "${capture_sizes[@]}" | awk '$1 > 0' | sort -nu | paste -sd, -)"
@@ -939,6 +963,7 @@ print(("rmix" if q.get("expert_bits_per_expert") else "exl3") if q.get("quant_me
         local narrow
         narrow="$(tr ',' '\n' <<<"$capture_list" | awk '$1 <= 8' | paste -sd, -)"
         COMPILATION_CONFIG="${COMPILATION_CONFIG/"[$capture_list]"/"[$narrow]"}"
+        check_draft_graph_widths 8
       fi
       capture_list=
     fi
@@ -1616,6 +1641,7 @@ audit_engagement() {
   # K-aware: the served pack's routed-expert K must be covered by the p2b dataflow kernel.
   local pack_args=()
   [[ -n "${SNAPSHOT:-}" ]] && pack_args=(--pack-config "$SNAPSHOT/config.json")
+  envs+=("DSV41_PATCH_DIR=$PATCH_DIR")
   if ! env "${envs[@]}" python3 "$SCRIPT_DIR/tools/engagement_audit.py" --mode "$AUDIT" "${pack_args[@]}" "${logs[@]}"; then
     echo "AUDIT=strict: a patch did not engage (see above). The serve is up; ./stop.sh tears it down." >&2
     exit 1

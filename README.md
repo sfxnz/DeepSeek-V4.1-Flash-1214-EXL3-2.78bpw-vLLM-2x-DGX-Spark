@@ -106,7 +106,8 @@ Port `8000` serves the DeepSeek API via `dsv41-api-gateway` (`deepseek-recipe` 0
 - **Thinking:** Off by default. Enable per request with `"thinking": {"type": "enabled"}` (or `chat_template_kwargs`).
 - **Reasoning effort:** `minimal`/`low` = 50, `medium`/`high`/`xhigh` = 75 (default when thinking is on), `ultra`/`max` = 100.
 - **Fallback:** vLLM-only fields (`structured_outputs`, `guided_*`, `prompt_logprobs`, etc.) pass through to vLLM automatically (`x-dsv41-gateway: fallback`; set `DSV41_GATEWAY_STRICT=1` to disallow fallback).
-- **Concurrency:** `MAX_NUM_SEQS=128` (vLLM's `SchedulerConfig.DEFAULT_MAX_NUM_SEQS`; override it to shrink the per-request buffers), `MAX_MODEL_LEN=500000`, `MAX_NUM_BATCHED_TOKENS=8192` (`2048` is the override for long-prompt-heavy workloads). Targeted CUDA graphs default to `DSV41_GRAPH_CONCURRENCY=1-4`; C8 and C16 are served with no concurrency cap and run eager by default. To capture exact C8/C16 graphs, use the tiered draft schedule that keeps the verify width at or below 32 rows and set `DSV41_GRAPH_CONCURRENCY=1-4,8,16`. Other batch sizes bucket to the next captured size or run eager. Read unified memory with `free -h` (never `nvidia-smi`).
+- **Concurrency** defaults to four running requests (`MAX_NUM_SEQS=4`). Each 500,000-token window (`MAX_MODEL_LEN=500000`) includes the chat template, image positions and generated tokens. Further requests can queue. The shared KV pool has room for four such reservations in the planner. The longest recorded four-way soak used 256K per request.
+- **Prefill and graphs** use `MAX_NUM_BATCHED_TOKENS=8192` (`2048` is the override for long prompts with `DSV41_PREFILL_EMPTY_CACHE_TOKENS=0`) and `DSV41_GRAPH_CONCURRENCY=1-4`. For eight or sixteen active requests, launch with `MAX_NUM_SEQS=8` or `MAX_NUM_SEQS=16` and size the shared pool for their actual lengths. Other slot counts also work. Uncaptured shapes use a compatible bucket or run eager. See [the two-node diagnostic](docs/TP2_DIAGNOSTICS.md#launch) for tiered C8/C16 graphs. Check unified memory on both hosts with `free -h`.
 
 ### Image token accounting
 
@@ -182,6 +183,8 @@ The lazy-vision 1214 model reported about **98.66 GiB** per rank at load on the 
 |---|---:|---:|---|---|
 | **`6.00 GiB` (`6442450944`, default)** | **`2,278,965`** | **`4.56×`** | **`4.28 / 3.85 GiB`** | **PASS (4x256K soak, 0 preemptions, 0 B `spark2` swap-out)** |
 
+The four-window target is 2,000,000 total tokens. In the default 6 GiB pool on each Spark, the planner charges 30,674 pages per full request. Four reservations plus one shared null page leave 17,113 of the 139,810 pages unused. These pages stay allocated to KV. They add no memory for vision, the operating system or other sessions outside the server.
+
 The [KV capacity audit](docs/KV_CAPACITY_AUDIT.md) gives the planner inputs. With a 6 GiB pool, a 4,096-token chunk yields 2,777,314 planned tokens (+21.9%). Reducing the chunk to 2,048 raises the planner count again. Shorter chunks also change prefill speed. Neither count establishes how many long requests can complete together. FP8 KV changes the numerical representation.
 
 The [campaign history](docs/BASELINE_1214.md#campaign-variants) includes gateway, draft, vision and memory trade-offs. Several older C8 and C16 results were collected with four scheduler slots. Use `--distinct` and check observed running requests for full-concurrency comparisons.
@@ -237,7 +240,7 @@ CUDA_VISIBLE_DEVICES='' python3 -B -m unittest discover -s tests -p 'test_dspark
 
 1. Collect full-residency route counters and freeze the selection before evaluating new inputs.
 2. On both TP ranks, compare the selected packed weights and scales byte for byte against the full load. Exercise retained, mixed and all-missing routes in the M16 GEMV and M33 DeepGEMM paths.
-3. Disable instrumentation and bracket throughput, acceptance and memory tests at C1, C4, C8 and C16 with full-residency controls. Check numerical quality, long-context retrieval, tool calls, structured responses and vision before using the setting.
+3. Disable instrumentation and bracket throughput, acceptance and memory tests with full-residency controls. Use C1 and C4 on the default launch. Set `MAX_NUM_SEQS=16` on both arms for C8 and C16. Check numerical quality, long-context retrieval, tool calls, structured responses and vision before using the setting.
 
 ## Reference & Advanced Usage
 
@@ -284,7 +287,7 @@ benches/micro.sh --contexts 4096 16384 65536 --runs 2
 | Model | `sfxnz/DeepSeek-V4.1-Flash-1214-EXL3` revision `72eafca558ce82ae241ee81e9937a64e843ce26c` |
 | `--tensor-parallel-size` / `--nnodes` | 2 / 2 |
 | `--max-model-len` | 500000 |
-| `--max-num-seqs` | 128 |
+| `--max-num-seqs` | 4 |
 | `--max-num-batched-tokens` | 8192 |
 | `--kv-cache-dtype` | `fp8` |
 | `--kv-cache-memory` | 6442450944 |
@@ -293,8 +296,8 @@ benches/micro.sh --contexts 4096 16384 65536 --runs 2
 | Engram | disk (`DSV41_ENGRAM_DISK=1`) |
 | `--block-size` | 64 |
 | `--prefix-cache-retention-interval` | 4096 (sliding-window prefix-cache checkpoint every 4096 tokens; vLLM's default 0 keeps only the replay boundary) |
-| Speculative | DSpark (`SPEC=dspark`): uniform `k=5` (`NUM_SPECULATIVE_TOKENS_PER_BATCH=0`) with adaptive verify `DSV41_DSPARK_ADAPTIVE=1` (TAU 0.15) and Blackwell zero-padding MXFP4 MoE GEMV `DSV41_DSPARK_MXFP4_GEMV=1`. `DSV41_DSPARK_PER_BATCH_DRAFT=1` (default) always filters the draft FULL graphs to the captured target widths, even under uniform k, and uses per-batch draft widths when tiers are set. Set `NUM_SPECULATIVE_TOKENS_PER_BATCH=1-2:5,3-4:3` for the lower-ITL C4 prose Pareto point, or `1-2:5,3-4:3,5-8:2,9-16:1` to keep the verify width at or below 32 rows (`P2B_WIDE_ROWS`) through C16 and keep the DSpark MXFP4 GEMV at or below 32 rows; the last tier's k holds for all larger batch sizes |
-| CUDA graphs | `FULL_AND_PIECEWISE`, capture sizes {1} ∪ {s·k, s·(k+1)} for the priority concurrency list `DSV41_GRAPH_CONCURRENCY=1-4` (default 1-4) capped at `--max-num-seqs` plus optional short-prompt graph `DSV41_SHORT_PROMPT_GRAPH_SIZE=0`: at uniform k=5 the default capture list is `[1,5,6,10,12,15,18,20,24]` (target FULL decode sizes `{6,12,18,24}`, routing `T >= 25` to eager `moe_prefill_tc_fp8`), and C8/C16 run eager. To capture exact C8/C16 graphs, set the tiered schedule above and `DSV41_GRAPH_CONCURRENCY=1-4,8,16`; uniform k=5 at C8/C16 has verify widths 48/96, above `P2B_WIDE_ROWS=32`, and is not a valid capture target (the EXL3 lock-buffer fallback is illegal inside capture). With per-batch tiers the capture sizes also add s·(k_c+1) for every tier k_c that can apply at c >= s. Uncaptured sizes bucket to the next captured size or run eager without capping concurrency (`ENFORCE_EAGER=0`, `DSV41_ALLOW_CUDA_GRAPHS=1`) |
+| Speculative | DSpark (`SPEC=dspark`): uniform `k=5` (`NUM_SPECULATIVE_TOKENS_PER_BATCH=0`) with adaptive verify `DSV41_DSPARK_ADAPTIVE=1` (TAU 0.15) and Blackwell zero-padding MXFP4 MoE GEMV `DSV41_DSPARK_MXFP4_GEMV=1`. `DSV41_DSPARK_PER_BATCH_DRAFT=1` (default) always filters the draft FULL graphs to the captured target widths, even under uniform k, and uses per-batch draft widths when tiers are set. Set `NUM_SPECULATIVE_TOKENS_PER_BATCH=1-2:5,3-4:3` for the lower-ITL C4 prose Pareto point, or set `MAX_NUM_SEQS=16` with `NUM_SPECULATIVE_TOKENS_PER_BATCH=1-2:5,3-4:3,5-8:2,9-16:1` to keep the verify width at or below 32 rows (`P2B_WIDE_ROWS`) through C16 and keep the DSpark MXFP4 GEMV at or below 32 rows. The last tier's k holds for all larger batch sizes |
+| CUDA graphs | `FULL_AND_PIECEWISE`, capture sizes {1} ∪ {s·k, s·(k+1)} for the priority concurrency list `DSV41_GRAPH_CONCURRENCY=1-4` (default 1-4) capped at `--max-num-seqs` plus optional short-prompt graph `DSV41_SHORT_PROMPT_GRAPH_SIZE=0`: at uniform k=5 the default capture list is `[1,5,6,10,12,15,18,20,24]` (target FULL decode sizes `{6,12,18,24}`, routing `T >= 25` to eager `moe_prefill_tc_fp8`). To serve C8/C16, increase `MAX_NUM_SEQS`. For exact C8/C16 graphs, set the tiered schedule above and `DSV41_GRAPH_CONCURRENCY=1-4,8,16`. Uniform k=5 at C8/C16 has verify widths 48/96, above `P2B_WIDE_ROWS=32`, and is not a valid capture target (the EXL3 lock-buffer fallback is illegal inside capture). With per-batch tiers the capture sizes also add s·(k_c+1) for every tier k_c that can apply at c >= s. Uncaptured sizes use the next compatible bucket or run eager. Generated plans with no eligible draft width run eager (`ENFORCE_EAGER=0`, `DSV41_ALLOW_CUDA_GRAPHS=1`) |
 | Engram prefetch / census / gather | `DSV41_ENGRAM_PREFETCH=1` `DSV41_ENGRAM_CENSUS=1` `DSV41_ENGRAM_GATHER_V2=1` |
 | Engram prefill read-ahead | `DSV41_ENGRAM_WILLNEED=1` (gv2 calls with >= 512 rows fadvise their pages before the preadv loop) `DSV41_ENGRAM_PREFILL_AHEAD=1` (the next chunk's rows are read on 8 threads while the current chunk computes, and used only where they match the GPU's hash ids; `DSV41_ENGRAM_ASYNC_CHUNK0=1` default overlaps uncovered chunk-0 Table 0 with Layer 0 and Table 1 with Layers 0..13) `DSV41_ENGRAM_PREFILL_DIRECT=1` (512B O_DIRECT + Linux AIO QD=64 + in-block dedup for cold prefill rows, leaving page cache untouched; `0` restores buffered RWF_NOWAIT+DONTNEED) |
 | lm_head | BF16 default (`DSV41_LMHEAD_MXFP8=1`), or online-quantized MXFP8 when `DSV41_LMHEAD_MXFP8=1` on source BF16 `head.weight` |
@@ -325,7 +328,7 @@ benches/micro.sh --contexts 4096 16384 65536 --runs 2
 | API gateway | on (`API_GATEWAY=1`): `dsv41-api-gateway` on the head (no GPU, `--memory 3g`, `--restart on-failure:3`) serves the DeepSeek API (deepseek-recipe 0.2.0: Chat Completions, Anthropic Messages, Responses) on port 8000, in front of vLLM on `127.0.0.1:8001` (`VLLM_ENABLE_SCALE_OUT_ENDPOINTS=1` and `--max-logprobs 21` on both ranks); a request the API rejects or one with a vLLM-only field goes to vLLM unchanged (`x-dsv41-gateway: fallback`); `API_GATEWAY=0` serves vLLM on `0.0.0.0:8000` without either |
 | Gateway options | `DSV41_GATEWAY_STRICT=0` (1: the API's error instead of the vLLM fallback) `DSV41_GATEWAY_BLOCK_PRIVATE_URLS=0` (1: refuse image URLs that resolve to loopback, private, link-local, multicast or reserved addresses, redirects included) |
 | deepseek-recipe wheel | the PyPI wheel pinned by URL and sha256 in recipe.yaml (`GATEWAY_WHEEL_URL`, `GATEWAY_WHEEL_SHA256`), fetched on the head at the first gateway boot (never with `SKIP_DOWNLOAD=1`; a wheel already in `~/.cache/dsv41-gateway/` is used) and sha256-checked before it is unpacked there |
-| Post-ready | engagement audit of both ranks' logs and the gateway's (`AUDIT=warn`; `strict` fails the boot, `off` skips), then greedy, t=0.7, ~3k/~1k/~300-token nonce prefill and small-image warmup requests through port 8000 (`WARMUP=1`) |
+| Post-ready | engagement audit of both ranks' logs and the gateway's (`AUDIT=warn`; `strict` exits with an error and leaves the servers running until `./stop.sh`, `off` skips), then greedy, t=0.7, ~3k/~1k/~300-token nonce prefill and small-image warmup requests through port 8000 (`WARMUP=1`) |
 | API | `http://<head>:8000/v1` |
 | Container | `dsv41-flash-exl3` (vLLM, both nodes), `dsv41-api-gateway` (API gateway, head) |
 | Master port | 29524 |

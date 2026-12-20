@@ -291,6 +291,37 @@ class EnvForwardingTests(unittest.TestCase):
                     if "COMPILATION_CONFIG" in opts:
                         self.assertEqual(config, custom)
 
+    def test_generated_exl3_plan_can_fall_back_without_losing_scheduler_slots(self) -> None:
+        container_env, dry_run, image_and_args = _harness()
+        tiers = "1-2:5,3-4:3,5-8:2,9-16:1"
+        for levels, wide, priority, schedule, expected in (
+            ("8,16", "1", "1", "0", None),
+            ("8,16", "1", "0", "0", None),
+            ("4,8,16", "0", "1", "0", None),
+            ("4,8,16", "0", "0", "0", None),
+            ("6", "1", "1", "0", None),
+            ("6", "1", "0", "0", [1, 30]),
+            ("1,4,8", "0", "1", "0", [1, 5, 6]),
+            ("8,16", "1", "1", tiers, [1, 16, 24, 32]),
+        ):
+            with self.subTest(levels=levels, wide=wide, priority=priority, schedule=schedule):
+                result = dry_run(**self._per_expert_snapshot(), MAX_NUM_SEQS="16",
+                                 DSV41_P2B_WIDE=wide, DSV41_GRAPH_CONCURRENCY=levels,
+                                 DSV41_PRIORITY_GRAPHS=priority, NUM_SPECULATIVE_TOKENS_PER_BATCH=schedule)
+                self.assertEqual(result["returncode"], 0, result["stderr"])
+                for rank in ("head", "worker"):
+                    _, args = image_and_args(result[rank])
+                    self.assertEqual(args[args.index("--max-num-seqs") + 1], "16")
+                    self.assertEqual(container_env(result[rank])["DSV41_PRIORITY_GRAPHS"],
+                                     "0" if expected is None else priority)
+                    if expected is None:
+                        self.assertIn("--enforce-eager", args)
+                        self.assertNotIn("--compilation-config", args)
+                    else:
+                        self.assertNotIn("--enforce-eager", args)
+                        config = args[args.index("--compilation-config") + 1]
+                        self.assertEqual(json.loads(config)["cudagraph_capture_sizes"], expected)
+
     def test_mixed_k_order_and_precision_on_each_rank(self) -> None:
         container_env, dry_run, _ = _harness()
         for fixed, dn in (("1", "0"), ("0", "1"), ("1", "1")):
@@ -1711,7 +1742,7 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertEqual(_recipe()["serve"]["env"]["NUM_SPECULATIVE_TOKENS_PER_BATCH"], "0")
         self.assertIn("spec_tokens=5", proc.stdout)
         self.assertIn('"cudagraph_capture_sizes":[1,5,6,10,12,15,18,20,24]', proc.stdout)
-        self.assertIn("seqs=128", proc.stdout)  # vLLM's SchedulerConfig.DEFAULT_MAX_NUM_SEQS
+        self.assertIn("seqs=4", proc.stdout)
         self.assertIn("eager=0", proc.stdout)
         self.assertIn("lm_only=0", proc.stdout)
         self.assertNotIn("--language-model-only", proc.stdout)
@@ -1829,14 +1860,14 @@ class RecipeOpsTests(unittest.TestCase):
         # Lead strategy: 1-2:5,3-4:3,5-8:2,9-16:1 with per-batch draft. Verify widths are
         # 6,16,24,32 at C1,C4,C8,C16 (all <= P2B_WIDE_ROWS=32); the tail above 16 carries k=1.
         tiers = "1-2:5,3-4:3,5-8:2,9-16:1"
-        proc = _run_sh(NUM_SPECULATIVE_TOKENS_PER_BATCH=tiers, DSV41_DSPARK_PER_BATCH_DRAFT="1",
+        proc = _run_sh(MAX_NUM_SEQS="128", NUM_SPECULATIVE_TOKENS_PER_BATCH=tiers, DSV41_DSPARK_PER_BATCH_DRAFT="1",
                        DSV41_GRAPH_CONCURRENCY="1-4,8,16")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("seqs=128", proc.stdout)
         self.assertIn('"cudagraph_capture_sizes":[1,2,3,4,5,6,8,9,10,12,16,24,32]', proc.stdout)
         self.assertIn('"num_speculative_tokens_per_batch_size":[[1,2,5],[3,4,3],[5,8,2],[9,16,1]]',
                       proc.stdout)
-        proc = _run_sh(NUM_SPECULATIVE_TOKENS_PER_BATCH=tiers, DSV41_DSPARK_PER_BATCH_DRAFT="1",
+        proc = _run_sh(MAX_NUM_SEQS="128", NUM_SPECULATIVE_TOKENS_PER_BATCH=tiers, DSV41_DSPARK_PER_BATCH_DRAFT="1",
                        DSV41_GRAPH_CONCURRENCY="1,4,8,16")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn('"cudagraph_capture_sizes":[1,2,3,4,5,6,8,12,16,24,32]', proc.stdout)
@@ -2037,7 +2068,7 @@ class RecipeOpsTests(unittest.TestCase):
     def test_concurrency_defaults(self) -> None:
         """Keep scheduler slots distinct from residency and graph targets."""
         env = _recipe()["serve"]["env"]
-        self.assertEqual(env["MAX_NUM_SEQS"], "128")
+        self.assertEqual(env["MAX_NUM_SEQS"], "4")
         self.assertEqual(env["DSV41_GRAPH_CONCURRENCY"], "1-4")
         self.assertEqual(env["MAX_MODEL_LEN"], "500000")
         self.assertEqual(env["MAX_NUM_BATCHED_TOKENS"], "8192")
@@ -2048,9 +2079,24 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertEqual(env["MM_PROCESSOR_CACHE_GB"], "0.25")
         self.assertEqual(env["PREFIX_CACHE_RETENTION_INTERVAL"], "4096")
         self.assertEqual(int(env["PREFIX_CACHE_RETENTION_INTERVAL"]) % 128, 0)  # scheduler block 128
-        self.assertEqual(_defaults_row("`--max-num-seqs`"), "| `--max-num-seqs` | 128 |")
+        self.assertEqual(_defaults_row("`--max-num-seqs`"), "| `--max-num-seqs` | 4 |")
         self.assertEqual(_defaults_row("`--max-model-len`"), "| `--max-model-len` | 500000 |")
         self.assertIn("DSV41_KV_PACKED_GROUPS=1", _defaults_row("KV cache groups"))
+
+    def test_four_long_windows_and_explicit_wider_scheduler_on_both_ranks(self) -> None:
+        container_env, dry_run, image_and_args = _harness()
+        for slots in (None, 8, 16, 128):
+            with self.subTest(slots=slots):
+                result = dry_run(**({} if slots is None else {"MAX_NUM_SEQS": str(slots)}))
+                self.assertEqual(result["returncode"], 0, result["stderr"])
+                for rank in ("head", "worker"):
+                    _, args = image_and_args(result[rank])
+                    for flag, value in (("--max-num-seqs", slots or 4), ("--max-model-len", 500000),
+                                        ("--max-num-batched-tokens", 8192), ("--kv-cache-memory", 6 << 30)):
+                        self.assertEqual(args[args.index(flag) + 1], str(value))
+                    env = container_env(result[rank])
+                    self.assertEqual(env["DSV41_ENGRAM_RMAX"], str(slots or 4))
+                    self.assertEqual(env["DSV41_ENGRAM_PREFETCH_CAP"], str((slots or 4) * 6))
 
     def test_mm_cache_and_prefix_retention_flags_reach_both_ranks(self) -> None:
         container_env, dry_run, image_and_args = _harness()

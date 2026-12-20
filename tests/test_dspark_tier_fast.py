@@ -78,11 +78,11 @@ class TierFastTests(unittest.TestCase):
 
         modules = {
             "torch": SimpleNamespace(arange=lambda n, **_: np.arange(n), int64=np.int64),
-            "vllm.config.compilation": SimpleNamespace(CUDAGraphMode=SimpleNamespace(NONE=None)),
+            "vllm.config.compilation": SimpleNamespace(CUDAGraphMode=SimpleNamespace(NONE=None, FULL="full", PIECEWISE="piece")),
             "vllm.v1.spec_decode.dynamic.utils": SimpleNamespace(
                 build_dynamic_sd_schedule_lookup=lambda *a, **k: [0, 5, 5, 3, 3] + [2] * 4 + [1] * 8,
             ),
-            "vllm.v1.worker.gpu.cudagraph_utils": SimpleNamespace(BatchExecutionDescriptor=object),
+            "vllm.v1.worker.gpu.cudagraph_utils": SimpleNamespace(BatchExecutionDescriptor=SimpleNamespace),
             "vllm.v1.worker.gpu.model_runner": SimpleNamespace(GPUModelRunner=Runner),
             "vllm.v1.worker.gpu.spec_decode.dspark.speculator": SimpleNamespace(DSparkSpeculator=Spec),
             "vllm.v1.worker.gpu.spec_decode.dflash.speculator": SimpleNamespace(DFlashSpeculator=object),
@@ -96,6 +96,34 @@ class TierFastTests(unittest.TestCase):
         tiers.install(env)
         self.runner.speculator = Spec()
         return self.runner.speculator
+
+    def test_disjoint_explicit_plan_removes_stock_draft_descriptors_and_dispatch(self):
+        spec = self.install(dynamic=False)
+        stale = SimpleNamespace(num_tokens=80, num_active_loras=0)
+        piece = SimpleNamespace(num_tokens=2, num_active_loras=0)
+        for sizes in (None, [], [1, 4], [1, 5, 20]):
+            for mixed in (False, True):
+                with self.subTest(sizes=sizes, mixed=mixed):
+                    spec.vllm_config.compilation_config = SimpleNamespace(cudagraph_capture_sizes=sizes)
+                    descs = {"full": [stale]}
+                    if mixed:
+                        descs["piece"] = [piece]
+                    mgr = spec.query_cudagraph_manager = SimpleNamespace(
+                        _capture_descs=descs, _candidates={(80, 0): [stale]},
+                        lora_capture_cases=[0], needs_capture=lambda: bool(descs),
+                    )
+                    spec.init_cudagraph_manager("full")
+                    if sizes is None:
+                        self.assertEqual(mgr._candidates, {(80, 0): [stale]})
+                        continue
+                    self.assertNotIn((80, 0), mgr._candidates)
+                    if sizes == [1, 5, 20]:
+                        self.assertEqual([d.num_reqs for d in descs["full"]], [4, 1])
+                        self.assertEqual(mgr._candidates[(6, 0)][0].num_tokens, 20)
+                    else:
+                        self.assertNotIn("full", descs)
+                        self.assertEqual(mgr.needs_capture(), mixed)
+                        self.assertEqual(mgr._candidates, {(i, 0): [piece] for i in range(3)} if mixed else {})
 
     def test_sync_tiers_publish_only_current_drafts(self):
         class SamplerTensor(_Buffer):
