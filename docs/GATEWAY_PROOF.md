@@ -1,21 +1,38 @@
-# Reproduce the 1214 gateway and vision checks
+# Reproduce the 1214 gateway, vision and tool checks
 
 Use Python 3.10 or newer from this checkout on the head node. The runner uses the standard library. Without `--live`, it prints the plan, sends no requests and reports `"ok": null`.
 
 ```bash
 python3 tests/gateway_proof.py
 python3 tests/gateway_proof.py --suite vision
+python3 tests/gateway_proof.py --suite tools
 python3 tests/test_gateway_proof.py
+python3 tests/test_gateway_proof_tools.py
 ```
 
 | Suite | Checks | Chat requests on success | Coverage |
 |---|---:|---:|---|
 | `gateway` | 71 | 73 | 8 chat and service checks, 32 tool cases, 6 multi-turn flows, 2 streamed tool round trips, 2 stream parity checks, 3 retrieval depths and 18 image cases |
 | `vision` | 37 | 33 | 7 chat and service checks, the same 18 image cases, 8 fresh or cached image pairs and 4 pairs with one textured image |
+| `tools` | 11 | 9 | Parallel call IDs, result order, nested arguments, strict JSON Schema and reasoning in a follow-up. Six additional render requests use the gateway. |
 
 ## Live run
 
-Use a freshly started, isolated test server with the 1214 model, gateway, lazy vision on both ranks and prefix caching. Use the [launch instructions](../README.md#quick-start) and check available memory and swap-out on both hosts throughout the run. The gateway suite needs room for a 32,768-token context. Run the gateway suite first if sharing one launch. Do not run another client or benchmark concurrently. The runner does not launch, reconfigure or stop services.
+Use a freshly started, isolated test server with the 1214 model and gateway. The gateway and vision suites also use lazy vision on both ranks and prefix caching. Use the [launch instructions](../README.md#quick-start) and check available memory and swap-out on both hosts throughout the run. The gateway suite needs room for a 32,768-token context. Run the gateway suite first if sharing one launch. Do not run another client or benchmark concurrently. The runner does not launch, reconfigure or stop services.
+
+### Parallel tools and structured output
+
+Run the optional tool suite independently. It needs no image log. Omit the `flock` prefix if the outer runner already holds the lab lock.
+
+```bash
+flock /tmp/inference-hillclimb.lock python3 tests/gateway_proof.py --live --suite tools
+```
+
+The model requests two lookups of different keys in one turn. The runner uses the returned IDs to supply synthetic ticket numbers. It sends the results in call order, then in reverse order. Both histories must render to identical prompts and token IDs. Exchanging the ticket values must change both. Three concurrent follow-ups reuse the same call IDs across these histories and must return the correct ticket pairs. Each reported prompt length must match its render. The thinking turn repeats the render checks with the original reasoning and streams the answer to reversed results.
+
+A separate concurrent wave checks streamed and full calls with a literal nested `arguments` field, Unicode, escaped characters and a boolean. A streamed strict JSON Schema reply must match both the nested types and the requested values. This suite covers the Chat Completions gateway. It sends no requests to Messages or Responses. The report excludes prompts, call IDs and generated text.
+
+### Gateway and vision
 
 In one terminal, follow the head model container from startup. This records only the vision markers, including those emitted before the command starts. Wait for the causal layout line to reach the log before testing. Keep the follower running during both suites.
 
@@ -38,11 +55,11 @@ flock /tmp/inference-hillclimb.lock python3 tests/gateway_proof.py \
 
 After testing, stop the log follower with Ctrl+C in the first terminal. Use `./stop.sh` to drain and stop the server when finished. To repeat the gateway suite, begin with a fresh launch and log. Previously cached images can otherwise leave no new encoder evidence.
 
-Generation uses the gateway on `127.0.0.1:8000`. Only metrics and token counts use the engine on `127.0.0.1:8001`. Adjust `--gateway-port`, `--engine-port` or `--model` for a renamed deployment. Neither proxy settings nor HTTP redirects can move traffic off loopback. The test tools return synthetic data and never execute a requested function externally.
+Generation uses the gateway on `127.0.0.1:8000`. Rendering also uses the gateway. Only metrics and token counts use the engine on `127.0.0.1:8001`. Adjust `--gateway-port`, `--engine-port` or `--model` for a renamed deployment. Neither proxy settings nor HTTP redirects can move traffic off loopback. The test tools return synthetic data and never execute a requested function externally.
 
 ## Interpret the report
 
-A live pass requires exit 0, `"complete": true` and `"ok": true`. Exit 1 means a failed or incomplete run. Exit 2 means invalid CLI arguments. The JSON lists each check and includes the failing stage if collection stopped. Missing log markers, a stale log with no new encoder activity, gateway fallback, invalid usage, truncated output and incomplete inventories all prevent a pass.
+A live pass requires exit 0, `"complete": true` and `"ok": true`. Exit 1 means a failed or incomplete run. Exit 2 means invalid CLI arguments. The JSON lists each check and includes the failing stage if collection stopped. Gateway fallback, invalid usage, changed streamed call IDs, truncated output and incomplete inventories all prevent a pass. Image suites additionally require fresh encoder activity and the expected log markers.
 
 The retrieval tests use the existing seeded filler at 10%, 50% and 90% depth. They require the code alone after trimming whitespace, a natural stop and a measured prompt length from 31,723 through 32,768 tokens. The random archive header changes per run. The thinking-enabled tool turn is sampled and can vary.
 

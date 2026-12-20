@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Reproduce the 71-check gateway or 37-check vision suite on an isolated local 1214 serve.
+"""Run gateway, image or parallel tool checks on an isolated local 1214 serve.
 
 The default is a plan with no requests. See docs/GATEWAY_PROOF.md for log capture.
 """
@@ -15,10 +15,12 @@ from pathlib import Path
 import re
 import secrets
 import sys
+import threading
 import time
 
 import api_eval as api
 import gateway_proof_images as images
+import gateway_proof_tools as tools
 import quality_eval as q
 import vision_order as order
 
@@ -28,8 +30,9 @@ COMMON = dict(chat=4, vision=1, order=5, mixed=4, cards=8)
 SUITES = {
     "gateway": dict(COMMON, gateway=4, tools=32, toolflow=6, stream_tools=2, stream_parity=2, needle=3),
     "vision": dict(COMMON, gateway=3, byte_control=8, first_slot=4),
+    "tools": dict(parallel=5, packet=2, schema=1, thinking=3),
 }
-CHAT_REQUESTS = {"gateway": 73, "vision": 33}
+CHAT_REQUESTS = {"gateway": 73, "vision": 33, "tools": 9}
 NEEDLE_LENGTH = 32768
 
 
@@ -59,7 +62,10 @@ def _finite(text):
 
 
 def decode(raw):
-    return json.loads(raw, object_pairs_hook=_unique, parse_constant=_invalid_number, parse_float=_finite)
+    value = json.loads(raw, object_pairs_hook=_unique, parse_constant=_invalid_number, parse_float=_finite)
+    # Python also accepts unpaired UTF-16 surrogate escapes in JSON strings.
+    json.dumps(value, ensure_ascii=False).encode("utf-8")
+    return value
 
 
 def checked_reply(raw, streaming, thinking, include_usage):
@@ -68,22 +74,33 @@ def checked_reply(raw, streaming, thinking, include_usage):
         events = reply["events"] = api.parse_sse(raw)
         require([i for i, (_, data) in enumerate(events) if data == "[DONE]"] == [len(events) - 1],
                 "missing or misplaced stream terminator")
-        seen = set()
-        for _, data in events[:-1]:
+        slots = {}
+        for event, data in events[:-1]:
             chunk = decode(data)
-            require(chunk.get("id") and len(chunk["choices"]) == 1, "invalid stream choices")
+            require(event != "error" and "error" not in chunk and isinstance(chunk.get("id"), str)
+                    and chunk["id"] and len(chunk["choices"]) == 1, "invalid stream choices")
             choice = chunk["choices"][0]
-            require(choice["index"] == 0, "unexpected choice index")
+            require("reasoning" not in choice["delta"], "unexpected reasoning field")
+            require(type(choice["index"]) is int and choice["index"] == 0, "unexpected choice index")
             for call in choice["delta"].get("tool_calls") or []:
                 index = call["index"]
-                require(type(index) is int and 0 <= index <= len(seen), "invalid stream tool index")
-                seen.add(index)
+                require(type(index) is int and 0 <= index <= len(slots), "invalid stream tool index")
+                # A later fragment must never replace a call's original ID or type.
+                slot = slots.setdefault(index, {})
+                for key in ("id", "type"):
+                    value = call.get(key)
+                    if value is not None:
+                        require(isinstance(value, str) and value and slot.setdefault(key, value) == value,
+                                "stream tool identity changed")
         msg, finish, usage, problems = api.assemble_stream(events, include_usage=include_usage)
         problems += api.message_violations(msg, finish, thinking)
         problems += api.usage_violations(usage, thinking, msg.get("reasoning_content"))
     else:
         body = reply["body"] = decode(raw)
-        require(len(body["choices"]) == 1 and body["choices"][0]["index"] == 0, "expected one response choice")
+        require("error" not in body and body.get("object") == "chat.completion"
+                and isinstance(body.get("id"), str) and body["id"], "invalid completion")
+        require(len(body["choices"]) == 1 and type(body["choices"][0]["index"]) is int
+                and body["choices"][0]["index"] == 0, "expected one response choice")
         msg, finish, usage = api.choice_of(reply)
         problems = api.chat_violations(reply, thinking=thinking)
     require(not problems and msg.get("role") == "assistant" and finish in ("stop", "tool_calls"),
@@ -91,8 +108,14 @@ def checked_reply(raw, streaming, thinking, include_usage):
     for key in ("prompt_tokens", "completion_tokens", "total_tokens",
                 "prompt_cache_hit_tokens", "prompt_cache_miss_tokens"):
         require(type(usage[key]) is int and usage[key] >= 0, "invalid usage counts")
+    require(usage["completion_tokens"] > 0, "empty completion")
+    if thinking:
+        tokens = usage["completion_tokens_details"]["reasoning_tokens"]
+        require(type(tokens) is int and 0 <= tokens <= usage["completion_tokens"], "invalid reasoning count")
     for call in msg.get("tool_calls") or []:
-        require(isinstance(decode(call["function"]["arguments"]), dict), "invalid tool arguments")
+        require(api.CALL_ID.fullmatch(call["id"]), "invalid tool call ID")
+        args = call["function"]["arguments"]
+        require(isinstance(args, str) and isinstance(decode(args), dict), "invalid tool arguments")
     return reply
 
 
@@ -102,7 +125,8 @@ class Client(q.Client):
     def __init__(self, args):
         self.gateway, self.engine = args.gateway_port, args.engine_port
         self.model, self.timeout = args.model, args.timeout
-        self.chats = 0
+        self.chats = self.renders = 0
+        self._counts = threading.Lock()
 
     def request(self, port, path, body=None, timeout=None):
         conn = HTTPConnection("127.0.0.1", port, timeout=timeout or self.timeout)
@@ -122,9 +146,13 @@ class Client(q.Client):
     def api_request(self, path, body, *, timeout=None, drop_ok=False):
         require(path in (CHAT, "/dsv41/render/chat") and not drop_ok, "unexpected API request")
         raw = self.request(self.gateway, path, {**body, "model": self.model}, timeout)
+        with self._counts:
+            if path == CHAT:
+                self.chats += 1
+            else:
+                self.renders += 1
         if path != CHAT:
             return {"status": 200, "body": decode(raw)}
-        self.chats += 1
         reply = checked_reply(raw, bool(body.get("stream")), body.get("thinking") == api.THINK_LOW["thinking"],
                               bool(body.get("stream_options", {}).get("include_usage")))
         if not body.get("stream") and not body.get("tools"):
@@ -284,14 +312,20 @@ class Proof:
 
     def execute(self):
         c = self.client
-        log = HeadLog(self.args.head_log)
+        tool_suite = self.args.suite == "tools"
+        if not tool_suite:
+            log = HeadLog(self.args.head_log)
         self.stage = "chat/model"
         models = decode(c.request(c.gateway, "/v1/models"))
         require(any(x["id"] == c.model for x in models["data"]), "served model not found")
-        self.record(self.stage, True)
+        if not tool_suite:
+            self.record(self.stage, True)
         # Require isolation before the first generation as well as after the last.
         self.stage = "gateway/initial_idle"
         require(c.idle(), "engine busy")
+        if tool_suite:
+            tools.run(self, decode, require)
+            return
         self.record(self.stage, True)
         for label, example in (("math", api.SMOKE), ("product", api.PRODUCT)):
             self.stage = "chat/" + label
@@ -330,6 +364,8 @@ class Proof:
             counts = Counter(name.split("/")[0] for name in self.checks)
             require(counts == SUITES[suite], "unexpected check inventory")
             require(self.client.chats == CHAT_REQUESTS[suite], "incomplete chat request count")
+            if suite == "tools":
+                require(self.client.renders == 6, "incomplete render request count")
             result["complete"] = True
         except Exception as exc:
             result["error"] = str(exc) if isinstance(exc, Failed) else type(exc).__name__
@@ -337,6 +373,8 @@ class Proof:
         failed = [key for key, value in self.checks.items() if not value["ok"]]
         result.update(ok=result["complete"] and not failed, failed=failed, passed=len(self.checks) - len(failed),
                       chat_requests=self.client.chats)
+        if suite == "tools":
+            result["render_requests"] = self.client.renders
         return result
 
 
@@ -353,7 +391,7 @@ def main(argv=None):
     if not (0 < args.gateway_port < 65536 and 0 < args.engine_port < 65536
             and args.engine_port != args.gateway_port and args.timeout > 0 and args.model.strip()):
         parser.error("use distinct valid TCP ports, a positive timeout and a nonempty model ID")
-    if args.live and not args.head_log:
+    if args.live and args.suite != "tools" and not args.head_log:
         parser.error("--live requires --head-log")
     if not args.live:
         sections = SUITES[args.suite]
