@@ -261,37 +261,58 @@ class DataflowWiringTests(unittest.TestCase):
         self.assertFalse(e15.exists() and "FROM dsv41-flash-exl3-sm121:canonical-e14\n" not in e15.read_text())
 
     def test_full_chain_in_sync_with_e14_e15_and_e16(self) -> None:
-        """docker/Dockerfile (from scratch) applies the same p2b stages in the same order, with the
-        same import checks and label, as docker/Dockerfile.e16 (rows, layered on e15-kbits); e16 is
-        docker/Dockerfile.e15's chain (kbits, layered on canonical-e14) plus rows, and e15 is
-        docker/Dockerfile.e14's chain (layered on canonical-e13) plus kbits."""
+        """Both e23 builds extend the e16 stage order and preserve all plugin checks."""
         full = (ROOT / "docker/Dockerfile").read_text()
         e14 = (ROOT / "docker/Dockerfile.e14").read_text()
         e15 = (ROOT / "docker/Dockerfile.e15").read_text()
         e16 = (ROOT / "docker/Dockerfile.e16").read_text()
-        stages = [re.findall(r"(widen_p2b_\w+)\.py /opt/vllm-exl3", df) for df in (full, e14, e15, e16)]
-        self.assertEqual(stages[0], stages[3])
-        self.assertEqual(stages[1], [f"widen_p2b_{n}" for n in CHAIN + ("coop", "dataflow")])
-        self.assertEqual(stages[2], stages[1] + ["widen_p2b_kbits"])
-        self.assertEqual(stages[3], stages[2] + ["widen_p2b_rows"])
-        labels = [re.search(r'LABEL dsv41.recipe.patches="([^"]+)"', df).group(1).split(",") for df in (full, e14, e15, e16)]
-        # docker/Dockerfile (e22-perf7) supersedes e16's rows->rows32 and moe_prefill_tc->moe_prefill_tc_fp8 and adds later stages.
         e22 = (ROOT / "docker/Dockerfile.e22").read_text()
-        e22_label = re.search(r'LABEL dsv41.recipe.patches="([^"]+)"', e22).group(1).split(",")
-        self.assertEqual(labels[0], e22_label)
-        self.assertEqual(labels[0][:9], labels[3][:9])
-        self.assertEqual(labels[0][9], "rows32")
-        self.assertEqual([x for x in labels[2] if x != "kbits"], labels[1])
-        self.assertEqual(labels[2][labels[2].index("dataflow") + 1], "kbits")
-        checks = [re.search(r'python3 -c "(import torch, vllm_exl3, vllm_exl3_c;.*)"', df).group(1) for df in (full, e16)]
-        self.assertEqual(checks[0], checks[1].replace("P2B_WIDE_ROWS == 24", "P2B_WIDE_ROWS == 32").replace("vllm_exl3 rows cuda ok", "vllm_exl3 rows32 cuda ok"))
+        e23 = (ROOT / "docker/Dockerfile.e23").read_text()
+
+        def stages(df):
+            return re.findall(r"python3 /opt/dsv41-patch/widen_p2b_(\w+)\.py /opt/vllm-exl3", df)
+
+        def labels(df):
+            return re.search(r'LABEL dsv41\.recipe\.patches="([^"]+)"', df).group(1).split(",")
+
+        def smoke(df):
+            return re.search(r'python3 -c "(import torch, vllm_exl3, vllm_exl3_c;.*?)"', df).group(1)
+
+        self.assertEqual(stages(e14), list(CHAIN) + ["coop", "dataflow"])
+        self.assertEqual(stages(e15), stages(e14) + ["kbits"])
+        self.assertEqual(stages(e16), stages(e15) + ["rows"])
+        self.assertEqual(stages(e23), stages(e16) + ["rmix"])
+        self.assertEqual(stages(full), stages(e23))
+
+        self.assertEqual([x for x in labels(e15) if x != "kbits"], labels(e14))
+        self.assertEqual(labels(e15)[labels(e15).index("dataflow") + 1], "kbits")
+        self.assertEqual(labels(full)[:9], labels(e16)[:9])
+        self.assertEqual(labels(full)[9], "rows32")
+        # The layered label references its parent, the full label expands that parent.
+        self.assertIn("FROM dsv41-flash-exl3-sm121:e22-perf7\n", e23)
+        # Match the full build, which checks the raw plugin before installing runtime hooks.
+        self.assertIn('DSV41_SKIP_SITECUSTOMIZE=1 python3 -c "' + smoke(e23), e23)
+        self.assertEqual(labels(e23)[0], "e22_perf7")
+        self.assertEqual(labels(e23)[1:3], ["per_expert_rmix_k", "moe_prefill_3bucket"])
+        self.assertEqual(labels(full), labels(e22) + labels(e23)[1:])
+
+        expected = (smoke(e16)
+                    .replace("P2B_WIDE_ROWS == 24", "P2B_WIDE_ROWS == 32")
+                    .replace("assert hasattr(vllm_exl3_c, 'p2b_fused_moe');",
+                             "assert hasattr(vllm_exl3_c, 'p2b_fused_moe'); "
+                             "assert hasattr(vllm_exl3_c, 'p2b_fused_moe_rmix');")
+                    .replace("vllm_exl3 rows cuda ok", "vllm_exl3 rows32+rmix cuda ok"))
         needle = _load("decode_levers").P2B_DATAFLOW_NEEDLE
-        self.assertIn(f"b'{needle}' in so", full)
-        self.assertLess(full.index("widen_p2b_dataflow.py /opt/vllm-exl3"), full.index("widen_p2b_kbits.py /opt/vllm-exl3"))
-        self.assertLess(full.index("widen_p2b_kbits.py /opt/vllm-exl3"), full.index("widen_p2b_rows.py /opt/vllm-exl3"))
-        self.assertLess(full.index("widen_p2b_rows.py /opt/vllm-exl3"),
-                        full.index("pip install --no-build-isolation --no-deps /opt/vllm-exl3"))
-        for df in (full, e15, e16):
+        for df in (full, e23):
+            self.assertEqual(smoke(df), expected)
+            self.assertIn(f"b'{needle}' in so", smoke(df))
+            self.assertIn("assert hasattr(vllm_exl3_c, 'p2b_fused_moe_rmix')", smoke(df))
+            self.assertIn("assert vllm_exl3_c.P2B_WIDE_ROWS == 32", smoke(df))
+            install = df.index("pip install --no-build-isolation --no-deps /opt/vllm-exl3")
+            self.assertLess(df.index("widen_p2b_rmix.py /opt/vllm-exl3"), install)
+            self.assertLess(install, df.index(smoke(df)))
+        for df in (full, e15, e16, e23):
+            self.assertIn("ARG VLLM_EXL3_REF=d3cfd394920360d69f820d2dc96f8292a9e10283\n", df)
             self.assertIn('LABEL dsv41.recipe.git_rev="$DSV41_GIT_REV" dsv41.recipe.tree_diff_sha256="$DSV41_TREE_DIFF"', df)
 
     def test_lever_check_warns_on_extension_without_dataflow(self) -> None:
@@ -346,32 +367,34 @@ class DataflowWiringTests(unittest.TestCase):
             self.assertEqual(h.container_env(res[role]).get("DSV41_P2B_COOP"), "2", role)
 
 
-class DataflowBenchSourceTests(unittest.TestCase):
-    def test_bench_builds_the_image_chain(self) -> None:
-        mb = _load("make_bench_r3", ROOT / "kernel_study/p2b_coop/make_bench_r3.py")
-        self.assertEqual(mb.CHAIN, CHAIN + ("coop",))
-        self.assertEqual(mb.R3_PATCHES, ("dataflow",))
-        srcs = mb.build()
+class DataflowImageSourceTests(unittest.TestCase):
+    def test_shipped_kernel_entry_barriers_and_stream(self) -> None:
+        from p2b_chain import stages
+
+        cu, py = stages()
         chain = PIN_CU.read_text()
         for name in CHAIN + ("coop", "dataflow"):
             chain = _load(f"widen_p2b_{name}").patch_cu(chain)
-        self.assertEqual(srcs["chain_r3.cu"], chain)
-        bench = srcs["bench_r3.cu"]
-        self.assertIn("g_bench_variant == 1 && m * e <= P2B_SORT_CAP", bench)
-        self.assertIn("static int p2b_coop_mode()\n{\n    return g_bench_variant;\n", bench)
-        self.assertIn('mod.def("stream", &p2b_stream', bench)
-        ts = srcs["bench_r3_ts.cu"]
-        self.assertNotIn("p2b_stream", ts)
-        self.assertEqual(ts.count("P2B_GRID_SYNC();"), bench.count("grid.sync();"))
-        self.assertIn("DF_ENTRY();", ts)
-        self.assertIn("DF_DUMP();", ts)
-        # round 4: prologue sub-stamps (stamped build only) and the flat read-ceiling probe
-        self.assertEqual(ts.count("P2B_TS(56);"), 1)
-        self.assertEqual(ts.count("P2B_TS(57);"), 1)
-        self.assertNotIn("P2B_TS(56);", bench)
-        self.assertIn('mod.def("flat", &p2b_flat', bench)
-        # the bench keeps the image's host conditions: only DSV41_P2B_COOP=2 takes the dataflow path
-        self.assertEqual(bench.count("p2b_coop_mode() == 2"), chain.count("p2b_coop_mode() == 2"))
+        self.assertEqual(cu["dataflow"], chain)
+        final = cu["rmix"]
+        self.assertEqual(final.count("p2b_coop_mode() == 2"), cu["rows"].count("p2b_coop_mode() == 2") + 1)
+        self.assertIn('TORCH_CHECK(p2b_coop_mode() == 2,', final)
+        self.assertIn("return module.p2b_fused_moe_rmix(", py)
+        for width in ("df", "dfw"):
+            kernel = _block(final, f"void p2b_coop_{width}_kernel_rmix(", "\n}\n")
+            self.assertEqual(kernel.count("grid.sync();"), 2)
+            entry, tasks, output = kernel.split("grid.sync();")
+            self.assertIn(f"p2b_{width}_ctl_words(inter)", entry)
+            self.assertIn("p2b_df_atom_add_acq_rel(", tasks)
+            self.assertIn("p2b_df_red_release(", tasks)
+            self.assertIn("p2b_df_ld_acquire(", tasks)
+            self.assertIn("p2b_df_out6(", output)
+        host = final[final.index("at::Tensor p2b_fused_moe_rmix("):]
+        stream = host.index("at::cuda::getCurrentCUDAStream().stream()")
+        sizes = host.index("cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, kernel, 256, 0)")
+        launch = host.index("cudaLaunchCooperativeKernel(kernel, dim3(grid), dim3(256), args, 0, stream)")
+        self.assertLess(stream, sizes)
+        self.assertLess(sizes, launch)
 
 
 if __name__ == "__main__":

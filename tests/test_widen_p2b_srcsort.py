@@ -137,20 +137,22 @@ class SrcSortWiringTests(unittest.TestCase):
             self.assertEqual(h.container_env(res[role]).get("DSV41_P2B_SRC_SORT"), "1", role)
 
 
-class MicrobenchSourceTests(unittest.TestCase):
-    def test_bench_toggles_sort_without_env(self) -> None:
-        spec = importlib.util.spec_from_file_location("make_bench", ROOT / "kernel_study/p2b_srcsort/make_bench.py")
-        assert spec is not None and spec.loader is not None
-        mb = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mb)
-        srcs = mb.build()
-        self.assertEqual(sorted(srcs), ["bench_srcsort.cu", "chain_base.cu", "chain_srcsort.cu"])
-        self.assertNotIn("widen_p2b_srcsort", srcs["chain_base.cu"])
-        self.assertEqual(srcs["chain_srcsort.cu"], _load("widen_p2b_srcsort").patch_cu(srcs["chain_base.cu"]))
-        bench = srcs["bench_srcsort.cu"]
-        self.assertIn("g_bench_sort && m * e <= P2B_SORT_CAP", bench)
-        self.assertNotIn("p2b_src_sort_enabled() && m * e", bench)
-        self.assertIn('mod.def("set_sort"', bench)
+class ImageSourceTests(unittest.TestCase):
+    def test_source_sort_toggle_survives_full_build(self) -> None:
+        import sys
+
+        sys.path.insert(0, str(ROOT / "tests"))
+        from p2b_chain import stages
+
+        cu, _ = stages()
+        self.assertNotIn("widen_p2b_srcsort", cu["fshift"])
+        self.assertEqual(cu["srcsort"], _load("widen_p2b_srcsort").patch_cu(cu["fshift"]))
+        final = cu["rmix"]
+        gate = final.index("void* kernel = p2b_src_sort_enabled() && m * e <= P2B_SORT_CAP")
+        override = final.index("if (p2b_coop_enabled() && m * e <= P2B_SORT_CAP)", gate)
+        self.assertIn("? (void*) p2b_moe_batched_kernel<BITS, CB, 1>", final[gate:override])
+        self.assertIn(": (void*) p2b_moe_batched_kernel<BITS, CB, 0>;", final[gate:override])
+        self.assertIn('std::getenv("DSV41_P2B_SRC_SORT")', final)
 
 
 class SortedItemOrderTests(unittest.TestCase):

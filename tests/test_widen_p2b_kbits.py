@@ -178,16 +178,27 @@ class KbitsCudaPatchTests(unittest.TestCase):
         self.assertIn("__global__ __launch_bounds__(256, BITS == 2 ? 3 : 2)  // widen_p2b_kbits: K != 2 at 2 blocks/SM\n"
                       "void p2b_coop_df_kernel(", p)
 
-    def test_bench_sources(self) -> None:
-        mb = _load("make_bench_kbits", ROOT / "kernel_study/p2b_kbits/make_bench_kbits.py")
-        srcs = mb.build()
-        self.assertEqual(srcs["chain_kbits.cu"], self.patched)
-        self.assertEqual(srcs["chain_r3.cu"], self.df)
-        bench = srcs["bench_kbits.cu"]
-        self.assertIn("g_bench_variant == 1 && m * e <= P2B_SORT_CAP", bench)
-        self.assertIn("static int p2b_coop_mode()\n{\n    return g_bench_variant;\n", bench)
-        self.assertEqual(bench.count("p2b_coop_mode() == 2"), self.patched.count("p2b_coop_mode() == 2"))
-        self.assertIn("__launch_bounds__(256, 3)\nvoid p2b_coop_df_kernel(", srcs["bench_kbits_lb3.cu"])
+    def test_mixed_expert_tiles_and_launch_bounds(self) -> None:
+        sys.path.insert(0, str(ROOT / "tests"))
+        from p2b_chain import stages
+
+        cu, py = stages()
+        self.assertEqual(cu["dataflow"], self.df)
+        self.assertEqual(cu["kbits"], self.patched)
+        self.assertIn("layer._exl3_k_gu_arr, layer._exl3_k_d_arr,", py)
+        for width in ("df", "dfw"):
+            # K=2 retains three blocks per SM in the uniform kernel. The mixed
+            # variant must dispatch each expert's two bit widths independently.
+            self.assertIn(f"__launch_bounds__(256, BITS == 2 ? 3 : 2)  // widen_p2b_kbits: K != 2 at 2 blocks/SM\n"
+                          f"void p2b_coop_{width}_kernel(", cu["rmix"])
+            kernel = _block(cu["rmix"], f"__launch_bounds__(256, 2)\nvoid p2b_coop_{width}_kernel_rmix(", "\n}\n")
+            self.assertIn("const int k = gu ? k_gu_arr[src] : k_d_arr[src];", kernel)
+            gu = kernel.index("const int kg = k_gu_arr[src];")
+            down = kernel.index("const int kd = k_d_arr[src];", gu)
+            for bits in (2, 3, 4):
+                self.assertIn(f"p2b_df_prefetch_tile<{bits}>(", kernel[:gu])
+                self.assertIn(f"p2b_df_tile<{bits}>(B32, A, C,", kernel[gu:down])
+                self.assertIn(f"p2b_df_tile<{bits}>(B32, had_down, down,", kernel[down:])
 
 
 class KbitsPluginPatchTests(unittest.TestCase):
