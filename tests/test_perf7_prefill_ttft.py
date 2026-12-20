@@ -152,7 +152,10 @@ class TrackA1PrefillMxfp8CudnnTests(unittest.TestCase):
 
     def test_select_mm_backend_policy(self) -> None:
         # Large eager prefill shapes -> cudnn
-        for k, n in ((5120, 1856), (1280, 16384), (4096, 5120), (5120, 2304), (1152, 5120), (15360, 5120)):
+        for k, n in (
+            (5120, 1792), (5120, 1856), (1280, 16384), (4096, 5120),
+            (5120, 2304), (1152, 5120), (15360, 5120),
+        ):
             for m in (512, 2670, 4096, 8188):
                 self.assertEqual(pmc.select_mm_backend(m, k, n), "cudnn", (m, k, n))
         # Small M (< 512) -> auto (b12x / dense_gemv)
@@ -829,10 +832,17 @@ def run_gpu_parity() -> int:
     print(f"[gpu-parity] loaded mla_prefill_fused_f8 tag={mpf.source_tag()} ABI={mod.ABI}", flush=True)
 
     # 1. Verify prefill_mxfp8_cudnn bucketed padding on unseen remainder M shapes
-    for m, k, n in ((2670, 5120, 1856), (7715, 4096, 5120), (8188, 4096, 5120)):
+    # 1214 replicates the 1280 + 512 QKV projection. Keep the older 1856 case
+    # and preserve its seeded inputs and all subsequent parity samples.
+    qkv_1214 = torch.Generator(device=dev).manual_seed(1214)
+    for m, k, n in (
+        (511, 5120, 1792), (2670, 5120, 1792), (2670, 5120, 1856),
+        (7715, 4096, 5120), (8188, 4096, 5120),
+    ):
         m_b = pmc.select_cudnn_bucket(m)
-        x = torch.randn((m, k), dtype=torch.bfloat16, device=dev) * 0.25
-        w = torch.randn((n, k), dtype=torch.bfloat16, device=dev) * 0.25
+        generator = qkv_1214 if (k, n) == (5120, 1792) else None
+        x = torch.randn((m, k), dtype=torch.bfloat16, device=dev, generator=generator) * 0.25
+        w = torch.randn((n, k), dtype=torch.bfloat16, device=dev, generator=generator) * 0.25
         a_mx, a_sf = mxfp8_e4m3_quantize(x, is_sf_swizzled_layout=True)
         w_mx, w_sf = mxfp8_e4m3_quantize(w, is_sf_swizzled_layout=True)
         a_pad, sf_pad = pmc.pad_mxfp8_for_cudnn(a_mx, a_sf, m, m_b, k)
