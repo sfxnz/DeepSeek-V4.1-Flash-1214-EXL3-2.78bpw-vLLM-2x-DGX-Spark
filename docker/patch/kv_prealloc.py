@@ -16,12 +16,13 @@ pre-reserved tensor serves the allocation.  A match is only accepted when the
 requested int8 CUDA tensor is within 256 MiB of the reservation and no larger
 than it; anything else falls back to a normal allocation.
 
-Env: DSV41_KV_PREALLOC_BYTES (default derived from KV_CACHE_MEMORY in run.sh;
-0 disables).  Disabled or unmatched runs keep stock behavior.
+Env: DSV41_KV_PREALLOC_BYTES (default 0, disabled). The planner checks
+the backing size against the launcher pin even with preallocation off.
 """
 
 from __future__ import annotations
 
+from functools import wraps
 import math
 import os
 
@@ -52,6 +53,37 @@ def enabled(env=None) -> int:
     except ValueError:
         return 0
     return n if n > 0 else 0
+
+
+def install_budget_guard(kvu, pin: int) -> str:
+    """Check the e23 allocation before EngineCore sends plans to workers.
+
+    vLLM 179dd0fa9 can replace available_memory when num_gpu_blocks_override
+    is set, including via --config. The allocator uses one shared backing
+    per worker, so all descriptors name the same size.
+    """
+    original = kvu.get_kv_cache_configs
+
+    @wraps(original)
+    def checked(vllm_config, kv_cache_specs, available_memory):
+        if pin <= 0 or vllm_config.cache_config.kv_cache_memory_bytes != pin:
+            raise RuntimeError("effective vLLM KV budget differs from KV_CACHE_MEMORY")
+        limits = tuple(min(pin, n) for n in available_memory)
+        plans = original(vllm_config, kv_cache_specs, available_memory)
+        pre = enabled()
+        for rank, (plan, limit) in enumerate(zip(plans, limits, strict=True)):
+            sizes = {t.size for t in plan.kv_cache_tensors}
+            if len(sizes) != 1:
+                raise RuntimeError(f"rank {rank} expected a single KV backing size")
+            size = sizes.pop()
+            if not 0 < size <= limit:
+                raise RuntimeError(f"rank {rank} KV backing {size} exceeds or conflicts with {limit} bytes")
+            if pre and not (size <= pre <= min(limit, size + MAX_SLACK)):
+                raise RuntimeError(f"rank {rank} KV preallocation cannot be reused within its byte budget")
+        return plans
+
+    kvu.get_kv_cache_configs = checked
+    return "checking per-worker KV backing sizes"
 
 
 def _numel(size, dtype=None) -> int:

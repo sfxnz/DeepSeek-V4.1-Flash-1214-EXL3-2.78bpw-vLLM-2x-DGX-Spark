@@ -1881,6 +1881,65 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertIn(want, short.stdout)
         self.assertIn(want, long.stdout)
 
+    def test_kv_pin_and_util_aliases_stop_before_launch(self) -> None:
+        # e23 accepts unique argparse prefixes and normalizes mixed spellings.
+        for flag in ("--kv-cache-mem 6G", "--kv_cache-memory=6G",
+                     "--kv-cache_memory-byte 6G", "--kv-cache-memory-bytes=6G",
+                     "--gp 0.95", "--gpu_memory-utilization=0.95"):
+            with self.subTest(flag=flag):
+                result = _run_sh(KV_CACHE_MEMORY="402653184", EXTRA_ARGS="--disable-log-stats " + flag)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("EXTRA_ARGS", result.stderr)
+        for pin, pre in (("0", "0"), ("-1", "0"), ("18446744073709551617", "0"),
+                         ("402653184", "402653185"), ("402653184", "bogus")):
+            with self.subTest(pin=pin, pre=pre):
+                result = _run_sh(KV_CACHE_MEMORY=pin, DSV41_KV_PREALLOC_BYTES=pre)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("KV_CACHE_MEMORY", result.stderr)
+
+    def test_kv_pin_reaches_both_ranks_with_unrelated_arguments(self) -> None:
+        container_env, dry_run, image_and_args = _harness()
+        extras = "--kv-cache-metrics --kv_cache_metrics_sample=0.1 --num-gpu-blocks-override 8000"
+        pin = "402653184"
+        result = dry_run(KV_CACHE_MEMORY=pin, EXTRA_ARGS=extras)
+        self.assertEqual(result["returncode"], 0, result["stderr"])
+        for rank in ("head", "worker"):
+            env = container_env(result[rank])
+            args = image_and_args(result[rank])[1]
+            self.assertEqual(env["KV_CACHE_MEMORY"], pin)
+            self.assertEqual(args[args.index("--kv-cache-memory") + 1], pin)
+            self.assertEqual(list(args[-len(extras.split()):]), extras.split())
+
+    def test_stock_kv_budget_checks_actual_backing_per_rank(self) -> None:
+        from types import SimpleNamespace as NS
+        from unittest.mock import Mock, patch
+
+        guard = _load_tool("docker/patch/kv_prealloc.py", "kv_prealloc")
+        pin = 6 << 30
+        cfg = NS(cache_config=NS(kv_cache_memory_bytes=pin))
+        def plan(size):
+            return NS(kv_cache_tensors=[NS(size=size)] * 54)
+
+        def check(sizes, limits, pre=0):
+            plans = [plan(size) for size in sizes]
+            kvu = NS(get_kv_cache_configs=Mock(return_value=plans))
+            guard.install_budget_guard(kvu, pin)
+            with patch.dict(os.environ, {guard.ENV_BYTES: str(pre)}):
+                self.assertIs(kvu.get_kv_cache_configs(cfg, [{}, {}], limits), plans)
+
+        used = pin // 46080 * 46080
+        check([used, used], [pin, pin], pin)
+        check([used // 2] * 2, [pin, used // 2])  # valid smaller block override
+        with self.assertRaisesRegex(RuntimeError, "rank 1"):
+            check([used, used], [pin, used - 1])
+        with self.assertRaisesRegex(RuntimeError, "rank 0"):
+            check([used + 46080] * 2, [pin, pin])
+        with self.assertRaisesRegex(RuntimeError, "cannot be reused"):
+            check([used // 2] * 2, [pin, pin], pin)
+        cfg.cache_config.kv_cache_memory_bytes = pin * 2
+        with self.assertRaisesRegex(RuntimeError, "differs from KV_CACHE_MEMORY"):
+            check([used, used], [pin, pin])
+
     def test_validate_only_refuses_26gib_kv_pin(self) -> None:
         proc = _run_sh(KV_CACHE_MEMORY="27917287424")
         self.assertNotEqual(proc.returncode, 0)

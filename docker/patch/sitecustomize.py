@@ -1568,6 +1568,17 @@ def _p_kv_prealloc():
 _on_import("vllm.v1.worker.gpu_worker", "kv_prealloc", _p_kv_prealloc)
 
 
+def _p_kv_budget():
+    import kv_prealloc
+    from vllm.v1.core import kv_cache_utils
+
+    return kv_prealloc.install_budget_guard(kv_cache_utils, int(os.environ["KV_CACHE_MEMORY"]))
+
+
+if "KV_CACHE_MEMORY" in os.environ:
+    _on_import("vllm.v1.core.kv_cache_utils", "kv_budget", _p_kv_budget, required=True)
+
+
 # Hide EngineCore post-init module imports behind Worker weight loading (saves ~9-12s cold start).
 def _p_engine_core_prewarm():
     import functools

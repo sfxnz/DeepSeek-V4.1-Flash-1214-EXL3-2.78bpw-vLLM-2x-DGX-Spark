@@ -365,6 +365,7 @@ FORWARD_ENVS=(
   NCCL_IB_MERGE_NICS=
   DSV41_JIT_CACHE_DIR=/cache/jit/dsv41
   DSV41_ODIRECT_LOAD=1
+  KV_CACHE_MEMORY=
   DSV41_KV_PREALLOC_BYTES=
   DSV41_ODIRECT_COLOAD=
   DSV41_ENGRAM_TOKMAP_CACHE=
@@ -441,6 +442,22 @@ for fwd in "${FORWARD_ENVS[@]}"; do
   fwd_name="${fwd%%=*}"
   if [[ -z "${!fwd_name:-}" ]]; then
     printf -v "$fwd_name" '%s' "${fwd#*=}"
+  fi
+done
+
+# vLLM normalizes underscores and accepts unique argparse prefixes. A later
+# alias in EXTRA_ARGS can silently replace the launcher's checked byte pin.
+read -ra serve_extras <<<"$EXTRA_ARGS"
+for arg in "${serve_extras[@]}"; do
+  key="${arg%%=*}"
+  key="${key//_/-}"
+  if [[ "$key" == --kv-cache-mem* && --kv-cache-memory-bytes == "$key"* ]]; then
+    echo "Use KV_CACHE_MEMORY in bytes. EXTRA_ARGS cannot override the KV pin." >&2
+    exit 2
+  fi
+  if [[ "$key" == --gp* && --gpu-memory-utilization == "$key"* ]]; then
+    echo "Use UTIL for GPU memory utilization. EXTRA_ARGS cannot override it." >&2
+    exit 2
   fi
 done
 
@@ -658,7 +675,20 @@ fi
 mem_total_kb="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 134217728)"
 max_phys_kv_bytes=$(( mem_total_kb * 1024 - 107374182400 ))
 if (( max_phys_kv_bytes < 8589934592 )); then max_phys_kv_bytes=8589934592; fi
-if [[ "$KV_CACHE_MEMORY" -gt "$max_phys_kv_bytes" && "$FORCE_UNSAFE_CTX" != 1 ]]; then
+# Compare decimal lengths before values so oversized input cannot wrap in Bash.
+kv_exceeds_bytes() {
+  local LC_ALL=C
+  [[ ${#1} -gt ${#2} || ( ${#1} -eq ${#2} && "$1" > "$2" ) ]]
+}
+if [[ ! "$KV_CACHE_MEMORY" =~ ^[1-9][0-9]*$ ]]; then
+  echo "KV_CACHE_MEMORY must be a positive decimal byte count." >&2
+  exit 2
+fi
+if [[ ! "$DSV41_KV_PREALLOC_BYTES" =~ ^(0|[1-9][0-9]*)$ ]] || kv_exceeds_bytes "$DSV41_KV_PREALLOC_BYTES" "$KV_CACHE_MEMORY"; then
+  echo "DSV41_KV_PREALLOC_BYTES must be 0 or a byte count within KV_CACHE_MEMORY." >&2
+  exit 2
+fi
+if [[ "$FORCE_UNSAFE_CTX" != 1 ]] && kv_exceeds_bytes "$KV_CACHE_MEMORY" "$max_phys_kv_bytes"; then
   echo "KV_CACHE_MEMORY=$KV_CACHE_MEMORY exceeds physical UMA headroom (${max_phys_kv_bytes} B after ~100 GiB weights and OS floor). FORCE_UNSAFE_CTX=1 overrides." >&2
   exit 1
 fi
@@ -1232,8 +1262,7 @@ start_local() {
   if [[ -n "${PREFIX_CACHE_RETENTION_INTERVAL:-}" ]]; then
     cache_args+=(--prefix-cache-retention-interval "$PREFIX_CACHE_RETENTION_INTERVAL")
   fi
-  local extra_args=()
-  read -ra extra_args <<<"$EXTRA_ARGS"
+  local extra_args=("${serve_extras[@]}")
   if [[ "${ASYNC_SCHEDULING:-1}" == "0" ]]; then
     extra_args+=(--no-async-scheduling)
   fi
@@ -1717,7 +1746,7 @@ if [[ "$ORCHESTRATE" == "auto" && "$ROLE" == "head" ]]; then
     # run.sh knobs the worker needs, plus FORWARD_ENVS. %q keeps quotes and JSON intact.
     worker_config=(
       IMAGE CONTAINER_NAME PORT MASTER_PORT HEAD_IP IFACE HCA DSV41_LAUNCH_ID
-      MAX_MODEL_LEN MAX_NUM_SEQS UTIL KV_CACHE_MEMORY KV_CACHE_DTYPE BLOCK_SIZE TP NNODES
+      MAX_MODEL_LEN MAX_NUM_SEQS UTIL KV_CACHE_DTYPE BLOCK_SIZE TP NNODES
       SERVED_NAME SKIP_DOWNLOAD SPEC SPEC_CONFIG NUM_SPECULATIVE_TOKENS ENFORCE_EAGER
       COMPILATION_CONFIG MAX_NUM_BATCHED_TOKENS FORCE_UNSAFE_CTX FORCE_UNSAFE_ENGRAM
       FORCE_UNSAFE_QUANT LOAD_FORMAT QUANTIZATION SNAPSHOT_SHA HF_CACHE MODEL EXTRA_ARGS

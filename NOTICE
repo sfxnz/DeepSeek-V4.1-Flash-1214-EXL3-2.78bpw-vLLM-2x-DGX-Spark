@@ -75,6 +75,10 @@ pinned image's implementation and interfaces.
   https://github.com/zeromq/pyzmq
   msgspec 0.23.0, Jim Crist-Harif
   https://github.com/msgspec/msgspec
+- run.sh and kv_prealloc.py use the vLLM project CLI and per-worker
+  cache planner interfaces at 179dd0fa9 (Apache-2.0).
+  https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/utils/argparse_utils.py
+  https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/v1/core/kv_cache_utils.py
 - indexer_workspace.py adjusts the DeepseekV4Indexer prefill workspace in
   vLLM 179dd0fa9, copyright contributors to the vLLM project (Apache-2.0).
   https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/models/deepseek_v4_1/attention.py
