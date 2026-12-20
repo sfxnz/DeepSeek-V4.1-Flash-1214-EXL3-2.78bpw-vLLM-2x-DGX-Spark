@@ -114,6 +114,12 @@ The default 1214 launch uses the checkpoint's causal image layout. Each image oc
 
 ## Memory & KV Cache
 
+With `DSV41_DIRECT_LOADER=1`, the existing C++ scatter also copies the
+four-byte `mcg` and `mul1` flags when the destination has a trailing
+singleton. It checks the checkpoint dtype, size and shape, including the
+gate/up pair axis. Ineligible entries stay on the original loader path.
+This changes the loading path only. It adds no model options or parameters.
+
 The [small TP2 validation run](docs/TP2_DIAGNOSTICS.md) combines the experimental switches below and checks direct and gateway cancellation. Use `API_LOCAL_ONLY=1` to bind the HTTP listener to `127.0.0.1` in either topology.
 
 `DSV41_API_INPROC=1 ./run.sh` is an experimental way to reduce duplicate Python memory on the head. It runs EngineCore and rank zero in dedicated threads in vLLM's API process. The optional gateway remains separate. The default is off. Opting in sets `DSV41_HEAD_INPROC=1` and `DSV41_STARTUP_ZYGOTE=0` when unset. Explicit conflicts stop the launch.
@@ -283,6 +289,10 @@ The [MIT license](LICENSE) covers the original recipe code. Upstream components 
 | EXL3 plugin and p2b MoE kernels | [Victor Cruz, vllm-exl3 0.4.2](https://github.com/vcruz305/vllm-exl3/tree/d3cfd394920360d69f820d2dc96f8292a9e10283) | AGPL-3.0-only |
 | Turboderp's ExLlamaV3 | [Serve](https://github.com/turboderp-org/exllamav3/tree/5be886578ec80324c2c715269387be2058724b6e), [quant v1.7.4](https://github.com/turboderp-org/exllamav3/tree/813d9d3f13379770e260b9178a465fcb75ddf6fc), [quant v1.5.1](https://github.com/turboderp-org/exllamav3/tree/958ec933361b24eb8426ec7222e5b0062a679dcd) | [MIT](docker/cooperative/native/LICENSE.exllamav3) |
 | cuDNN `mm_mxfp8` and fused sparse MLA | [FlashInfer v0.6.18](https://github.com/flashinfer-ai/flashinfer/tree/69ff11fc4954396d98326656dc85debd2223f637) and [NVIDIA's sparse MLA header](https://github.com/flashinfer-ai/flashinfer/blob/69ff11fc4954396d98326656dc85debd2223f637/include/flashinfer/attention/sparse_mla_sm120/prefill_kernel.cuh) | Apache-2.0 and [BSD-3-Clause](docker/patch/mla_prefill_fused_f8.cuh) |
+
+The direct scalar loader follows the parameter layout in Victor Cruz's
+[vllm-exl3 0.4.2](https://github.com/vcruz305/vllm-exl3/tree/d3cfd394920360d69f820d2dc96f8292a9e10283)
+(AGPL-3.0-only). The existing recipe scatter supplies the copy operation.
 
 The image builds a modified `vllm-exl3`. [The P2B tests](tests/p2b_chain.py) use its [original CUDA source](https://github.com/vcruz305/vllm-exl3/blob/d3cfd394920360d69f820d2dc96f8292a9e10283/csrc/p2b_moe.cu) and the recipe's patched Python dispatch. The plugin credits [Mia's AI Lab and plotarmordev](https://github.com/MiaAI-Lab/GLM-5.3-Flash-EXL3-2x-DGX-Sparks/tree/4b8d3c76c00cb7008a3b7e329351a993096c1f4f) for MIT EXL3 contributions. Preserve the [plugin license files](LICENSES/vllm-exl3) and [third-party notices](LICENSES/vllm-exl3/THIRD_PARTY_NOTICES.md). Offer remote users the Corresponding Source under [AGPL section 13](LICENSES/vllm-exl3/LICENSE).
 
