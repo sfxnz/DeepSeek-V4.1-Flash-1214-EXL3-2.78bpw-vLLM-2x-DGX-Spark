@@ -31,7 +31,7 @@ DEFAULT_ENV = {
     "VLLM_USE_BREAKABLE_CUDAGRAPH": "1",
     "ENFORCE_EAGER": "0",
 }
-# Lines as they appear in the 2026-09-22 live boot logs (both ranks).
+# Representative lines from both ranks, including the packed gather check.
 ENGAGED = """\
 (Worker_TP0 pid=618) dsv41: lm_head mxfp8 enabled (b12x, (64640, 5120))
 (Worker_TP0 pid=618) dsv41: engram prefetch v3 armed (ngram=4 heads=8 depth=3 layers=[0, 1])
@@ -41,6 +41,7 @@ ENGAGED = """\
 (Worker_TP0 pid=618) INFO 09-22 12:03:56 [breakable_cudagraph.py:290] Breakable CUDA graph enabled
 (Worker_TP0 pid=618) dsv41: engram gather v2 self-check bit-exact (r=120)
 [dsv41-prefill-empty-cache] skipped #1 (longest seq 9000, MemAvailable 3.1 GiB)
+dsv41: packed indexer gather armed (already applied)
 dsv41: chat encoder 1214 parity engaged (encoding rewritten, tokenizer rewritten)
 """
 
@@ -153,6 +154,16 @@ class AuditTests(unittest.TestCase):
     def test_benign_prefill_skip_is_not_a_disarm(self) -> None:
         self.assertEqual(ea.audit({"head": ENGAGED}, DEFAULT_ENV), [])
 
+    def test_packed_gather_requires_both_ranks(self):
+        missing = ENGAGED.replace("dsv41: packed indexer gather armed", "")
+        for rank in ("head", "worker"):
+            for text in (missing, ENGAGED + "dsv41: packed indexer gather FAILED (ValueError)\n"):
+                logs = {"head": ENGAGED, "worker": ENGAGED, rank: text}
+                problems = ea.audit(logs, DEFAULT_ENV)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertTrue(problems[0].startswith(rank))
+                self.assertIn("packed indexer gather", problems[0])
+
     def test_missing_marker_names_rank_and_patch(self) -> None:
         log = ENGAGED.replace("dsv41: lm_head mxfp8 enabled", "")
         problems = ea.audit({"head": ENGAGED, "worker": log}, DEFAULT_ENV)
@@ -200,7 +211,7 @@ class AuditTests(unittest.TestCase):
         log = ENGAGED.replace("dsv41: lm_head mxfp8 enabled", "").replace("Breakable CUDA graph enabled", "")
         self.assertEqual(ea.audit({"head": log}, env), [])
         expected, _ = ea.expectations({})
-        self.assertEqual([label for label, _ in expected], ["fix_o_proj_woa_fp8.py", "chat_encoder_1214.py"])
+        self.assertEqual([label for label, _ in expected], ["fix_o_proj_woa_fp8.py", "indexer_workspace.py", "chat_encoder_1214.py"])
 
     def test_schedule_failure_reports_disarm_despite_filter_only_engagement(self) -> None:
         def bad_lookup(*args, **kwargs):

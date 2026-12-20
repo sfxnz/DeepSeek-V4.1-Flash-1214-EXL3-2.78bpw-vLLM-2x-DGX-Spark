@@ -7,7 +7,7 @@ headroom on both nodes first. This client neither manages nor stops the server.
 Port 8001 is the direct listener behind the default gateway. With the gateway
 disabled, use 8000. A run can occupy the whole KV pool and pressure both hosts.
 
-    python3 benches/residency.py --run --concurrency 8 --prompt-tokens 12288 \
+    python3 benches/residency.py --run --concurrency 4 --prompt-tokens 12288 \
         --output-tokens 512 --out wave.json
 
 The answer before the first EOS token is decoded and scored exactly after trimming

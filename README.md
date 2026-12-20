@@ -189,6 +189,8 @@ The [KV capacity audit](docs/KV_CAPACITY_AUDIT.md) gives the planner inputs. Wit
 
 The [campaign history](docs/BASELINE_1214.md#campaign-variants) includes gateway, draft, vision and memory trade-offs. Several older C8 and C16 results were collected with four scheduler slots. Use `--distinct` and check observed running requests for full-concurrency comparisons.
 
+The sparse indexer groups compressed keys from several prompts in one scratch buffer. Its planner already counts compressed positions. Dividing this budget by two again at ratio 2 can give the operator a shorter buffer than its planned chunk. On the pinned 1214 build the launcher now gives both the planner and the operator the same row budget. The FP8 scratch area is shared with the ratio-1 layers.
+
 ### Sharing long text prefills
 
 `DSV41_SCHED_FAIR_PREFILL=1` enables experimental sharing for concurrent text prompts. It is off by default and requires a positive `DSV41_SCHED_PREFILL_CAP`. The scheduler reserves current decode rows and DSpark input slots, then divides the remaining rows among eligible prompts. Short prompts leave spare rows for longer ones. The share can shrink again near the cache limit to leave room for in-flight attention windows.
@@ -210,9 +212,11 @@ A per-request window and a shared cache answer different questions. For example,
 Use [the residency probe](benches/residency.py) on the head against an idle, single-engine e23 server with packed FP8 KV, 64-token blocks, no offload and no custom KV connector. In the Spark lab, hold `flock /tmp/inference-hillclimb.lock` across launch, the wave and graceful drain. Check pressure protection before launch and monitor driver memory, available RAM, anonymous RAM, memory pressure (PSI) and swap-out on both hosts throughout. This wave can fill the cache. Each client sends a different 12,288-token prompt and generates 512 more tokens. Choose lengths that fit your setup.
 
 ```bash
-python3 benches/residency.py --run --port 8001 --concurrency 8 \
-  --prompt-tokens 12288 --output-tokens 512 --out c8.json
+python3 benches/residency.py --run --port 8001 --concurrency 4 \
+  --prompt-tokens 12288 --output-tokens 512 --out c4.json
 ```
+
+Start small. To test the full four-window target, first verify free memory on both machines. Use `--concurrency 4 --prompt-tokens 499488 --output-tokens 512` with a fresh `--out` path and an appropriate whole-wave deadline such as `--timeout 7200`. This workload requests 1,997,952 independent input tokens and 2,048 generated tokens. A failed overlap or retrieval check does not certify the target. For a larger number of clients, also raise `MAX_NUM_SEQS` on the server.
 
 Use port 8000 if the gateway is disabled. Run a separate wave and choose a fresh output file for each concurrency. The client uses the local vLLM endpoint and needs no additional packages. Each input length includes the chat template. The client tokenizes each complete conversation, trims away from the answer and checks that decoding and encoding reproduces the same token IDs. The default `--seed 180800` selects the first document. Each stream increments the seed. Repeat the same document panel with fresh cache salts or select a different panel with `--seed`. The test keeps generating after the first end-of-sequence token to sustain overlap. It grades the complete first answer after trimming whitespace. Keep these forced generations out of normal throughput results.
 
@@ -393,6 +397,7 @@ The base image is `vllm/vllm-openai:deepseekv41-flash-0909@sha256:d84a123255b822
 - `head_inproc.py` implements vLLM's `MultiprocExecutor` and `WorkerProc` startup and shutdown protocol, including the `MessageQueue` and `SpinCondition` shared-memory wakeup contract.
 - `api_inproc.py` uses the [vLLM project's EngineCoreProc, CoreEngineProcManager and AsyncMPClient](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/v1/engine) interfaces at `179dd0fa9` (Apache-2.0). `python3 tests/check_api_inproc_native.py /path/to/vllm` checks the pinned methods from a local package source tree. The CPU check used Brian Granger and Min Ragan-Kelley's [PyZMQ 27.3.0](https://github.com/zeromq/pyzmq) and Jim Crist-Harif's [msgspec 0.23.0](https://github.com/msgspec/msgspec), both BSD-3-Clause.
 - `asymmetric_embedding.py` targets the [vLLM vocabulary embedding](https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/model_executor/layers/vocab_parallel_embedding.py) and DSpark sharing interfaces at `179dd0fa9` (Apache-2.0). `tests/check_asymmetric_native.py` executes selected methods from that local source with CPU stand-ins.
+- `indexer_workspace.py` adapts the [vLLM DeepSeek V4.1 indexer](https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/models/deepseek_v4_1/attention.py) by the vLLM contributors at `179dd0fa9` (Apache-2.0). Its shared FP8 prefill gather has room for all the compressed rows the metadata builder packs together. The fix changes only scratch sizing. It preserves chunk boundaries, candidate selection, logits widths and KV precision.
 - `fair_prefill.py` and its CPU tests use the [vLLM scheduler and KV allocator interfaces](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/v1/core) at `179dd0fa9` (Apache-2.0). The local tests use the recipe's existing pinned scheduler fixture.
 - `rope_runtime.py` uses the [vLLM DeepSeek-V4.1 RoPE builder](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/models/deepseek_v4_1/common) and `DeepseekV4ScalingRotaryEmbedding` from `179dd0fa9` (Apache-2.0). `tests/check_rope_native.py` reads those methods from a local copy of the same source.
 - `priority_graphs.py` uses the target and DSpark capture and dispatch interfaces. `dspark_alias.py` uses the shared vocabulary loader. The fused prefill adapters use the math in `fused_inv_rope_fp8_quant.py`.

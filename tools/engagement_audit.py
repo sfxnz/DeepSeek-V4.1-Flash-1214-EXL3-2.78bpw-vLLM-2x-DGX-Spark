@@ -84,6 +84,7 @@ PATCHES = {
     "mhc_det.py": {"DSV41_MHC_DET_SPLITS": "16"},
     "mhc_det_overlap.py": {"DSV41_MHC_DET_SPLITS": "16", "DSV41_MHC_DET_OVERLAP": "1"},
     "mhc_prefill.py": {"DSV41_MHC_PREFILL_FUSED": "1"},
+    "indexer_workspace.py": {},  # compressed prefill gather on both ranks
     "chat_encoder_1214.py": {},  # sitecustomize rewrite, every process
     "image_16bit_gray.py": {"DSV41_IMAGE_16BIT_GRAY": "1"},  # sitecustomize rewrite, every process
     "dspark_mxfp4_moe.py": {"DSV41_DSPARK_MXFP4_GEMV": "1"},

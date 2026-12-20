@@ -58,7 +58,8 @@ class Policy(unittest.TestCase):
             keys.add(boot.compute_boot_signature(env=env, model_path="", patch_dir=ROOT / "not-a-patch"))
             if not (fixed or half):
                 continue
-            other = "[woa-requant] fp8 einsum engaged\ndsv41: chat encoder 1214 parity engaged\n"
+            other = "dsv41: packed indexer gather armed\n"
+            other += "[woa-requant] fp8 einsum engaged\ndsv41: chat encoder 1214 parity engaged\n"
             other += "dsv41: boot self-test cache: hit (9 verify overrides) sig=0123456789abcdef\n"
             tile = "4096" if fixed else "all"
             receipt = (f"dsv41: moe prefill tc self-check ok (rmix fixed={fixed} fp16_dn={half} "

@@ -844,6 +844,16 @@ _patch(
     _sm120_rewrite("models/deepseek_v4_1/attention.py", "patch_indexer_short_context_source"),
 )
 
+
+# The metadata builder packs a budget of already compressed K rows.
+def _p_indexer_packed_gather():
+    from indexer_workspace import install_gather
+
+    return install_gather(_VLLM, _rewrite)
+
+
+_patch("indexer_packed_gather", _p_indexer_packed_gather, required=True)
+
 # DeepSeek-V4.1-Flash-1214 chat-encoder parity (docker/patch/chat_encoder_1214.py): tool-result-only
 # user turns do not start a turn, content_blocks passthrough, placeholder check before merging, 1214
 # reasoning-effort budgets, and span-aware tokenize_prompt. Rewrites vllm/tokenizers/deepseek_v41{,_encoding}.py.

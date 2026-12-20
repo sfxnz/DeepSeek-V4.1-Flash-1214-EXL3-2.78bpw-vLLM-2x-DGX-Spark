@@ -576,6 +576,7 @@ ENGAGED_LOG = "\n".join(
         # widen_p2b_kbits.py plugin line, one per routed-expert layer (the stub pack is K 2/2)
         "(Worker_TP0 pid=1) dsv41: exl3 routed experts K_gu/K_d=2/2 layer 0 (bits)",
         # 1214 chat-encoder parity (sitecustomize, every process)
+        "dsv41: packed indexer gather armed (rewritten)",
         "dsv41: chat encoder 1214 parity engaged (encoding rewritten, tokenizer rewritten)",
         # api-parity 16-bit grayscale images, DSV41_IMAGE_16BIT_GRAY=1 (sitecustomize, every process)
         "dsv41: image 16-bit gray engaged (image.py rewritten, mm_preprocess.py rewritten)",

@@ -70,6 +70,8 @@ RUNTIME_STEPS = [
      ["vllm/v1/attention/backends/mla/indexer.py"], "src"),
     ("indexer_short_context", "sm120_page", "patch_indexer_short_context_source",
      [f"vllm/{V41}/attention.py"], "src"),
+    ("indexer_packed_gather", "indexer_workspace", "patch_gather_source",
+     [f"vllm/{V41}/attention.py"], "src"),
     ("engram_stage_census", "engram_stage_census", "apply", ["vllm"], "apply"),
     ("engram_stage_fast", "engram_stage_fast", "apply", [f"vllm/{V41}"], "apply"),
     ("engram_prefetch_v3", "engram_prefetch_v3", "apply",

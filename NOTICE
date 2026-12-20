@@ -75,6 +75,10 @@ pinned image's implementation and interfaces.
   https://github.com/zeromq/pyzmq
   msgspec 0.23.0, Jim Crist-Harif
   https://github.com/msgspec/msgspec
+- indexer_workspace.py adjusts the DeepseekV4Indexer prefill workspace in
+  vLLM 179dd0fa9, copyright contributors to the vLLM project (Apache-2.0).
+  https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/models/deepseek_v4_1/attention.py
+  The metadata builder and sparse indexer operator come from the same pin.
 - asymmetric_embedding.py uses the vLLM 179dd0fa9 vocabulary embedding,
   DSpark model sharing and V2 runner interfaces. tests/check_asymmetric_native.py
   reads the constructor, loader and lookup from a supplied vLLM source tree.

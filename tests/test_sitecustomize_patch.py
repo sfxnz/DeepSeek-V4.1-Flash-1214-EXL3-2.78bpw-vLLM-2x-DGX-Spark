@@ -28,6 +28,7 @@ REQUIRED = {
     "kernel_block_sizes_mla",
     "extra_page_bump",
     "native_indexer_decode",
+    "indexer_packed_gather",
     "indexer_adaptive",
     "chat_encoder_1214",
     "kv_packed_groups",
