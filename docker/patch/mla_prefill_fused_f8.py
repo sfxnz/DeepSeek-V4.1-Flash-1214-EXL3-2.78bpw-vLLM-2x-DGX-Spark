@@ -251,6 +251,42 @@ def is_shape_eligible(
     return True
 
 
+def _check_fused_bytes(torch, out_f8, ref_f8, scale_u8, ref_sf):
+    """Scan every value, scale and padding byte with bounded temporary storage.
+
+    A full FP32 expansion of a 4096-token result needs 256 MiB before
+    isfinite's own buffers. E4M3FN has exactly two non-finite encodings,
+    0x7f and 0xff. Compare after masking the sign bit for finiteness only.
+    Reduce 128 rows across four output groups at a time, without host
+    synchronization between tiles. Accumulate the tile counts in int64.
+    """
+    if (out_f8.dtype != torch.float8_e4m3fn or ref_f8.dtype != torch.float8_e4m3fn
+            or scale_u8.dtype != torch.uint8 or ref_sf.dtype != torch.uint8
+            or out_f8.shape != ref_f8.shape or scale_u8.shape != ref_sf.shape):
+        raise ValueError("unexpected fused MLA result or reference layout")
+    values = out_f8.view(torch.uint8).reshape(-1)
+    reference = ref_f8.view(torch.uint8).reshape(-1)
+    scales = scale_u8.reshape(-1)
+    ref_scales = ref_sf.reshape(-1)
+    tile = 4 * 128 * 4096
+    counts = []
+    bad = []
+    for i in range(0, len(values), tile):
+        part = values[i : i + tile]
+        counts.append((part == reference[i : i + tile]).sum(dtype=torch.int32))
+        bad.append(((part & 0x7f) == 0x7f).any())
+    scale_counts = [
+        (scales[i : i + tile] == ref_scales[i : i + tile]).sum(dtype=torch.int32)
+        for i in range(0, len(scales), tile)
+    ]
+    same, same_scale, nonfinite = torch.stack((
+        torch.stack(counts).sum(dtype=torch.int64),
+        torch.stack(scale_counts).sum(dtype=torch.int64),
+        torch.stack(bad).sum(dtype=torch.int64),
+    )).tolist()
+    return same / len(values), same_scale / len(scales), not nonfinite
+
+
 def install() -> str:
     """Wrap DeepseekV4FlashInferSM120Attention.forward_mqa for fused SM120 inv-RoPE + F8_128x4."""
     import torch
@@ -483,13 +519,8 @@ def install() -> str:
                     quant_group_size=32,
                     m_bucket=m_bucket,
                 )
-                f8_eq = float((out_f8.view(torch.uint8) == ref_f8.view(torch.uint8)).float().mean().item())
-                sf_eq = float((scale_u8 == ref_sf).float().mean().item())
-                ok = bool(
-                    torch.isfinite(out_f8.float()).all().item()
-                    and f8_eq >= 0.999
-                    and sf_eq >= 0.9999
-                )
+                f8_eq, sf_eq, finite = _check_fused_bytes(torch, out_f8, ref_f8, scale_u8, ref_sf)
+                ok = finite and f8_eq >= 0.999 and sf_eq >= 0.9999
                 if not ok:
                     _disarm(
                         f"self-check mismatch mode={'swa' if swa_only else 'dual'} M={m} M_b={m_bucket} "
