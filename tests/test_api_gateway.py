@@ -825,8 +825,8 @@ class ImageTests(unittest.TestCase):
 
     def test_gateway_over_http_inside_the_image(self) -> None:
         name = f"dsv41-api-gateway-check-{os.getpid()}"
-        subprocess.run(
-            ["docker", "run", "-d", "--name", name, "--network", "none", "--memory", "8g", "--cpus", "4",
+        mock = subprocess.run(
+            ["docker", "run", "--rm", "-d", "--name", name, "--network", "none", "--memory", "8g", "--cpus", "4",
              "-v", f"{ROOT}/docker/patch:/opt/dsv41-patch:ro",
              "-v", f"{ROOT}/docker/patch/sitecustomize.py:/usr/lib/python3.12/sitecustomize.py:ro",
              "-v", f"{ROOT}:/w:ro", "-v", f"{HUB}:/hub:ro", "-e", "HF_HUB_OFFLINE=1", "-e", "VLLM_PLUGINS=vllm_exl3",
@@ -840,7 +840,8 @@ class ImageTests(unittest.TestCase):
                  "check", "--gateway", "/opt/dsv41-gateway/dsv41_gateway.py",
                  "--tokenizer", f"{self.PACK_IN}/tokenizer.json"], capture_output=True, text=True, timeout=1200)
         finally:
-            subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+            subprocess.run(["docker", "stop", "--time", "-1", mock.stdout.decode().strip()],
+                           check=True, capture_output=True)
         self.assertEqual(proc.returncode, 0, proc.stdout[-4000:] + proc.stderr[-2000:])
         self.assertNotIn("FAIL", proc.stdout)
         self.assertIn("PASS render: prompt token IDs", proc.stdout)
