@@ -157,6 +157,8 @@ Use port 8000 if the gateway is disabled. Run a separate wave and choose a fresh
 
 Read the `RESIDENCY` summary and the JSON receipt together.
 
+`full_window_plan` estimates pages for the selected concurrency at the server's full model length. The probe reconstructs the integer per-request page charge from the engine's unrounded planner ratio and adds one shared null page. A negative `spare_pages` can coexist with a successful shorter wave. The estimate is `null` if the labels are missing, change during the run or cannot reproduce the reported capacity.
+
 - `simultaneous_prompt_tokens` requires two distinct generation updates after every stream produced its first token and before any stream produced its last. Every stream must advance between them. The probe checks prompt counts, active requests and live pages, with no queued requests, preemptions or prefix hits.
 - `committed_lower_bound_each` counts the input plus tokens observed before the last qualifying update, excluding the newest token on each stream. This assumes ordered output. The stream and metric counters can lag, so missing progress is inconclusive. `independent_updates` excludes repeated scrapes of the same generation count.
 - `exact` counts full code matches. A passing wave requires every answer to match, along with the overlap and accounting checks. One successful wave establishes evidence for that workload. Repeat under representative arrival patterns before sizing a service.
@@ -294,7 +296,7 @@ python3 tools/build_pack_1214.py assemble --node spark1 --out <out dir> \
 
 The [MIT license](LICENSE) covers the original recipe code. Upstream components retain their own terms. [NOTICE](NOTICE) lists the source files, license notices and artifact checksums.
 
-The residency benchmark and tests use the [sfxnz synthetic needle helpers](https://github.com/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark/blob/54e56d0c3cf4ab625939b7f5480499368f9e0374/tests/quality_eval.py) at `54e56d0` (MIT) and follow the [vLLM project's completion, tokenization and cache metrics interfaces](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm) at `179dd0fa9` (Apache-2.0).
+The residency benchmark and tests use the [sfxnz synthetic needle helpers](https://github.com/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark/blob/54e56d0c3cf4ab625939b7f5480499368f9e0374/tests/quality_eval.py) at `54e56d0` (MIT) and follow the [vLLM project's completion, tokenization and cache metrics interfaces](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm) at `179dd0fa9` (Apache-2.0). The optional page estimate follows the [per-worker KV planner](https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/v1/core/kv_cache_utils.py) at that same revision.
 
 ### Model, runtime and kernels
 

@@ -141,7 +141,7 @@ class Client:
             return reply.read().decode() if path == "/metrics" else json.load(reply)
 
 
-def metrics(text):
+def metrics(text, *, plans=None):
     """Accept the pinned vLLM single-engine Prometheus exposition."""
     result = {}
     for key, name in {**GAUGES, **COUNTERS}.items():
@@ -162,10 +162,31 @@ def metrics(text):
     check(labels.get("kv_offloading_size") == "None", "need KV offloading disabled")
     check(labels.get("block_size") == "64" and pages > 1 and pages == budget // PAGE_BYTES and
           labels.get("cache_dtype") in {"fp8", "fp8_ds_mla"}, "expected packed e23 FP8 KV")
+    if plans is not None:
+        plans.add((pages, labels.get("kv_cache_max_concurrency"), labels.get("kv_cache_size_tokens")))
     result["pool_pages"] = pages
     # V1 BlockPool.get_usage excludes the null page.
     result["live_pages"] = round(result["kv"] * (pages - 1))
     return result
+
+
+def full_window_plan(plans, limit, n):
+    """Invert the e23 planner only when every scrape reports the same exact quote."""
+    if len(plans) != 1 or type(limit) is not int or limit <= 0:
+        return None
+    pages, ratio, tokens = next(iter(plans))
+    try:
+        # v1/core/kv_cache_utils.py uses pool pages / whole pages per
+        # max-length request. Rounded log text cannot support this inversion.
+        ratio, tokens = float(ratio), int(tokens)
+        charge = round(pages / ratio)
+        if charge < 1 or pages / charge != ratio or int(ratio * limit) != tokens:
+            return None
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+        return None
+    needed = 1 + n * charge  # one shared null page
+    return dict(window_tokens=limit, planner_tokens=tokens, pages_each=charge,
+                pages_with_null=needed, spare_pages=pages-needed)
 
 
 def quality_helpers():
@@ -399,7 +420,8 @@ def measure(client, args):
     model = models[0]["id"]
     if models[0].get("max_model_len"):
         check(prompt + generation <= models[0]["max_model_len"], "total exceeds served context length")
-    initial = metrics(client.fetch("/metrics"))
+    plans = set()
+    initial = metrics(client.fetch("/metrics"), plans=plans)
     check(initial["running"] == initial["waiting"] == 0, "engine already in use")
     check_idle_api(client)
     check(n * page_floor(prompt) < initial["pool_pages"], "compressed sources alone exceed KV pool")
@@ -434,7 +456,7 @@ def measure(client, args):
 
     def sample():
         start = now()
-        point = metrics(client.fetch("/metrics"))
+        point = metrics(client.fetch("/metrics"), plans=plans)
         point.update(begin_s=start, end_s=now())
         samples.append(point)
         return point
@@ -480,6 +502,7 @@ def measure(client, args):
         row["exact"] = exact_answer(client.fetch, model, prefix, code)
         cells.append(row)
     result = assess(cells, samples, n, prompt, generation)
+    result["full_window_plan"] = full_window_plan(plans, models[0].get("max_model_len"), n)
     return dict(summary=result, seed=args.seed, streams=cells, samples=samples)
 
 

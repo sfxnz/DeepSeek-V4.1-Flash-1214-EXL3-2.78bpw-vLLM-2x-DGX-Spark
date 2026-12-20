@@ -142,6 +142,26 @@ class ProtocolTests(unittest.TestCase):
             with self.assertRaises(r.ProbeError):
                 r.metrics(bad)
 
+    def test_optional_planner_charge_round_trip(self):
+        for mib, limit, per, tokens, total in ((768, 65536, 4068, 281540, 16273),
+                                                (3840, 500000, 21042, 2076347, 84169),
+                                                (6144, 500000, 30674, 2278965, 122697)):
+            pages = (mib << 20) // r.PAGE_BYTES
+            text = page().replace("402653184", str(mib << 20)).replace("8738", str(pages))
+            fields = f'kv_cache_max_concurrency="{pages / per}",kv_cache_size_tokens="{tokens}",'
+            plans = set()
+            for _ in range(2):
+                r.metrics(text.replace('block_size="64"', fields + 'block_size="64"'), plans=plans)
+            self.assertEqual(r.full_window_plan(plans, limit, 4),
+                             dict(window_tokens=limit, planner_tokens=tokens, pages_each=per,
+                                  pages_with_null=total, spare_pages=pages-total))
+            self.assertLess(r.full_window_plan(plans, limit, 17)["spare_pages"], 0)
+            self.assertIsNone(r.full_window_plan(plans, limit+1, 4))
+            r.metrics(text, plans=plans)
+            self.assertIsNone(r.full_window_plan(plans, limit, 4))
+        for ratio in (None, "None", "0", "nan", "inf", "4.15", "-1"):
+            self.assertIsNone(r.full_window_plan({(87381, ratio, "2076347")}, 500000, 4))
+
     def test_metric_series_and_null_page(self):
         m = r.metrics(page(preemptions=3, finished=5, kv=1))
         self.assertEqual((m["preemptions"], m["finished"], m["waiting"]), (3, 7, 0))
@@ -329,6 +349,23 @@ class EvidenceTests(unittest.TestCase):
             self.assertEqual(len(engine.salts), n)
             self.assertEqual(engine.load_checks, 3)
             self.assertNotIn("vault", json.dumps(result))
+
+    def test_full_window_quote_does_not_cap_a_shorter_wave(self):
+        original = SimulatedEngine.fetch
+
+        def fetch(engine, path, body=None):
+            value = original(engine, path, body)
+            if path == "/v1/models":
+                value["data"][0]["max_model_len"] = 65536
+            if path == "/metrics":
+                quote = f'kv_cache_max_concurrency="{8738 / 5444}",kv_cache_size_tokens="105189",'
+                value = value.replace('block_size="64"', quote + 'block_size="64"')
+            return value
+
+        with mock.patch.object(SimulatedEngine, "fetch", fetch):
+            _, result = wave(8)
+        self.assertTrue(result["summary"]["passed"])
+        self.assertLess(result["summary"]["full_window_plan"]["spare_pages"], 0)
 
     def test_no_overlap_from_early_running_peak(self):
         _, result = wave(8)
