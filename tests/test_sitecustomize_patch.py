@@ -38,6 +38,8 @@ REQUIRED = {
     "rope_runtime",
     "head_inproc",
     "api_inproc",
+    "asymmetric_embedding",
+    "asymmetric_embedding_verify",
     "dspark_alias",
     "compression_ring",
 }
@@ -231,6 +233,27 @@ class SitecustomizeWiringTests(unittest.TestCase):
                         lm_gated.add(name)
         self.assertEqual(required, REQUIRED)
         self.assertEqual(lm_gated, REQUIRED_UNLESS_LM_ONLY)
+
+    def test_selected_residency_requires_the_draft_loader(self) -> None:
+        # The manifest helper visits unconditional calls only. Evaluate just
+        # the mask guard with a recorder so this test never imports vLLM.
+        module = ast.parse(SITE.read_text())
+        guards = [stmt for stmt in module.body if isinstance(stmt, ast.If)
+                  and "DSV41_DSPARK_RESIDENT" in ast.unparse(stmt.test)]
+        self.assertEqual(len(guards), 1)
+        source = compile(ast.Module(body=guards, type_ignores=[]), SITE.name, "exec")
+        plugin = "vllm.v1.worker.gpu.spec_decode.dspark.speculator"
+        for mask in (None, "", "0", ":".join(["0" * 31 + "1"] * 3)):
+            calls = []
+
+            def record(module, name, install, required=False):
+                calls.append((module, name, required))
+
+            env = {} if mask is None else {"DSV41_DSPARK_RESIDENT": mask}
+            fake_os = type("Options", (), {"environ": env})
+            exec(source, {"_on_import": record, "os": fake_os})
+            expected = [] if mask in (None, "", "0") else [(plugin, "dspark_resident", True)]
+            self.assertEqual(calls, expected)
 
     def test_each_sm120_rewrite_is_its_own_patch(self) -> None:
         src = SITE.read_text()
