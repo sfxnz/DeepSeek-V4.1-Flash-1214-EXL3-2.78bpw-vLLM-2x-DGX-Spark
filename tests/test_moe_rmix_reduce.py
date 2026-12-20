@@ -49,6 +49,8 @@ class Policy(unittest.TestCase):
     def test_split_requires_matching_rank_receipts_even_after_boot_cache_hit(self):
         import engagement_audit as audit
         import startup_boot_cache as boot
+        import moe_prefill_tc as tc
+        module = tc.MODULE_PREFIX + tc.source_tag()
         base = {"DSV41_MOE_PREFILL_TC": "1", "DSV41_BOOT_SELFTEST_CACHE": "1"}
         keys = set()
         for fixed, half in ((0, 0), (1, 0), (0, 1), (1, 1)):
@@ -58,14 +60,18 @@ class Policy(unittest.TestCase):
                 continue
             other = "[woa-requant] fp8 einsum engaged\ndsv41: chat encoder 1214 parity engaged\n"
             other += "dsv41: boot self-test cache: hit (9 verify overrides) sig=0123456789abcdef\n"
-            tile = "2176" if fixed else "all"
+            tile = "4096" if fixed else "all"
             receipt = (f"dsv41: moe prefill tc self-check ok (rmix fixed={fixed} fp16_dn={half} "
-                       f"backend=split tile={tile})\n")
+                       f"backend=split tile={tile} module={module})\n")
             head = other + "(APIServer pid=1) " + receipt
             worker = other + "(Worker_TP1 pid=1) " + receipt
             self.assertEqual(audit.audit({"head": head, "worker": worker}, env), [])
             self.assertEqual(audit.audit({"head": head}, dict(env, NNODES="1")), [])
             self.assertTrue(audit.audit({"head": head}, env))
+            self.assertTrue(audit.audit({"head": head, "worker": worker}, base))
+            self.assertTrue(audit.audit({"head": head, "worker": worker.replace(module, "stale")}, env))
+            for stale in (worker.replace(module, "stale"), worker.replace(f" module={module}", "")):
+                self.assertTrue(audit.audit({"head": stale, "worker": stale}, env))
             for bad in (other, worker + receipt, worker.replace("split", "compat"),
                         worker.replace(f"tile={tile}", "tile=1" if fixed else "tile=0"),
                         worker.replace(f"fixed={fixed}", f"fixed={1-fixed}"),

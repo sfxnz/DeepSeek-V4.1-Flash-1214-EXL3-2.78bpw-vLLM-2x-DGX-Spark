@@ -309,13 +309,20 @@ def _check_rmix_prefill(logs: dict[str, str], env) -> list[str]:
     fixed = env.get("DSV41_MOE_RMIX_FIXED") or "0"
     half = env.get("DSV41_MOE_RMIX_FP16_DN") or "0"
     if (fixed, half) == ("0", "0"):
-        return []
+        return [f"{rank}: unexpected mixed-K split self-check with both options off"
+                for rank, text in logs.items() if rank != GATEWAY_RANK and "(rmix fixed=" in text]
     if fixed not in ("0", "1") or half not in ("0", "1"):
         return ["invalid mixed-K prefill policy"]
     marker, = markers(PATCH_DIR / "moe_prefill_tc.py")["LOG_ENGAGED"]
     policy = f"(rmix fixed={fixed} fp16_dn={half} backend=split tile="
     tile = r"[1-9][0-9]*" if fixed == "1" else "all"
-    pattern = re.compile(re.escape(policy) + tile + r"\)")
+    # Require the loaded extension, including a JIT hit, to match this patch tree.
+    source = constants(PATCH_DIR / "moe_prefill_tc.py", ("SOURCES", "MODULE_PREFIX"))
+    digest = hashlib.sha1()
+    for name in source["SOURCES"]:
+        digest.update((PATCH_DIR / name).read_bytes())
+    module = source["MODULE_PREFIX"] + digest.hexdigest()[:12]
+    pattern = re.compile(re.escape(policy) + tile + re.escape(f" module={module})"))
     required = ("head",) if env.get("NNODES") == "1" else ("head", "worker")
     problems = []
     observed = set()

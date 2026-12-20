@@ -271,6 +271,7 @@ FORWARD_ENVS=(
   DSV41_MOE_PREFILL_TC_VERIFY=
   DSV41_MOE_PREFILL_BF16_OUT=
   DSV41_MOE_PREFILL_FP8=
+  DSV41_RMIX_REQUIRED=0
   DSV41_MOE_RMIX_FIXED=0
   DSV41_MOE_RMIX_FP16_DN=0
   DSV41_MHC_PREFILL_FUSED=
@@ -887,12 +888,34 @@ ensure_weights() {
   SNAPSHOT="$snap"
   SNAPSHOT_IN_CONTAINER="$(snapshot_in_container "$snap")"
   log "Using pinned snapshot $SNAPSHOT"
-  if [[ "$QUANTIZATION" == exl3 && "$FORCE_UNSAFE_QUANT" != 1 ]]; then
-    if ! python3 -c 'import json,sys; p=sys.argv[1]; c=json.load(open(p)); q=c.get("quantization_config") or {}; sys.exit(0 if q.get("quant_method")=="exl3" else 1)' \
-      "$SNAPSHOT/config.json"; then
-      echo "Snapshot $SNAPSHOT is not an EXL3 pack (quant_method!=exl3)." >&2
-      exit 1
+  check_routed_pack
+}
+
+# Derive this on each host from the selected snapshot, including on the second
+# worker invocation. A per-expert pack has variable offsets. The stock fused
+# fallback accepts only one K per layer, even when an expert uses fewer bits.
+check_routed_pack() {
+  local kind
+  kind="$(python3 -c '
+import json, sys
+with open(sys.argv[1]) as f:
+    q = json.load(f).get("quantization_config") or {}
+print(("rmix" if q.get("expert_bits_per_expert") else "exl3") if q.get("quant_method") == "exl3" else "other")
+' "$SNAPSHOT/config.json")" || return 1
+  DSV41_RMIX_REQUIRED=0
+  if [[ "$kind" == rmix ]]; then
+    DSV41_RMIX_REQUIRED=1
+    if [[ "$DSV41_MOE_PREFILL_TC" != 1 || "$DSV41_MOE_PREFILL_FP8" != 1 ||
+          "$DSV41_FAST_LOAD" != 1 || "$DSV41_PATCH_STRICT" != 1 ]]; then
+      echo "Per-expert mixed-K requires DSV41_MOE_PREFILL_TC=1 DSV41_MOE_PREFILL_FP8=1 DSV41_FAST_LOAD=1 DSV41_PATCH_STRICT=1." >&2
+      return 1
     fi
+  elif [[ "$DSV41_MOE_RMIX_FIXED" == 1 || "$DSV41_MOE_RMIX_FP16_DN" == 1 ]]; then
+    echo "DSV41_MOE_RMIX options require an EXL3 per-expert mixed-K snapshot." >&2
+    return 1
+  elif [[ "$kind" != exl3 && "$QUANTIZATION" == exl3 && "$FORCE_UNSAFE_QUANT" != 1 ]]; then
+    echo "Snapshot $SNAPSHOT is not an EXL3 pack (quant_method!=exl3)." >&2
+    return 1
   fi
 }
 
@@ -993,9 +1016,10 @@ start_local() {
   if [[ "${SKIP_LOCAL_PREFLIGHT:-0}" != "1" ]]; then
     ensure_image
     ensure_weights
-  elif [[ -z "${SNAPSHOT_IN_CONTAINER:-}" ]]; then
+  else
     SNAPSHOT="$(resolve_snapshot)"
     SNAPSHOT_IN_CONTAINER="$(snapshot_in_container "$SNAPSHOT")"
+    check_routed_pack
   fi
 
   local serve_model

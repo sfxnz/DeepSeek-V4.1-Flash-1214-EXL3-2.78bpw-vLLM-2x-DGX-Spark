@@ -114,15 +114,24 @@ The default 1214 launch uses the checkpoint's causal image layout. Each image oc
 
 ## Memory & KV Cache
 
+For the 1214 mixed-K pack, leave `DSV41_FAST_LOAD=1`,
+`DSV41_MOE_PREFILL_TC=1`, `DSV41_MOE_PREFILL_FP8=1` and `DSV41_PATCH_STRICT=1`
+enabled on both ranks. The launcher reads the snapshot layout and checks
+these prerequisites before starting the model.
+
 Two optional prefill switches target the 1214 mixed-K expert pack. Both require
 `DSV41_MOE_PREFILL_BF16_OUT=0` with the default FP8 tensor-core path.
 `DSV41_MOE_RMIX_FIXED=1` sums independent FP32 slots in router order.
 `DSV41_MOE_RMIX_FP16_DN=1` keeps FP8 gate and up projections and uses FP16
 for the down projection. Both are off by default. A fixed route reduction
 alone cannot guarantee end-to-end reproducibility or better perplexity.
-These options require lazy EXL3 scratch metadata. They fail an affected
-eager prefill if a requested mixed-K kernel is unavailable. Captured
-calls and small decode batches keep their usual path.
+These options require lazy EXL3 scratch metadata. Native P2B still handles
+supported small batches. The mixed-K pack stores different bit widths for
+different experts. The generic EXL3 fallback can only address one bit-width
+pair per layer. When native dispatch declines an eager mixed-K call, the
+tensor-core path uses the per-expert tables even below
+`DSV41_MOE_PREFILL_TC_MIN_ROWS`. An unavailable mixed-K kernel or an
+unsupported graph capture fails explicitly. Keep unsupported widths eager.
 Check the rank logs for the selected `fixed`, `fp16_dn` and `backend` values.
 Both switches off will reuse the original e23 kernel when its ABI and tile
 sizes match the audited source pair. Enabling either switch requires the
@@ -131,10 +140,13 @@ uses one expert sort for either down precision. Fixed mode writes private
 FP32 slots. At 2,177 through 4,096 rows it retains the gate/up projections
 and computes two groups of 2,560 output columns. Longer batches use
 multiple tiles. Valid routes write once and dropped routes contribute zero.
+FP16 down without fixed order uses a single atomic pass. It allocates
+13,824 bytes per row for intermediate activations and 20,480 for the FP32
+output on this pack, plus sorting and worklist storage.
 This implementation expects one routed prefill stream per device, as the
 gate/up scratch is shared. Use `AUDIT=strict` to check both rank receipts.
 Prebuild it or allow a first-use compile before timing.
-Confirm `backend=split` on both ranks.
+Confirm `backend=split`, matching tile sizes and the current kernel module on both ranks.
 
 The [small TP2 validation run](docs/TP2_DIAGNOSTICS.md) combines the experimental switches below and checks direct and gateway cancellation. Use `API_LOCAL_ONLY=1` to bind the HTTP listener to `127.0.0.1` in either topology.
 
@@ -238,7 +250,7 @@ benches/micro.sh --contexts 4096 16384 65536 --runs 2
 | Decode levers | `DSV41_WOA_PREPACK=1` (needs the `dsv41-flash-exl3-sm121:e23-1214` o_proj stage) `DSV41_DSPARK_SPARSE_MARKOV=1` `DSV41_DSPARK_SPARSE_MARKOV_TOPK=1024` `DSV41_DSPARK_MXFP4_GEMV=1` `DSV41_DSPARK_PER_BATCH_DRAFT=1` |
 | Round-3 kernel bundle | `DSV41_P2B_COOP=2` (coop dataflow MoE kernel widened to `P2B_WIDE_ROWS=32` in `dsv41-flash-exl3-sm121:e23-1214`) `DSV41_DENSE_GEMV=1` (`engram_wkv_tp`, `wo_b`, `wo_a M<=20`, `shared_down M<=24`) `DSV41_MHC_DET_SPLITS=16` (`T<=32`) `DSV41_ENGRAM_NATIVE_STAGE=1` (`DSV41_ENGRAM_NATIVE_MAX_TOKENS=32`, threaded for `n>=16`) `DSV41_ENGRAM_EARLY_HASH=1` `DSV41_ATTN_T2R_DEDUP=1` `DSV41_SWA_META_FUSED=1` `DSV41_SWA_META_BATCHED=1` `DSV41_MOE_PREP_FUSED=1` `DSV41_CANDIDATE_MASK_BOUNDED=1` `DSV41_INDEXER_WP_GEMV=1` (set one to `0` to turn it off) |
 | KP add-ons (round 35, on since perf2) | `DSV41_PM_QOS_US=20` (a CPU wake-up latency request through `/dev/cpu_dma_latency`, host-wide while the serve runs) `DSV41_ENGRAM_WKV_TP=1` (Engram wkv column-parallel, half the rows per rank) `DSV41_MHC_DET_OVERLAP=1` (det mHC prenorm GEMM + sinkhorn under the next all-reduce); `0` turns one off |
-| Prefill MoE | `DSV41_MOE_PREFILL_TC=1` `DSV41_MOE_PREFILL_BF16_OUT=1` `DSV41_MOE_PREFILL_FP8=1` (tensor-core EXL3 routed-MoE kernel with fused Cauchy-Schwarz per-row FP8 E4M3 `m16n8k32` v4 gate/up and down kernels, 2-CTA/SM occupancy, L2-slab pre-rotation, and Blackwell hardware bf16x2 `REDG` output epilogue for calls of >= 9 rows, prebuilt in `dsv41-flash-exl3-sm121:e23-1214`; self-checked and verified against the stock path at boot; `DSV41_MOE_PREFILL_FP8=0` restores fp16 `m16n8k16`, `DSV41_MOE_PREFILL_TC=0` restores stock `exl3_moe` / fat path) |
+| Prefill MoE | `DSV41_MOE_PREFILL_TC=1` `DSV41_MOE_PREFILL_BF16_OUT=1` `DSV41_MOE_PREFILL_FP8=1`. The mixed-K kernel in `dsv41-flash-exl3-sm121:e23-1214` uses per-expert bit widths, FP8 E4M3 tensor cores for gate, up and down, and BF16 atomic output. Its default boot check tests for finite outputs on a synthetic input. Measure numerical quality separately. Only uniform-K packs can use `DSV41_MOE_PREFILL_FP8=0` or `DSV41_MOE_PREFILL_TC=0`. |
 | Startup & UMA hygiene | `DSV41_ENGRAM_TOKMAP_CACHE=1` (disk-cached compressed Engram token map), `DSV41_APISERVER_PREWARM=1` (background APIServer prewarm + deferred `freeze_gc_heap`), `DSV41_POST_LOAD_TRIM=1` (post-load + post-capture `gc.collect()` + `malloc_trim(0)`), `DSV41_STARTUP_ZYGOTE=1` (CUDA-clean forkserver zygote), `DSV41_FAST_KV_PLANNER=1` (memoized KV planner), `DSV41_BOOT_SELFTEST_CACHE=1` (content-addressed boot self-test cache), `DSV41_HEADLESS_INPROC=1` (in-process follower worker), `DSV41_VISION_RANK0_ONLY=0` + `DSV41_VISION_LAZY_LOAD=1` (on-demand O_DIRECT Vision + RoCE broadcast), `DSV41_ENGRAM_WKV_COLLAPSE=1` (5x Engram W_kv key collapse) |
 | Prefill mHC fusion | `DSV41_MHC_PREFILL_FUSED=1` (bit-exact fused `mhc_prefill_mega` + `li_mega` + `post_only`/`li_only` + Sinkhorn coef cubin for eager prefill T >= 25, prebuilt in `dsv41-flash-exl3-sm121:e23-1214`; zero TileLang JIT on warmup; self-checked bitwise at boot; `0` = stock TileLang) |
 | Decoder replay (CED prefill skip) | With `DSV41_DECODER_REPLAY_ROWS=2670`, layer 20 writes KV for every eager prefill row and the decoder keeps a suffix. At least 2,414 rows cover the causal receptive field. The 128-row chunk mode approximates it and 0 disables replay. A shared-prefix junction J can add up to 2,606 rows in [J-2542, J+64). Only valid SWA checkpoints can produce later prefix hits. |

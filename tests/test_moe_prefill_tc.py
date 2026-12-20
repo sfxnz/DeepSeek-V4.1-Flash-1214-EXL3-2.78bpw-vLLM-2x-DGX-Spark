@@ -278,6 +278,7 @@ class WrapperTests(unittest.TestCase):
         self.mods = mock.patch.dict(sys.modules, {"torch": torch, "vllm_exl3": pkg, "vllm_exl3.exl3": self.exl3})
         self.mods.start()
         self.addCleanup(self.mods.stop)
+        self.unsupported = tc.unsupported
         self.patches = [
             mock.patch.object(tc, "ext", lambda: "mod"),
             mock.patch.object(tc, "unsupported", lambda layer, x2d, inners: None),
@@ -288,7 +289,8 @@ class WrapperTests(unittest.TestCase):
         for p in self.patches:
             p.start()
             self.addCleanup(p.stop)
-        self.env = mock.patch.dict("os.environ", {"DSV41_MOE_PREFILL_TC_MIN_ROWS": "", "DSV41_MOE_PREFILL_TC_VERIFY": "1"})
+        self.env = mock.patch.dict("os.environ", DSV41_MOE_PREFILL_TC_MIN_ROWS="", DSV41_MOE_PREFILL_TC_VERIFY="1",
+                                   DSV41_P2B_COOP="2")
         self.env.start()
         self.addCleanup(self.env.stop)
 
@@ -351,26 +353,106 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual(out.getvalue().count(f"{tc.LOG_DISARMED} this call: codebook flags"), 1)
         self.assertTrue(tc._STATE["armed"])
 
-    def test_requested_mixed_k_fails_closed_only_for_eager_prefill(self) -> None:
-        env = dict(DSV41_MOE_PREFILL_TC="1", DSV41_MOE_PREFILL_FP8="1",
-                   DSV41_MOE_PREFILL_BF16_OUT="0", DSV41_MOE_RMIX_FIXED="1")
-        with mock.patch.dict("os.environ", env):
-            self.install()
+    def mixed_layer(self):
         layer = self.keyed_layer()
         layer._exl3_is_rmix = True
-        with redirect_stdout(StringIO()), mock.patch.object(tc, "unsupported", return_value="missing K"):
-            self.assertEqual(self.call(8, layer), "stock8")
-            self.capturing = True
-            self.assertEqual(self.call(128, layer), "stock128")
-            self.capturing = False
-            with self.assertRaisesRegex(RuntimeError, "unsupported"):
-                self.call(128, layer)
-        with redirect_stdout(StringIO()), mock.patch.object(tc, "ext", side_effect=RuntimeError("failed build")):
-            with self.assertRaisesRegex(RuntimeError, "failed build"):
-                self.call(128, layer)
-            with self.assertRaisesRegex(RuntimeError, "disarmed"):
-                self.call(128, layer)
-            self.assertEqual(self.call(8, layer), "stock8")
+        self.exl3.get_moe_kernel_backend = lambda: "native"
+        self.exl3._apply_native_fused_moe = mock.Mock(
+            side_effect=lambda x, *args: f"p2b{x.shape[0]}" if x.shape[0] <= 32 else None
+        )
+        return layer
+
+    def test_mixed_k_never_uses_uniform_fallback(self) -> None:
+        # Simulate a successful boot followed by calls near the P2B boundary.
+        orig = self.exl3.apply_exl3_fused_moe
+        for bf16, fixed, half in ((1, 0, 0), (0, 0, 0), (0, 1, 0), (0, 0, 1), (0, 1, 1)):
+            env = dict(DSV41_MOE_PREFILL_TC="1", DSV41_MOE_PREFILL_FP8="1",
+                       DSV41_MOE_PREFILL_BF16_OUT=str(bf16), DSV41_MOE_RMIX_FIXED=str(fixed),
+                       DSV41_MOE_RMIX_FP16_DN=str(half), DSV41_MOE_PREFILL_TC_MIN_ROWS="64")
+            self.exl3.apply_exl3_fused_moe = orig
+            self.calls.clear()
+            with self.subTest(bf16=bf16, fixed=fixed, half=half), mock.patch.dict("os.environ", env), \
+                    mock.patch.dict(tc._STATE, armed=True, checked=True), redirect_stdout(StringIO()):
+                self.install()
+                layer = self.mixed_layer()
+                self.capturing = False
+                for rows in (1, 8, 16, 32):
+                    self.assertEqual(self.call(rows, layer), f"p2b{rows}")
+                for rows in (33, 49, 63, 64, 2048):
+                    self.assertEqual(self.call(rows, layer), f"tc{rows}")
+                self.capturing = True
+                for rows in (1, 8, 16, 32):
+                    self.assertEqual(self.call(rows, layer), f"p2b{rows}")
+                with self.assertRaisesRegex(RuntimeError, "capture"):
+                    self.call(33, layer)
+                self.capturing = False
+                with mock.patch.object(tc, "unsupported", return_value="missing K"):
+                    with self.assertRaisesRegex(RuntimeError, "unsupported"):
+                        self.call(49, layer)
+                with mock.patch.object(tc, "ext", side_effect=RuntimeError("failed build")):
+                    with self.assertRaisesRegex(RuntimeError, "failed build"):
+                        self.call(128, layer)
+                    with self.assertRaisesRegex(RuntimeError, "disarmed"):
+                        self.call(128, layer)
+                    self.assertEqual(self.call(8, layer), "p2b8")
+                self.assertEqual(self.calls, [("tc", n) for n in (33, 49, 63, 64, 2048)])
+                self.assertEqual(self.exl3._FUSED_TEMP_CACHE, {})
+
+    def test_mixed_k_explicit_eager_without_cooperative_native(self) -> None:
+        with mock.patch.dict("os.environ", DSV41_MOE_PREFILL_FP8="1"):
+            self.install()
+        layer = self.mixed_layer()
+        with mock.patch.dict(tc._STATE, checked=True):
+            for coop, backend in (("0", "native"), ("1", "native"), ("2", "exllamav3")):
+                with self.subTest(coop=coop, backend=backend), mock.patch.dict("os.environ", DSV41_P2B_COOP=coop):
+                    self.exl3.get_moe_kernel_backend = mock.Mock(return_value=backend)
+                    self.capturing = False
+                    self.assertEqual(self.call(1, layer), "tc1")
+                    self.capturing = True
+                    with self.assertRaisesRegex(RuntimeError, "capture"):
+                        self.call(1, layer)
+        self.exl3._apply_native_fused_moe.assert_not_called()
+        self.assertEqual(self.exl3._FUSED_TEMP_CACHE, {})
+
+    def test_mixed_k_declined_native_and_nonfinite_self_check(self) -> None:
+        with mock.patch.dict("os.environ", DSV41_MOE_PREFILL_FP8="1"):
+            self.install()
+        layer = self.mixed_layer()
+        self.exl3._apply_native_fused_moe = mock.Mock(return_value=None)
+        self.capturing = True
+        with self.assertRaisesRegex(RuntimeError, "capture"):
+            self.call(8, layer)
+        self.capturing = False
+        with redirect_stdout(StringIO()), mock.patch.object(
+                sys.modules["torch"], "isfinite", create=True,
+                return_value=types.SimpleNamespace(all=lambda: False)):
+            with self.assertRaisesRegex(RuntimeError, "self-check"):
+                self.call(8, layer)
+        self.assertFalse(tc._STATE["armed"])
+        self.assertEqual(self.calls, [("tc", 256)])
+        self.assertEqual(self.exl3._FUSED_TEMP_CACHE, {})
+
+    def test_mixed_k_unsupported_precision_never_uses_uniform_fallback(self) -> None:
+        layer = self.mixed_layer()
+        layer._exl3_intermediate_local = 1152
+        layer._exl3_hidden_size = 5120
+        layer._exl3_codebook_flags = (True, False) * 3
+        x = types.SimpleNamespace(shape=(49, 5120), dtype="bf16", device="cuda",
+                                  dim=lambda: 2, is_cuda=True)
+        orig = self.exl3.apply_exl3_fused_moe
+        for mode in ("0", "2"):
+            self.exl3.apply_exl3_fused_moe = orig
+            env = dict(DSV41_MOE_PREFILL_TC="1", DSV41_MOE_PREFILL_FP8=mode,
+                       DSV41_MOE_PREFILL_BF16_OUT="1")
+            with self.subTest(mode=mode), mock.patch.dict("os.environ", env), \
+                    mock.patch.object(tc, "unsupported", self.unsupported), \
+                    mock.patch.object(sys.modules["torch"], "bfloat16", "bf16", create=True), \
+                    redirect_stdout(StringIO()):
+                self.install()
+                with self.assertRaisesRegex(RuntimeError, "DSV41_MOE_PREFILL_FP8=1"):
+                    self.exl3.apply_exl3_fused_moe(x, "ids", "w", layer, [None] * 384, None, 10.)
+                self.assertEqual(self.calls, [])
+                self.assertEqual(self.exl3._FUSED_TEMP_CACHE, {})
 
     def test_self_check_failure_disarms(self) -> None:
         self.install()

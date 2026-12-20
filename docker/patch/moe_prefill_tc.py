@@ -36,6 +36,9 @@ Top-level imports are stdlib only; decode_levers.install() calls install() when 
 For 1214 mixed-K layers DSV41_MOE_RMIX_FIXED=1 reduces separate FP32 router slots.
 DSV41_MOE_RMIX_FP16_DN=1 independently uses FP16 for the down projection.
 Both options retain the existing native decode path. See moe_rmix_reduce.py.
+The stock fallback above requires one K pair per layer. For per-expert K,
+a native decline always uses the mixed-K eager kernel regardless of MIN_ROWS.
+A failed kernel or an unsupported capture cannot use the uniform-K fallback.
 """
 
 from __future__ import annotations
@@ -300,7 +303,7 @@ def unsupported(layer, x2d, inners) -> str | None:
     if flags != (True, False, True, False, True, False):
         return f"codebook flags {flags} (MCG only)"
     if getattr(layer, "_exl3_is_rmix", False):
-        if fp8_mode() != 1:
+        if _STATE["fp8_mode"] != 1:
             return "rmix requires DSV41_MOE_PREFILL_FP8=1"
         if getattr(layer, "_exl3_k_gu_arr", None) is None or getattr(layer, "_exl3_k_d_arr", None) is None:
             return "missing rmix K arrays"
@@ -574,8 +577,9 @@ def install() -> str:
                     ))
                 _STATE["verify_left"] = 0
                 backend = "split" if split else "compat"
+                module = getattr(mod, "__name__", "unknown")
                 print(f"{LOG_ENGAGED} (rmix fixed={int(fixed)} fp16_dn={int(half)} "
-                      f"backend={backend} tile={tile if fixed else 'all'})", flush=True)
+                      f"backend={backend} tile={tile if fixed else 'all'} module={module})", flush=True)
                 return True
             if not torch.isfinite(out).all():
                 _disarm("rmix self-check produced non-finite values")
@@ -598,20 +602,33 @@ def install() -> str:
 
     def apply_exl3_fused_moe(x2d, ids, weights, layer, inners, expert_map, limit=None):
         args = (x2d, ids, weights, layer, inners, expert_map, limit)
-        if _STATE["bypass"]:
+        mixed = getattr(layer, "_exl3_is_rmix", False)
+        if _STATE["bypass"] and not mixed:
             return orig(*args)  # inside a reference call (stock's own 2048-row re-slices)
-        if int(x2d.shape[0]) < _STATE["min_rows"] or torch.cuda.is_current_stream_capturing():
-            return fallback(*args)
-        required = _STATE["rmix_policy"] and getattr(layer, "_exl3_is_rmix", False)
+        capturing = torch.cuda.is_current_stream_capturing()
+        if capturing or int(x2d.shape[0]) < _STATE["min_rows"]:
+            if not mixed:
+                return fallback(*args)
+            # vllm-exl3 d3cfd39 tries P2B before this wrapper. Direct callers
+            # also need native decode. Its generic exl3_moe fallback accepts
+            # only one K pair for the entire layer, incompatible with the pool.
+            if os.environ.get("DSV41_P2B_COOP") == "2" and exl3.get_moe_kernel_backend() == "native":
+                native = exl3._apply_native_fused_moe(*args)
+                if native is not None:
+                    layer._exl3_last_apply = "native"
+                    return native
+            if capturing:
+                raise RuntimeError("mixed-K graph capture requires native P2B dispatch")
+            # Eager calls declined by P2B still need the per-expert K tables.
         if not _STATE["armed"]:
-            if required:
-                raise RuntimeError("requested mixed-K prefill was disarmed")
+            if mixed:
+                raise RuntimeError("mixed-K prefill was disarmed")
             return fallback(*args)
         reason = unsupported(layer, x2d, inners)
         if reason is not None:
             _note(reason)
-            if required:
-                raise RuntimeError(f"requested mixed-K prefill is unsupported: {reason}")
+            if mixed:
+                raise RuntimeError(f"mixed-K prefill is unsupported: {reason}")
             return fallback(*args)
         # Only accumulate directly into shared_out once boot self-check and verify calls
         # are complete (isolated buffer during check/verify/fallback prevents any mutation).
@@ -623,15 +640,16 @@ def install() -> str:
             if not _STATE["checked"]:
                 _STATE["checked"] = True
                 if not self_check(mod, layer, inners, x2d, limit):
+                    if mixed:
+                        raise RuntimeError("mixed-K prefill self-check failed")
                     return fallback(*args)
             if cand_acc is not None:
                 out = run(mod, x2d, ids, weights, layer, inners, expert_map, limit, map_local, acc_out=cand_acc)
             else:
                 out = run(mod, x2d, ids, weights, layer, inners, expert_map, limit, map_local)
-        except Exception as exc:  # noqa: BLE001 - the stock path keeps serving
+        except Exception as exc:  # noqa: BLE001 - only uniform K supports the stock path
             _disarm(f"{type(exc).__name__}: {exc}"[:300])
-            if required:
-                # A silently changed reduction order invalidates a numerical run.
+            if mixed:
                 raise
             return fallback(*args)
         if cand_acc is not None and out is cand_acc:

@@ -268,7 +268,7 @@ class WiringTests(unittest.TestCase):
                  and getattr(s.value.args[1], "value", None) == "decode_levers"]
         self.assertEqual(len(hooks), 1)
         source = compile(ast.Module(body=hooks, type_ignores=[]), "sitecustomize.py", "exec")
-        for key in (None, "DSV41_MOE_RMIX_FIXED", "DSV41_MOE_RMIX_FP16_DN"):
+        for key in (None, "DSV41_RMIX_REQUIRED", "DSV41_MOE_RMIX_FIXED", "DSV41_MOE_RMIX_FP16_DN"):
             hook = mock.Mock()
             exec(source, {"os": types.SimpleNamespace(environ={key: "1"} if key else {}), "_on_import": hook})
             hook.assert_called_once_with("vllm.v1.worker.gpu_worker", "decode_levers",
@@ -287,7 +287,9 @@ class WiringTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"moe_prefill_tc": tc}), redirect_stdout(StringIO()) as report:
             dl.install(env)
             self.assertIn("lever is OFF", report.getvalue())
-            for flag in ("DSV41_MOE_RMIX_FIXED", "DSV41_MOE_RMIX_FP16_DN"):
+            with self.assertRaisesRegex(RuntimeError, "requires DSV41_MOE_PREFILL_TC"):
+                dl.install({"DSV41_RMIX_REQUIRED": "1", "DSV41_MOE_PREFILL_TC": "0"})
+            for flag in ("DSV41_RMIX_REQUIRED", "DSV41_MOE_RMIX_FIXED", "DSV41_MOE_RMIX_FP16_DN"):
                 with self.assertRaisesRegex(RuntimeError, "requires lazy"):
                     dl.install({**env, flag: "1"})
 
