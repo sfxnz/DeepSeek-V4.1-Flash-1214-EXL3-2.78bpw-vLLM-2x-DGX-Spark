@@ -1910,6 +1910,44 @@ class RecipeOpsTests(unittest.TestCase):
             self.assertEqual(args[args.index("--kv-cache-memory") + 1], pin)
             self.assertEqual(list(args[-len(extras.split()):]), extras.split())
 
+    def test_early_kv_reservation_accounts_for_multimodal_ipc_before_allocating(self) -> None:
+        import sys
+        from types import SimpleNamespace as NS
+        from unittest.mock import Mock, patch
+
+        guard = _load_tool("docker/patch/kv_prealloc.py", "kv_prealloc")
+        pin = 6 << 30
+        remaining = pin - (1 << 30)
+        ipc = Mock(return_value=remaining)
+        zeros = Mock()
+
+        class Worker:
+            def load_model(self):
+                return "loaded"
+
+        w = Worker()
+        w.cache_config = NS(kv_cache_memory_bytes=pin)
+        w.model_config = NS(multimodal_config=object())
+        w.parallel_config = NS(_api_process_count=2)
+        w.device = "cuda"
+        modules = {"torch": NS(zeros=zeros, int8=object()),
+                   "vllm.v1.worker": NS(gpu_worker=NS(Worker=Worker)),
+                   "vllm.multimodal.gpu_ipc_memory": NS(reserve_mm_ipc_gpu_memory=ipc)}
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, {
+            "KV_CACHE_MEMORY": str(pin), guard.ENV_BYTES: str(pin),
+        }):
+            self.assertEqual(guard.install(), "armed")
+            with self.assertRaisesRegex(RuntimeError, "post-IPC"):
+                w.load_model()
+            ipc.assert_called_once_with(pin, w.model_config.multimodal_config, 2)
+            with patch.object(w.cache_config, "kv_cache_memory_bytes", pin * 2):
+                with self.assertRaisesRegex(RuntimeError, "differs from KV_CACHE_MEMORY"):
+                    w.load_model()
+            zeros.assert_not_called()
+            os.environ[guard.ENV_BYTES] = str(remaining)
+            self.assertEqual(w.load_model(), "loaded")
+            zeros.assert_called_once_with(remaining, dtype=modules["torch"].int8, device="cuda")
+
     def test_stock_kv_budget_checks_actual_backing_per_rank(self) -> None:
         from types import SimpleNamespace as NS
         from unittest.mock import Mock, patch

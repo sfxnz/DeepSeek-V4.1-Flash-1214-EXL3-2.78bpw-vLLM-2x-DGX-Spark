@@ -147,6 +147,20 @@ def _wrap_zeros() -> None:
     _STATE["driver_installed"] = True
 
 
+def _check_reservation(worker, nbytes: int, pin: int) -> None:
+    """Apply the same IPC allowance as e23 before allocating the early buffer."""
+    from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
+
+    if worker.cache_config.kv_cache_memory_bytes != pin:
+        raise RuntimeError("effective vLLM KV budget differs from KV_CACHE_MEMORY")
+    remaining = reserve_mm_ipc_gpu_memory(
+        pin, worker.model_config.multimodal_config,
+        getattr(worker.parallel_config, "_api_process_count", 1),
+    )
+    if nbytes > remaining:
+        raise RuntimeError("early KV preallocation exceeds the post-IPC worker budget")
+
+
 def _wrap_worker() -> None:
     if _STATE["installed"]:
         return
@@ -165,6 +179,8 @@ def _wrap_worker() -> None:
     def load_model(self, *args, **kwargs):
         nbytes = enabled()
         if nbytes and not _STATE["allocated"]:
+            if "KV_CACHE_MEMORY" in os.environ:
+                _check_reservation(self, nbytes, int(os.environ["KV_CACHE_MEMORY"]))
             try:
                 device = getattr(self, "device", None)
                 if device is None:
