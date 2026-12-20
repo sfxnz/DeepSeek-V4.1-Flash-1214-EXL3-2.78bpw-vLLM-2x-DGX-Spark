@@ -191,8 +191,11 @@ def main(argv=None) -> int:
     import vllm.tokenizers.deepseek_v41 as tok
     import vllm.tokenizers.deepseek_v41_encoding as enc
 
-    patched = "dsv41-chat-encoder-1017" in Path(enc.__file__).read_text()
-    results = [("image encoder carries the 1017 patch marker", patched, enc.__file__)]
+    ids = vector_ids(tests_dir)
+    results = [("all five 1214 vectors present", ids == [1, 2, 3, 4, 5], repr(ids))]
+    for name, module in (("encoder", enc), ("tokenizer", tok)):
+        patched = "dsv41-chat-encoder-1214" in Path(module.__file__).read_text()
+        results.append((f"image {name} carries the 1214 patch marker", patched, module.__file__))
     results += check_encoder(enc, tests_dir)
     results += check_serving(tok, tests_dir, enc)
     return report(results)

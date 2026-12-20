@@ -12,12 +12,13 @@ runs it on the head node in front of vLLM:
        the template's special-token ranges encode as special tokens, so a spelling like <｜User｜> in
        request text stays plain text (docs/tokenizer.md). The pack spells id 129264 <｜deepseek_image｜>,
        hence SpecialTokens(image=...).
-    3. Images keep vLLM's pixel pipeline: the original bytes go to vLLM as data URLs, in the order of the
-       prompt's placeholders (vLLM binds images to placeholders in order). URL images are fetched here
+    3. Images keep vLLM's pixel pipeline. Only explicit low detail sends the resolver's resized bytes,
+       since the token endpoint does not carry the detail flag. Other images keep their original bytes.
+       Data URLs follow the order of the prompt's placeholders. URL images are fetched here
        within the API's count and byte limits (DSV41_GATEWAY_BLOCK_PRIVATE_URLS=1 refuses loopback,
        private, link-local, multicast and reserved addresses, redirects included, and refuses any request
-       bound for vLLM that names an http(s) media URL). The API's image token count, plus one token per
-       image for vLLM's alignment pad, resolves max_tokens (8192 / 65536 / 131072 at max effort, capped).
+       bound for vLLM that names an http(s) media URL). The 1214 layout computes the token count from
+       the forwarded bytes. The legacy layout preserves the API estimate and one extra token per image.
     4. The token IDs stream from vLLM's /inference/v1/generate (VLLM_ENABLE_SCALE_OUT_ENDPOINTS=1) with
        the API's temperature, top_p, max_tokens, seed and logprobs, the structured outputs of
        constraints.py, and the vLLM sampling extras of PASS_THROUGH. Each token-ID delta feeds the API's
@@ -41,12 +42,12 @@ DSV41_GATEWAY_STRICT=1 returns the API's error instead of falling back. GET /hea
 route is proxied to vLLM as is (raw path, query, headers, body), except vLLM's scale-out routes, which
 serve the gateway only (404).
 
-The protocol core needs deepseek_recipe only; the HTTP layer (make_app: starlette, httpx, uvicorn of the
-serve image) is imported when the server starts. Run it with the image's sitecustomize masked (that
-imports vLLM and torch at interpreter start):
+Text conversion needs deepseek_recipe only. The 1214 image path also uses the serve image's Pillow
+to read image dimensions. The HTTP layer imports starlette, httpx and uvicorn at server startup.
+Run with the image's sitecustomize masked to avoid importing vLLM and torch at interpreter start.
 
     python3 dsv41_gateway.py --host 0.0.0.0 --port 8000 --tokenizer <pack>/tokenizer.json \\
-        --served-model-name deepseek-ai/DeepSeek-V4.1-Flash-1214
+        --served-model-name deepseek-ai/DeepSeek-V4.1-Flash-1214 --vision-no-pad 1
 """
 from __future__ import annotations
 
@@ -57,6 +58,7 @@ import concurrent.futures
 import contextlib
 import ipaddress
 import json
+import math
 import os
 import re
 import sys
@@ -67,6 +69,7 @@ import uuid
 import deepseek_recipe as d
 
 from constraints import FALLBACK, structured_outputs_for
+from tool_calls import MalformedToolCall, ToolArguments, ToolGuard, tool_vocabulary
 
 ENV_UPSTREAM = "DSV41_GATEWAY_UPSTREAM"
 ENV_STRICT = "DSV41_GATEWAY_STRICT"
@@ -256,6 +259,56 @@ def data_url_bytes(url: str) -> bytes:
     return urllib.parse.unquote_to_bytes(data)
 
 
+def _grid_tokens_1214(width: int, height: int) -> int:
+    """DeepSeek 1214's patch grid, including the newline per row and both delimiters.
+
+    See DeepSeek's MIT reference inference/image_processor.py at 8108c1f4.
+    The decoder sees groups of 3x3 patches of 14x14 pixels. Exact rounding
+    matters both when lifting tiny inputs and when fitting oversized ones.
+    """
+    minimum, patch, downsample, budget = 295936, 14, 3, 1024
+    if width * height < minimum:
+        scale = (minimum / (width * height)) ** 0.5
+        width, height = int(width * scale), int(height * scale)
+    cell = patch * downsample
+    rows, cols = (height + cell - 1) // cell, (width + cell - 1) // cell
+    count = 2 + rows * (cols + 1)
+    if count <= budget:
+        return count
+
+    # Solve rows * (cols + 1) = budget - 2 at the source aspect ratio.
+    # On this path the checkpoint floors to full patches before grouping.
+    aspect = height / width
+    limit = math.sqrt((budget - 2) / aspect + 0.25) - 0.5
+    rows, cols = int(limit * aspect), int(limit)
+    if rows == 0 or cols == 0:
+        return budget  # single row (1 x 1021) or column (511 x 1)
+    scale = min(cols * cell / width, rows * cell / height)
+    rows = (int(height * scale / patch) + downsample - 1) // downsample
+    cols = (int(width * scale / patch) + downsample - 1) // downsample
+    return 2 + rows * (cols + 1)
+
+
+def _image_tokens_1214(blob: bytes) -> int:
+    """Inspect the image vLLM receives. Preserve its original encoded bytes."""
+    from io import BytesIO
+
+    from PIL import Image
+
+    try:
+        with Image.open(BytesIO(blob)) as image:
+            width, height = image.size
+            # vLLM normalizes EXIF orientation. A PNG's eXIf chunk can
+            # follow IDAT. Skip getexif() when absent to avoid a full decode.
+            if image.format != "PNG" or b"eXIf" in blob:
+                with contextlib.suppress(Exception):  # vLLM ignores malformed EXIF
+                    if image.getexif().get(274) in (5, 6, 7, 8):
+                        width, height = height, width
+    except (Image.DecompressionBombError, OSError, SyntaxError, ValueError) as exc:
+        raise ValueError("cannot read image dimensions") from exc
+    return _grid_tokens_1214(width, height)
+
+
 def api_logprobs(content: list, top_n: int) -> list:
     """vLLM's token-ID logprobs -> one (logprob, [(id, logprob)] best first) per token.
 
@@ -302,8 +355,9 @@ async def events_after(first):
 class Prepared:
     """One converted request: the /inference/v1/generate body and what the response needs."""
 
-    def __init__(self, protocol, converted, model, prompt_tokens, greq, prompt, n_images):
+    def __init__(self, protocol, converted, model, prompt_tokens, greq, prompt, n_images, parallel=True, required=False):
         self.protocol, self.converted, self.model = protocol, converted, model
+        self.parallel, self.required = parallel, required
         self.id = ID_PREFIX[protocol] + uuid.uuid4().hex
         self.greq = {"request_id": self.id, **greq}
         self.prompt_tokens, self.prompt, self.n_images = prompt_tokens, prompt, n_images
@@ -316,14 +370,16 @@ class Prepared:
 class Gateway:
     def __init__(self, tokenizer: str, served_name: str, *, upstream: str = DEFAULT_UPSTREAM,
                  max_model_len: int = DEFAULT_MAX_MODEL_LEN, strict: bool = False,
-                 block_private_urls: bool = False):
+                 block_private_urls: bool = False, vision_no_pad: bool = False):
         self.served_name, self.upstream = served_name, upstream.rstrip("/")
+        self.vision_no_pad = vision_no_pad
         self.max_model_len, self.strict, self.block_private_urls = max_model_len, strict, block_private_urls
         special = d.SpecialTokens(image=PACK_IMAGE_TOKEN)
         self.options = d.ConversionOptions(default_thinking_mode=False).with_special_tokens(
             special).with_model_versions_by_name(
             dict.fromkeys((served_name, *MODEL_NAMES), d.ModelVersion.DeepseekV41Flash))
         self.tokenizer = d.Tokenizer.from_file(tokenizer)
+        self.tool_symbols = tool_vocabulary(tokenizer)
         self.encoding = d.DeepseekV41Encoding().with_special_tokens(special).with_tokenizer(self.tokenizer)
         (self.eos,) = self.tokenizer.encode(d.SpecialToken.Eos.default_str())
         self.fetcher = d.ReqwestImageFetcher()
@@ -371,12 +427,26 @@ class Gateway:
         if n_images:
             adjust, parts = await asyncio.get_running_loop().run_in_executor(
                 IMAGE_EXECUTOR, self.images, rendered.image_sources)
+        prompt_tokens = len(ids) + adjust
+        alignment_budget = 0 if self.vision_no_pad else n_images
         context_error = None
         try:
-            max_tokens = cr.resolve_max_tokens(len(ids) + adjust + n_images, self.max_model_len)
+            max_tokens = cr.resolve_max_tokens(prompt_tokens + alignment_budget, self.max_model_len)
         except d.ConversionError as e:  # the API's context-limit 400 (vLLM would reject it too)
             max_tokens, context_error = None, ApiError(e.status_code, json.loads(e.body))
-        constraint = structured_outputs_for(cr, thinking=cr.conversation.thinking_mode)
+        # The pinned wheel accepts these fields but does not enforce either of them.
+        choice = body.get("tool_choice")
+        # Messages "any" converts to auto in 0.2.0. Keep the client's requirement
+        # even when a backend returns a normal text stop or an empty response.
+        required = (choice == "required" or cr.parsing_options.starts_in_tool_calls
+                    or (isinstance(choice, dict) and choice.get("type") in ("function", "tool", "any")))
+        if required and not cr.parsing_options.parse_tool_calls:
+            raise ApiError(400, error_body("A required tool choice needs a declared tool"))
+        if protocol == "messages":
+            parallel = not (isinstance(choice, dict) and choice.get("disable_parallel_tool_use") is True)
+        else:
+            parallel = body.get("parallel_tool_calls") is not False
+        constraint = structured_outputs_for(cr, thinking=cr.conversation.thinking_mode, parallel=parallel)
         if constraint is FALLBACK:
             raise Fallback("structured output needs vLLM's grammar gating")
         io = cr.inference_options
@@ -392,7 +462,7 @@ class Gateway:
                 "stream_options": {"include_usage": True}}
         if parts:
             greq["content_parts"] = parts
-        prep = Prepared(protocol, cr, model, len(ids) + adjust, greq, rendered.prompt, n_images)
+        prep = Prepared(protocol, cr, model, prompt_tokens, greq, rendered.prompt, n_images, parallel, required)
         prep.context_error = context_error  # /dsv41/render still answers (max_tokens null)
         return prep
 
@@ -423,7 +493,7 @@ class Gateway:
         return cr, model, rendered, ids
 
     def images(self, sources) -> tuple[int, list]:
-        """The API's image token adjustment, and vLLM content parts carrying each original image as a
+        """The API's image token adjustment, and vLLM content parts carrying each image as a
         data URL in placeholder order (IMAGE_EXECUTOR). URL images are fetched once, here, within the API's
         count and total-size limits; the API's resolver then checks and preprocesses them in one call."""
         if len(sources) > MAX_IMAGES:
@@ -443,8 +513,21 @@ class Gateway:
                     blob = s.data if s.kind == "bytes" else None
                     api_sources.append(s)
                 blobs.append(blob)
-            adjust = self.resolver.resolve(api_sources, d.ImageQuota()).image_token_adjustment()
-            blobs = [b if b is not None else data_url_bytes(s.data_url) for b, s in zip(blobs, sources)]
+            resolved = self.resolver.resolve(api_sources, d.ImageQuota())
+            # vLLM infers the image token count from the bytes it receives.
+            # Use exactly the low-detail pixels that contributed to the budget.
+            low = resolved.images if any(s.detail == "low" for s in sources) else None
+            for i, s in enumerate(sources):
+                if s.detail == "low":
+                    blobs[i] = low[i].data
+                elif blobs[i] is None:
+                    blobs[i] = data_url_bytes(s.data_url)
+            # The resolver sizes its own copy. With high or automatic detail
+            # the engine sees the original, whose rounded grid can differ.
+            if self.vision_no_pad:
+                adjust = sum(_image_tokens_1214(blob) - 1 for blob in blobs)
+            else:
+                adjust = resolved.image_token_adjustment()
         except d.ImageError as e:
             if e.kind == "DestinationRejected":  # never hand the URL to vLLM, which would fetch it
                 raise ApiError(400, error_body(str(e))) from None
@@ -453,7 +536,7 @@ class Gateway:
             self.reject(400, error_body(str(e)), f"image {e.kind}")
         except d.CalcResizeError as e:
             self.reject(500, error_body(str(e), "internal_error"), "image token budget")
-        except ValueError as e:  # a data URL the API took that Python cannot decode
+        except ValueError as e:
             self.reject(400, error_body(f"image data URL: {e}"), "image data URL")
         return adjust, [{"type": "image_url", "url": "data:application/octet-stream;base64,"
                          + base64.b64encode(b).decode()} for b in blobs]
@@ -483,8 +566,11 @@ class Gateway:
         early when the processor finishes before vLLM does (a stop sequence): the caller then closes
         the upstream stream, which aborts the request."""
         req_cls, _ = PROTOCOLS[prep.protocol]
+        options = prep.converted.parsing_options
+        guard = (ToolGuard(self.tool_symbols, options, prep.parallel, prep.converted.conversation.tools, prep.required)
+                 if options.parse_tool_calls else None)
         proc = d.StreamProcessor(req_cls.chunk_generator(prep.converted, prep.id, prep.model),
-                                 prep.converted.parsing_options, self.tokenizer)
+                                 options, self.tokenizer)
         try:
             for ch in proc.push(d.InferenceChunk.ready(prompt_usage=d.PromptUsage(prompt_tokens=prep.prompt_tokens))):
                 yield ch
@@ -500,47 +586,60 @@ class Gateway:
                     finish = c.get("finish_reason") or finish
                     if c.get("finish_reason") == "stop" and ids and ids[-1] == self.eos:
                         ids, lps = ids[:-1], lps and lps[:-1]  # the API never pushes the stop token
-                    if ids:
-                        for ch in proc.push(d.InferenceChunk.tokens(ids, lps)):
-                            yield ch
-                    if proc.finished:
-                        return
+                    batches = guard.chunks(ids, lps, finish) if guard else ((ids, lps),)
+                    for batch, probs in batches:
+                        if batch:
+                            output = proc.push(d.InferenceChunk.tokens(batch, probs))
+                            for ch in guard.checked(output) if guard else output:
+                                yield ch
+                        if proc.finished:
+                            return
                 if ev.get("usage"):
                     prep.cached = (ev["usage"].get("prompt_tokens_details") or {}).get("cached_tokens") or 0
             if finish not in FINISH:  # an engine abort or shutdown (vLLM drops a token-less abort output)
                 raise bad_upstream(f"ended the stream without a stop or length finish ({finish})")
-            for ch in proc.push(d.InferenceChunk.finish(FINISH[finish])) + proc.finish():
+            output = proc.push(d.InferenceChunk.finish(FINISH[finish])) + proc.finish()
+            for ch in guard.checked(output, truncated=finish == "length") if guard else output:
                 yield ch
+        except MalformedToolCall as exc:
+            raise ApiError(503, error_body(f"{exc}. Please retry.", "internal_error")) from exc
         finally:
             proc.close()
 
-    def with_cache_hits(self, prep: Prepared, text: str) -> str:
-        """Write vLLM's prefix-cache hits into the usage the processor computed with none (vLLM reports
-        them only in its final usage chunk, after the processor's start event)."""
-        if not prep.cached:
+    def wire_json(self, prep: Prepared, text: str) -> str:
+        """Update protocol metadata only. Tool inputs may contain identically named fields."""
+        serial = prep.protocol == "responses" and not prep.parallel and '"parallel_tool_calls"' in text
+        if not serial and not (prep.cached and '"usage":' in text):
             return text
-        p, c = prep.prompt_tokens, min(prep.cached, prep.prompt_tokens)
-        cached = '{"cached_tokens":%d}'
-        edits = {
-            "chat": (('"prompt_tokens_details":' + cached % 0, '"prompt_tokens_details":' + cached % c),
-                     ('"prompt_cache_hit_tokens":0', f'"prompt_cache_hit_tokens":{c}'),
-                     (f'"prompt_cache_miss_tokens":{p}', f'"prompt_cache_miss_tokens":{p - c}')),
-            "messages": ((f'"input_tokens":{p},"cache_creation_input_tokens":0,"cache_read_input_tokens":0',
-                          f'"input_tokens":{p - c},"cache_creation_input_tokens":0,"cache_read_input_tokens":{c}'),),
-            "responses": (('"input_tokens_details":' + cached % 0, '"input_tokens_details":' + cached % c),),
-        }[prep.protocol]
-        for old, new in edits:
-            text = text.replace(old, new)
-        return text
+        obj = json.loads(text)
+        response = obj.get("response", obj.get("message", obj))
+        if serial and "parallel_tool_calls" in response:
+            response["parallel_tool_calls"] = False
+        # vLLM reports cache hits after the processor's start event.
+        usage = response.get("usage")
+        if prep.cached and usage:
+            p, c = prep.prompt_tokens, min(prep.cached, prep.prompt_tokens)
+            if prep.protocol == "messages":
+                usage.update(input_tokens=p - c, cache_read_input_tokens=c)
+            elif prep.protocol == "chat":
+                usage["prompt_tokens_details"]["cached_tokens"] = c
+                usage.update(prompt_cache_hit_tokens=c, prompt_cache_miss_tokens=p - c)
+            else:
+                usage["input_tokens_details"]["cached_tokens"] = c
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
 
     async def sse_frames(self, prep: Prepared, events):
         """The API's SSE stream for one request."""
         _, resp_cls = PROTOCOLS[prep.protocol]
+        args = ToolArguments(prep.converted.conversation.tools) if prep.converted.parsing_options.parse_tool_calls else None
         try:
             async with contextlib.aclosing(self.run(prep, events)) as chunks:
                 async for ch in chunks:
                     name = resp_cls.sse_event_name(ch)
-                    yield (f"event: {name}\n" if name else "") + f"data: {self.with_cache_hits(prep, ch.to_json())}\n\n"
+                    text = self.wire_json(prep, ch.to_json())
+                    parts = args.stream(name, text) if args and args.properties else ((name, text),)
+                    for event, payload in parts:
+                        yield (f"event: {event}\n" if event else "") + f"data: {payload}\n\n"
         except Exception as e:  # vLLM's error event, a broken upstream stream, or a processor failure
             body = e.body if isinstance(e, ApiError) else error_body(str(e) or repr(e), "internal_error")
             log(f"{prep.id} failed: {error_kind(body['error']['message'])}")
@@ -557,7 +656,12 @@ class Gateway:
         async with contextlib.aclosing(self.run(prep, events)) as chunks:
             async for ch in chunks:
                 response.accumulate(ch)
-        return self.with_cache_hits(prep, response.to_json())
+        text = self.wire_json(prep, response.to_json())
+        if prep.converted.parsing_options.parse_tool_calls and ('"arguments"' in text or '"tool_use"' in text):
+            obj = json.loads(text)
+            if ToolArguments(prep.converted.conversation.tools).fix(obj):
+                return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+        return text
 
     def render_info(self, prep: Prepared) -> dict:
         """/dsv41/render: what the API path sends upstream (max_tokens null past the context limit)."""
@@ -785,11 +889,14 @@ def main(argv=None) -> int:
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--tokenizer", required=True, help="the pack's tokenizer.json")
     ap.add_argument("--served-model-name", required=True, help="vLLM's --served-model-name")
+    ap.add_argument("--vision-no-pad", type=int, choices=(0, 1), default=0,
+                    help="use 1 only with the 1214 no-pad vLLM processor")
     args = ap.parse_args(argv)
     env = os.environ
     gw = Gateway(args.tokenizer, args.served_model_name, upstream=env.get(ENV_UPSTREAM) or DEFAULT_UPSTREAM,
                  max_model_len=int(env.get(ENV_MAX_MODEL_LEN) or DEFAULT_MAX_MODEL_LEN),
-                 strict=_flag(env, ENV_STRICT), block_private_urls=_flag(env, ENV_BLOCK_PRIVATE_URLS))
+                 strict=_flag(env, ENV_STRICT), block_private_urls=_flag(env, ENV_BLOCK_PRIVATE_URLS),
+                 vision_no_pad=bool(args.vision_no_pad))
     print(f"{LOG_ENGAGED} {d.__version__} upstream={gw.upstream} model={gw.served_name}", file=sys.stderr, flush=True)
     import uvicorn
 

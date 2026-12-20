@@ -14,6 +14,8 @@ token-in request (no reasoning_ended, no parser kwargs) with --reasoning-parser 
 ending in `</think>` is masked from the first token, one ending in `<think>` only after `</think>`.
 
     docker run --rm --network none --memory 4g --name dsv41-gw-constraints \\
+      --runtime runc -e NVIDIA_VISIBLE_DEVICES=void -e CUDA_VISIBLE_DEVICES= \\
+      -e VLLM_TARGET_DEVICE=cpu -e PYTHONDONTWRITEBYTECODE=1 --oom-score-adj 500 \\
       -v $PWD:/repo:ro \\
       -v $PWD/docker/patch:/opt/dsv41-patch:ro \\
       -v $PWD/docker/patch/sitecustomize.py:/usr/lib/python3.12/sitecustomize.py:ro \\
@@ -37,6 +39,10 @@ THINK_END = "</think>"
 
 def load_cases() -> list[dict]:
     return json.loads(FIXTURE.read_text())["cases"]
+
+
+def grammar_options(case):
+    return {"thinking": case["thinking"], "parallel": case["body"].get("parallel_tool_calls") is not False}
 
 
 def stub(case: dict):
@@ -79,7 +85,7 @@ def check_cases(constraints, tok, vocab_size: int) -> list[tuple[str, bool, str]
     out = []
     for case in load_cases():
         name = case["name"]
-        so = constraints.structured_outputs_for(stub(case), thinking=case["thinking"])
+        so = constraints.structured_outputs_for(stub(case), **grammar_options(case))
         out.append((f"{name}: maps to {case['expect']}", result_kind(so) == case["expect"], repr(so)[:300]))
         if not isinstance(so, dict):
             continue

@@ -6,8 +6,8 @@ The serve's TP all-reduce backend is vLLM's PyNcclCommunicator (engine log:
 same libnccl from the serve image. Sizes come from the model config (hidden
 5120, vocab 129280, TP 2, bf16):
 
-  all_reduce  m x hidden        m in AR_ROWS (target verify m=4/8, draft m=3/6)
-  all_gather  m x vocab/TP in   m in AG_ROWS (lm_head logits, target + draft)
+  all_reduce  m x hidden        target verification and draft rows
+  all_gather  m x vocab/TP in   lm_head logits for target and draft
 
 Modes per size:
   eager   one launch per call, CUDA events around each call; a GPU spin first so
@@ -52,8 +52,11 @@ HIDDEN = 5120
 VOCAB = 129280
 TP = 2
 BF16 = 2
+# Historical k=3 microbench. Include e23 widths when driving the current recipe.
 AR_ROWS = (1, 3, 4, 6, 8)
 AG_ROWS = (3, 4, 6, 8)
+# C1/C2/C4/C8/C16 uniform k=5, plus the 5/3/2/1 tiers and chained C1/C2 verifies.
+E23_ROWS = (5, 6, 10, 12, 16, 20, 24, 32, 40, 48, 80, 96)
 
 # Serve env that is not a tuning knob (run.sh docker args), identical in every arm.
 BASE_ENV = {
@@ -127,10 +130,14 @@ def arm_env(name: str) -> dict:
     return env
 
 
-def decode_specs(hidden: int = HIDDEN, vocab: int = VOCAB, tp: int = TP) -> list[dict]:
+def decode_specs(
+    hidden: int = HIDDEN, vocab: int = VOCAB, tp: int = TP, *, extra_rows: tuple[int, ...] = ()
+) -> list[dict]:
     """(op, rows, bytes in per rank) for every decode collective size."""
-    out = [{"op": "all_reduce", "rows": m, "bytes": m * hidden * BF16} for m in AR_ROWS]
-    out += [{"op": "all_gather", "rows": m, "bytes": m * (vocab // tp) * BF16} for m in AG_ROWS]
+    ar = sorted(set(AR_ROWS + extra_rows))
+    ag = sorted(set(AG_ROWS + extra_rows))
+    out = [{"op": "all_reduce", "rows": m, "bytes": m * hidden * BF16} for m in ar]
+    out += [{"op": "all_gather", "rows": m, "bytes": m * (vocab // tp) * BF16} for m in ag]
     return out
 
 
@@ -250,7 +257,7 @@ def run(args) -> int:
         return out
 
     rows = []
-    for spec in decode_specs():
+    for spec in decode_specs(extra_rows=E23_ROWS):
         f = op_fn(spec)
         for _ in range(WARMUP):
             f()

@@ -2,7 +2,7 @@
 # Adapted from sfxnz/DeepSeek-V4.1-Flash-1017-EXL3-2.7bpw-vLLM-2x-DGX-Spark (MIT).
 """NCCL graph mixing off, made safe by an eager-only twin communicator.
 
-QWEN4_NCCL_EAGER_TWIN=1 (default 0 unless set in env.d/00-base.env).
+DSV41_NCCL_EAGER_TWIN=1 in run.sh. The patch stays off when unset.
 
 Why: With NCCL's default NCCL_GRAPH_MIXING_SUPPORT=1 every collective captured into a
 CUDA graph carries external serialEvent wait/record nodes on NCCL's device and host
@@ -54,8 +54,10 @@ REFUSED = (
     "register_comm_window",
     "register_comm_window_raw",
     "deregister_comm_window",
-    "bind_stream",
 )
+# Some PyNccl versions also expose a stream binding API. The pinned 0909
+# implementation does not. Binding one communicator would bypass routing.
+OPTIONAL_REFUSED = ("bind_stream",)
 IGNORED = ("from_unique_id_bytes",)
 
 INIT_ANCHORS = (
@@ -119,7 +121,7 @@ def check_anchors(comm_cls, pynccl_cls) -> None:
         for n, v in vars(klass).items()
         if not n.startswith("_") and (callable(v) or isinstance(v, (classmethod, staticmethod)))
     }
-    known = set(ROUTED) | set(FAN_OUT) | set(PASS) | set(REFUSED) | set(IGNORED)
+    known = set(ROUTED) | set(FAN_OUT) | set(PASS) | set(REFUSED) | set(OPTIONAL_REFUSED) | set(IGNORED)
     missing = sorted((set(ROUTED) | set(FAN_OUT) | set(PASS)) - public)
     unknown = sorted(public - known)
     if missing or unknown:
@@ -145,7 +147,7 @@ class GraphEagerRouter:
         if self._capturing(stream):
             if self._eager is None:
                 raise RuntimeError(
-                    f"qwen4: nccl eager twin REFUSED: {method} on group {self._name} was captured into a "
+                    f"dsv41: nccl eager twin REFUSED: {method} on group {self._name} was captured into a "
                     f"CUDA graph, but {MIXING_ENV}=0 is only safe for communicators with an "
                     f"eager twin (tp). Set {ENV}=0 or add a twin for this group."
                 )
@@ -157,13 +159,13 @@ class GraphEagerRouter:
         if not self._reported and self._n_graph:
             d["_reported"] = True
             self._log(
-                f"qwen4: nccl eager twin routing on {self._name}: {self._n_graph} captured "
+                f"dsv41: nccl eager twin routing on {self._name}: {self._n_graph} captured "
                 f"calls on the graph comm, eager calls on the twin ({self._n_eager} so far)",
             )
         return self._eager
 
     def __getattr__(self, name):
-        if name in REFUSED:
+        if name in REFUSED or name in OPTIONAL_REFUSED:
             raise RuntimeError(f"dsv41: nccl eager twin REFUSED: {name} is not routed by {ENV}")
         return getattr(self._graph, name)
 
@@ -332,7 +334,7 @@ def wrap_init(orig_init, pynccl_cls, capturing, log=print):
             world = int(getattr(self, "world_size", 1) or 1)
             if world > 1:
                 raise RuntimeError(
-                    f"qwen4: nccl eager twin REFUSED: group {name} has {world} ranks but no working PyNccl "
+                    f"dsv41: nccl eager twin REFUSED: group {name} has {world} ranks but no working PyNccl "
                     f"communicator, so {MIXING_ENV}=0 would reach torch.distributed without a twin. "
                     f"Set {ENV}=0."
                 )
@@ -344,7 +346,7 @@ def wrap_init(orig_init, pynccl_cls, capturing, log=print):
             raise RuntimeError(f"dsv41: nccl eager twin REFUSED: group {name}: {exc}. Set {ENV}=0.") from exc
         if group_kind(name) != "tp":
             self.pynccl_comm = GraphEagerRouter(comm, None, capturing, name, positions, log)
-            log(f"qwen4: nccl eager twin guard on {name}: eager-only, a captured call raises")
+            log(f"dsv41: nccl eager twin guard on {name}: eager-only, a captured call raises")
             return
         tcp = sig.bind(self, *args, **kwargs).arguments.get("tcp_store_group")
         grp = self.cpu_group if tcp is None else tcp
@@ -362,7 +364,7 @@ def wrap_init(orig_init, pynccl_cls, capturing, log=print):
             f"eager -> twin; {MIXING_ENV}={os.environ.get(MIXING_ENV)} (nccl={ver})"
         )
 
-    __init__._qwen4_eager_twin = True
+    __init__._dsv41_eager_twin = True
     __init__.__wrapped__ = orig_init
     return __init__
 
@@ -385,7 +387,7 @@ def install(env=None, log=print, version=None) -> str:
         from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 
         init = cc.CudaCommunicator.__init__
-        if not getattr(init, "_qwen4_eager_twin", False):
+        if not getattr(init, "_dsv41_eager_twin", False):
             check_anchors(cc.CudaCommunicator, PyNcclCommunicator)
             cc.CudaCommunicator.__init__ = wrap_init(init, PyNcclCommunicator, stream_is_capturing, say)
     except Exception as exc:

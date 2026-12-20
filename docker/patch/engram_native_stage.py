@@ -16,6 +16,11 @@ blocking pread, and the fp8 x ue8m0 dequant writes bf16 straight into the
 pinned staging buffer. The hash kernel, the sync, the H2D copies and every
 larger (prefill) call are the stock code.
 
+DSV41_ENGRAM_DECODE_DIRECT=1 reuses the short-prompt Linux AIO queues for
+decode, including the overlapping CUDA graph path. Set DSV41_ENGRAM_PREFETCH=0
+to prevent WILLNEED from populating the page cache alongside direct reads.
+One persistent queue per table permits concurrent gathers on both layers.
+
 Safety: the first DSV41_ENGRAM_NATIVE_VERIFY calls (default 8, minimum 1)
 also run the stock per-table gather and compare raw bf16 bits. Any mismatch,
 error or unexpected layout prints one LOG_DISARMED line and every later call
@@ -54,6 +59,7 @@ LOG_DISARMED = "dsv41: engram native stage DISABLED ->"
 
 ENV_ON = "DSV41_ENGRAM_NATIVE_STAGE"
 ENV_SHORT_DIRECT = "DSV41_ENGRAM_NATIVE_SHORT_DIRECT"
+ENV_DECODE_DIRECT = "DSV41_ENGRAM_DECODE_DIRECT"
 SRC = Path(__file__).with_name("engram_native.c")
 PREBUILT_DIR = Path("/opt/dsv41-engram-native")
 CACHE_DIR = Path("/tmp/dsv41-native")  # container-local fallback; prefers PREBUILT_DIR or DSV41_JIT_CACHE_DIR
@@ -86,6 +92,11 @@ def short_direct_enabled(env=None) -> bool:
     if raw == "":
         return True
     return raw == "1"
+
+
+def decode_direct_enabled(env=None) -> bool:
+    env = os.environ if env is None else env
+    return env.get(ENV_DECODE_DIRECT, "0") == "1"
 
 
 def is_cold_short_prefill(stager, n: int) -> bool:
@@ -290,11 +301,31 @@ class _NativeStager:
         self._dio_align = 0
         self._dio_fds: dict[int, int] = {}
         self._dio_aios: list[int] = []
-        if short_direct_enabled():
+        self._short_direct = short_direct_enabled()
+        self.decode_direct = decode_direct_enabled()
+        self.direct_needs_check = self.decode_direct
+        if self.decode_direct and self.poll is not None:
+            print("dsv41: engram decode direct DISABLED (native polling active)", flush=True)
+            self.decode_direct = False
+        if self._short_direct or self.decode_direct:
             self._init_short_direct()
+        if self.decode_direct:
+            if not self._dio_ready:
+                print("dsv41: engram decode direct DISABLED (O_DIRECT or Linux AIO unavailable)", flush=True)
+                self.decode_direct = False
+            else:
+                print(
+                    f"dsv41: engram decode direct armed (tables={n_tab}, "
+                    f"align={self._dio_align}, qd={SHORT_AIO_QD})",
+                    flush=True,
+                )
+                if getattr(stager, "prefetch_on", False):
+                    print("dsv41: buffered Engram prefetch still populates the page cache", flush=True)
 
     def _init_short_direct(self) -> None:
-        """Open persistent O_DIRECT fds + persistent per-table AIO contexts; fall back silently if unsupported."""
+        """Reopen the same inodes with O_DIRECT and allocate persistent per-table AIO contexts."""
+        import threading
+
         if not hasattr(os, "O_DIRECT"):
             return
         opened: dict[int, int] = {}
@@ -305,12 +336,11 @@ class _NativeStager:
                 for src_fd in (t[0], t[2]):
                     if src_fd in opened:
                         continue
-                    path = os.readlink(f"/proc/self/fd/{src_fd}")
-                    dfd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+                    dfd = os.open(f"/proc/self/fd/{src_fd}", os.O_RDONLY | os.O_DIRECT)
                     opened[src_fd] = dfd
                     a = int(self.lib.eng_dio_align(dfd))
                     if a <= 0:
-                        raise OSError(f"O_DIRECT probe unsupported on {path}")
+                        raise OSError("O_DIRECT probe unsupported")
                     align = max(align, a)
             for _ in self.tables:
                 ctx = self.lib.eng_aio_create(SHORT_AIO_QD, SHORT_AIO_SLOT_BYTES)
@@ -319,6 +349,7 @@ class _NativeStager:
                 aios.append(ctx)
             self._dio_fds = opened
             self._dio_aios = aios
+            self._dio_locks = [threading.Lock() for _ in aios]
             self._dio_align = align
             self._dio_ready = True
             import atexit
@@ -336,11 +367,14 @@ class _NativeStager:
 
     def _close_short_direct(self) -> None:
         self._dio_ready = False
-        for ctx in self._dio_aios:
-            try:
-                self.lib.eng_aio_destroy(ctx)
-            except Exception:  # noqa: BLE001
-                pass
+        self.decode_direct = False
+        for lock, ctx in zip(self._dio_locks, self._dio_aios):
+            # Wait for any outstanding mapped-buffer gather before teardown.
+            with lock:
+                try:
+                    self.lib.eng_aio_destroy(ctx)
+                except Exception:  # noqa: BLE001
+                    pass
         self._dio_aios = []
         for dfd in self._dio_fds.values():
             try:
@@ -348,6 +382,29 @@ class _NativeStager:
             except OSError:
                 pass
         self._dio_fds = {}
+
+    def _direct_gather(self, idx, ids, stride, n, out, sw, ss, stats) -> bool:
+        """Read a complete table into the caller's buffer or retry it via buffered I/O."""
+        with self._dio_locks[idx]:
+            if not self._dio_ready:
+                return False
+            w_fd, w_off, s_fd, s_off, dim, sb, v0, v1, layer, _ = self.tables[idx]
+            rc = self.lib.eng_gather_bf16_aio(
+                self._dio_aios[idx], self._dio_align,
+                self._dio_fds[w_fd], w_off, self._dio_fds[s_fd], s_off,
+                dim, sb, v0, v1, ids, stride, n, self.heads_valid, self.local_heads,
+                self.lut.data_ptr(), out, sw, ss, stats,
+            )
+            if not rc:
+                return True
+            # A partial read must never publish a mapped slot or reuse an errored queue.
+            self._dio_ready = False
+            self.decode_direct = False
+            print(
+                f"dsv41: engram direct I/O DISABLED -> buffered (layer={layer}, rc={rc})",
+                flush=True,
+            )
+            return False
 
     def _gather_poll(self, stager, n: int):
         """engram_native_poll stats, or None after disarming it (this step goes per table)."""
@@ -366,11 +423,15 @@ class _NativeStager:
         base = stager.hash_host.data_ptr()
         stride = self.nl * self.heads_valid
         rows = misses = calls = 0
-        use_direct = (
-            getattr(self, "_dio_ready", False)
-            and _STATE["verify_left"] == 0
-            and is_cold_short_prefill(stager, n)
-        )
+        # Warm up the opt-in decode queues during the stock bitwise checks.
+        # Keep the default short-prompt path's existing verification order.
+        use_direct = False
+        if getattr(self, "_dio_ready", False):
+            if is_cold_short_prefill(stager, n):
+                use_direct = self._short_direct and (self.decode_direct or _STATE["verify_left"] == 0)
+            else:
+                use_direct = self.decode_direct
+        self.check_direct = use_direct and self.decode_direct and self.direct_needs_check
         polled = (
             self._gather_poll(stager, n)
             if (self.poll is not None and not use_direct)
@@ -379,24 +440,14 @@ class _NativeStager:
         if polled is not None:
             rows, misses, calls = polled[0], polled[2], polled[3]
         elif use_direct or (getattr(self, "pool", None) is not None and n >= PARALLEL_MIN_TOKENS):
-            # Cold short prompts (n=8..32): run all tables concurrently off the GIL.
-            # Cold short prefill uses persistent 512 B O_DIRECT AIO (5.6x less NVMe I/O, 0 B page cache);
-            # warm C4 decode keeps RWF_NOWAIT page-cache fast path untouched.
+            # Run all direct reads concurrently off the GIL, even at C1.
             def _do_one(idx: int):
                 w_fd, w_off, s_fd, s_off, dim, sb, v0, v1, layer, buf = self.tables[idx]
                 st = self.stats_list[idx]
-                if use_direct:
-                    rc = self.lib.eng_gather_bf16_aio(
-                        self._dio_aios[idx], self._dio_align,
-                        self._dio_fds[w_fd], w_off, self._dio_fds[s_fd], s_off,
-                        dim, sb, v0, v1,
-                        base + layer * self.heads_valid * 4, stride, n, self.heads_valid,
-                        self.local_heads, self.lut.data_ptr(), buf.data_ptr(),
-                        self.sw_list[idx].data_ptr(), self.ss_list[idx].data_ptr(), st,
-                    )
-                    if rc:
-                        raise OSError(-rc, f"eng_gather_bf16_aio layer {layer}: {os.strerror(-rc)}")
-                else:
+                if not (use_direct and self._direct_gather(
+                    idx, base + layer * self.heads_valid * 4, stride, n, buf.data_ptr(),
+                    self.sw_list[idx].data_ptr(), self.ss_list[idx].data_ptr(), st,
+                )):
                     rc = self.lib.eng_gather_bf16(
                         w_fd, w_off, s_fd, s_off, dim, sb, v0, v1,
                         base + layer * self.heads_valid * 4, stride, n, self.heads_valid,
@@ -410,15 +461,19 @@ class _NativeStager:
             pool = getattr(self, "pool", None)
             if pool is not None and len(self.tables) > 1:
                 futs = [pool.submit(_do_one, i) for i in range(1, len(self.tables))]
-                r0, m0, c0 = _do_one(0)
-                rows += r0
-                misses += m0
-                calls += c0
-                for f in futs:
-                    ri, mi, ci = f.result()
-                    rows += ri
-                    misses += mi
-                    calls += ci
+                try:
+                    rows, misses, calls = _do_one(0)
+                    for f in futs:
+                        ri, mi, ci = f.result()
+                        rows += ri
+                        misses += mi
+                        calls += ci
+                except BaseException:
+                    # No writer may outlive the fallback refill in stage().
+                    from concurrent.futures import wait
+
+                    wait(futs)
+                    raise
             else:
                 for i in range(len(self.tables)):
                     ri, mi, ci = _do_one(i)
@@ -524,9 +579,13 @@ def _make_stage(orig_stage, torch, image_sentinel_mask):
                 cg.disarm(exc, publish_flags=True)
         try:
             nat.gather(self, n)
-            if _STATE["verify_left"] > 0:
+            check_direct = nat.check_direct and nat.decode_direct
+            if _STATE["verify_left"] > 0 or check_direct:
                 nat.verify(self, n)
-                _STATE["verify_left"] -= 1
+                _STATE["verify_left"] = max(0, _STATE["verify_left"] - 1)
+                if check_direct:
+                    nat.direct_needs_check = False
+                    print(f"dsv41: engram direct native self-check bit-exact (n={n})", flush=True)
                 if not _STATE["engaged"]:
                     _STATE["engaged"] = True
                     print(

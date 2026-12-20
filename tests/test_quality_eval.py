@@ -109,6 +109,27 @@ class PureLogicTests(unittest.TestCase):
         self.assertEqual(h["first_div"], [None, 1])
         self.assertAlmostEqual(h["hazard"], 1 / (4 + 2), places=5)
 
+    def test_needle_must_be_only_answer(self) -> None:
+        class Echo:
+            def __init__(self, prefix, suffix):
+                self.i, self.prefix, self.suffix = 0, prefix, suffix
+
+            def count(self, text):
+                return max(1, len(text) // 4)
+
+            def chat(self, question, **kwargs):
+                _, code = q.needle_code(1000 + self.i)
+                self.i += 1
+                msg = self.prefix + code + self.suffix
+                return {"choices": [{"message": {"content": msg}}],
+                        "usage": {"prompt_tokens": self.count(question)}}
+
+        for prefix, suffix, exact in ((" ", "\n", True), ("Code ", "", False),
+                                      ("", ".", False), ("", " or another code", False)):
+            with self.subTest(prefix=prefix, suffix=suffix):
+                got = q.run_needle(Echo(prefix, suffix), [8192], "test")
+                self.assertEqual(got["found"], len(q.DEPTHS) if exact else 0)
+
     def test_filler_is_deterministic_novel_text(self) -> None:
         a = q.filler_paragraphs(5, 3)
         self.assertEqual(a, q.filler_paragraphs(5, 3))

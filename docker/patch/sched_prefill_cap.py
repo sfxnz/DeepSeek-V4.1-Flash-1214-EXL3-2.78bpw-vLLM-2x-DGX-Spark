@@ -11,7 +11,7 @@ per chunk. A new turn that arrives meanwhile is not admitted before the prefill'
 chunk: the prefill leaves input_budget at 0 and the loops stop at `input_budget <=
 draft_slots` (:562, :787).
 
-DSV41_SCHED_PREFILL_CAP=X (tokens; unset or 0 = off, else >= MIN_CAP; recipe 2048): while the scheduler
+DSV41_SCHED_PREFILL_CAP=X (tokens, unset or 0 = off, recipe 2048): while the scheduler
 holds more than one request (running + waiting, Scheduler.get_request_counts), every
 prefilling request schedules at most X tokens per step. The cap is the stock per-request
 one: schedule() runs with scheduler_config.long_prefill_token_threshold set to X (or to a
@@ -20,7 +20,8 @@ after the call. A prefill alone in the scheduler keeps the whole budget. These a
 semantics of vLLM 0.32's long_prefill_token_threshold (0.32rc1 scheduler.py:640-655: the
 cap is not applied when only one request is eligible), so on 0.32 the knob maps to
 --long-prefill-token-threshold X. With p prefilling requests a step carries up to p * X
-prefill tokens.
+prefill tokens. For tiny shares, the shared threshold must still admit a
+complete decode and any indivisible multimodal item plus its lookahead.
 
 Decoder replay tail (decoder_replay.py, end-anchored W >= its exact minimum, armed on this
 scheduler): rows before a prompt's last W run layers 0..cut only (21 of 40 on 1017), its
@@ -28,7 +29,7 @@ last W rows run every layer. While a prefilling or waiting request's next chunk 
 its last W rows (remaining < W + X), the cap for that step is X * (cut + 1) / layers, so
 a tail chunk costs about what an X-token chunk before the tail costs.
 
-DSV41_SCHED_DECODE_STEPS=n (unset or 0 = off, max MAX_DECODE_STEPS; recipe 1): after a step that
+DSV41_SCHED_DECODE_STEPS=n (unset or 0 = off, recipe 1): after a step that
 carried prefill tokens while a request was decoding, the next n steps defer prefill work
 through the stock data-parallel prefill-balancing path, schedule(throttle_prefills=True)
 (:552-556 defer_prefills, :587-591 running chunks skipped, :957-960 new prefills not
@@ -36,9 +37,9 @@ admitted). Those steps run the decoding requests alone, at a CUDA-graph size. Th
 path does not defer while requests wait that could not be admitted (prefill_capacity_bound,
 :1223-1224); such a step carries prefill and restarts the count.
 
-A step "carried prefill" when a request in it was scheduled more than 1 + k tokens (a
-decode step schedules at most 1 + k); a prompt's last chunk of <= 1 + k tokens does not
-count.
+A step "carried prefill" when a request in it was scheduled more than 1 + k tokens
+or a tiny share left a scheduled prompt unfinished. A prompt's last chunk of
+<= 1 + k tokens does not count.
 
 Output tokens: this is scheduling only. A request alone in the scheduler is scheduled
 exactly as stock. With other requests present, chunk boundaries and batch composition
@@ -61,10 +62,6 @@ LOG_DISARMED = "dsv41: sched prefill cap DISABLED ->"
 
 ENV_CAP = "DSV41_SCHED_PREFILL_CAP"
 ENV_STEPS = "DSV41_SCHED_DECODE_STEPS"
-# Below ~256 rows a prefill step still reads every routed expert (~11 ms per layer at 256
-# rows as at 1024), so prefill throughput collapses; smaller values are a typo.
-MIN_CAP = 256
-MAX_DECODE_STEPS = 8
 
 # Lines of the image's Scheduler.schedule the wrapper relies on (verbatim, stripped).
 CONTRACT = (
@@ -83,10 +80,10 @@ def knobs(env=None) -> tuple[int, int]:
     env = os.environ if env is None else env
     cap = int(env.get(ENV_CAP, "") or 0)
     steps = int(env.get(ENV_STEPS, "") or 0)
-    if cap != 0 and cap < MIN_CAP:
-        raise ValueError(f"{ENV_CAP}={cap} must be 0 (off) or >= {MIN_CAP}")
-    if not 0 <= steps <= MAX_DECODE_STEPS:
-        raise ValueError(f"{ENV_STEPS}={steps} must be in 0..{MAX_DECODE_STEPS}")
+    if cap < 0:
+        raise ValueError(f"{ENV_CAP}={cap} must be nonnegative")
+    if steps < 0:
+        raise ValueError(f"{ENV_STEPS}={steps} must be nonnegative")
     return cap, steps
 
 
@@ -177,7 +174,17 @@ def wrap(orig, cap: int, steps: int):
         n = sum(self.get_request_counts())
         if cap and n > 1:
             prefills = [r for r in self.running if r.is_prefill_chunk] + list(self.waiting) + list(self.skipped_waiting)
-            thr = threshold(base, step_cap(cap, _geometry(self), prefills), n)
+            # vLLM also applies this threshold to running decodes and to
+            # padded one-token admissions. Protect their full verify width
+            # even if replay weighting reduced a very small prefill share.
+            share = max(1 + self.num_spec_tokens, step_cap(cap, _geometry(self), prefills))
+            if getattr(cfg, "disable_chunked_mm_input", False):
+                # Without room for an entire item the encoder scheduler
+                # can roll a chunk back to zero at the lookahead boundary.
+                for r in prefills:
+                    for item in r.mm_features:
+                        share = max(share, item.mm_position.length + self.num_prefill_lookahead)
+            thr = threshold(base, share, n)
         else:
             thr = base
         if thr != base:
@@ -188,7 +195,11 @@ def wrap(orig, cap: int, steps: int):
             if thr != base:
                 cfg.long_prefill_token_threshold = base
         if steps:
-            if carried_prefill(out.num_scheduled_tokens, self.num_spec_tokens):
+            scheduled = out.num_scheduled_tokens
+            if carried_prefill(scheduled, self.num_spec_tokens) or (
+                0 < thr <= 1 + self.num_spec_tokens
+                and any(r.is_prefill_chunk and r.request_id in scheduled for r in self.running)
+            ):
                 self._dsv41_decode_steps_owed = steps if decoding(self.running) else 0
             elif defer:
                 self._dsv41_decode_steps_owed = owe - 1

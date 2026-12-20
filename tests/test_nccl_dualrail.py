@@ -32,6 +32,18 @@ class NcclSweepTests(unittest.TestCase):
         self.assertFalse(nccl.compare(base, self._rows(12.5, 40.0))["pass"])  # bw not up enough
         self.assertFalse(nccl.compare(base, self._rows(20.0, 44.0))["pass"])  # decode AR slower
 
+    def test_all_standalone_drivers_hold_the_gpu_lock_and_use_the_launch_image(self) -> None:
+        launch = (ROOT / "run.sh").read_text()
+        image = next(line for line in launch.splitlines() if line.startswith("IMAGE="))
+        for name in ("dualrail", "decode_sweep", "twin_check"):
+            sh = (ROOT / f"tools/nccl_{name}.sh").read_text()
+            self.assertIn(image, sh)
+            self.assertIn("exec 9>/tmp/inference-hillclimb.lock", sh)
+            self.assertLess(sh.index("flock -n 9"), sh.index("docker ps"))
+            self.assertIn("--oom-score-adj 500", sh)
+            self.assertNotIn("docker rm -f", sh)
+            self.assertNotIn("eval ", sh)
+
     def test_script_arms_pin_active_rails_and_cross_nic(self) -> None:
         sh = (ROOT / "tools/nccl_dualrail.sh").read_text()
         self.assertNotIn("rocep1s0f0", sh)

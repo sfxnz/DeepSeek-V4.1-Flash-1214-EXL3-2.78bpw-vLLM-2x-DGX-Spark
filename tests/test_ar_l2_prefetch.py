@@ -15,6 +15,7 @@ import types
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 FIX = ROOT / "tests" / "fixtures"
@@ -324,13 +325,37 @@ class PinnedAnchorTests(unittest.TestCase):
 
 
 class KernelSourceTests(unittest.TestCase):
-    def test_kernel_ptx_matches_the_measured_one(self):
-        # kernel_study/comm/l2_prefetch_window.py measured this exact instruction (bulk60, -21.7 us)
-        bench = (ROOT / "kernel_study/comm/l2_prefetch_window.py").read_text()
-        self.assertIn("cp.async.bulk.prefetch.L2.global [%0], %1;", bench)
-        self.assertIn("cp.async.bulk.prefetch.L2.global [$1], $2;", l2pf_kernel.PTX)
-        self.assertIn(l2pf_kernel.PTX, (ROOT / "docker/patch/l2pf_kernel.py").read_text().split("def _build")[1])
-        self.assertEqual(l2pf_kernel.CHUNK, 16384)
+    def test_prefetch_operands_tail_and_side_effects(self):
+        # Check the instruction passed to Triton, including byte alignment and
+        # the predicate preventing zero-length requests from the final lanes.
+        src = (ROOT / "docker/patch/l2pf_kernel.py").read_text()
+        calls = [n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Call)
+                 and ast.unparse(n.func) == "tl.inline_asm_elementwise"]
+        self.assertEqual(len(calls), 1)
+        kw = {arg.arg: arg.value for arg in calls[0].keywords}
+        self.assertEqual(ast.literal_eval(kw["asm"]), l2pf_kernel.PTX)
+        self.assertIn("setp.ne.s32 p, $2, 0; @p cp.async.bulk.prefetch.L2.global [$1], $2;", l2pf_kernel.PTX)
+        self.assertEqual(ast.literal_eval(kw["constraints"]), "=r,l,r")
+        self.assertEqual(ast.unparse(kw["args"]), "[base + off, size]")
+        self.assertIs(ast.literal_eval(kw["is_pure"]), False)
+        self.assertIn("size = tl.minimum(nbytes - off, CHUNK)", src)
+        self.assertIn("tl.where(off < nbytes, size, 0).to(tl.int32) & ~15", src)
+
+    def test_launcher_uses_one_cta_and_reuses_sink(self):
+        gpu = types.SimpleNamespace(device="cuda:0", data_ptr=lambda: 8192)
+        torch = mock.Mock()
+        torch.empty.return_value = gpu
+        kernel = mock.MagicMock()
+        with mock.patch.object(l2pf_kernel, "_build", return_value=kernel) as build:
+            launch = l2pf_kernel.launcher(torch)
+            launch(gpu, 16384)
+            launch(gpu, 16384 + 32)
+        build.assert_called_once_with()
+        torch.empty.assert_called_once_with(128, dtype=torch.int32, device=gpu.device)
+        kernel.__getitem__.assert_called_with((1,))
+        kernel.__getitem__.return_value.assert_called_with(
+            8192, 16384 + 32, gpu, CHUNK=16384, BLOCK=128, num_warps=4,
+        )
 
 
 class WiringTests(unittest.TestCase):

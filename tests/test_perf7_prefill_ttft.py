@@ -152,7 +152,10 @@ class TrackA1PrefillMxfp8CudnnTests(unittest.TestCase):
 
     def test_select_mm_backend_policy(self) -> None:
         # Large eager prefill shapes -> cudnn
-        for k, n in ((5120, 1856), (1280, 16384), (4096, 5120), (5120, 2304), (1152, 5120), (15360, 5120)):
+        for k, n in (
+            (5120, 1792), (5120, 1856), (1280, 16384), (4096, 5120),
+            (5120, 2304), (1152, 5120), (15360, 5120),
+        ):
             for m in (512, 2670, 4096, 8188):
                 self.assertEqual(pmc.select_mm_backend(m, k, n), "cudnn", (m, k, n))
         # Small M (< 512) -> auto (b12x / dense_gemv)
@@ -177,16 +180,21 @@ class TrackA1PrefillMxfp8CudnnTests(unittest.TestCase):
         pmc.clear_fused_woa()
         o = _FakePtr(0x1000)
         pos = _FakePtr(0x2000)
-        xq, xsf = object(), object()
-        pmc.stash_fused_woa(0x1000, 0x2000, 8188, 8192, 4, 8, xq, xsf)
-        got = pmc.consume_fused_woa(o, pos, 4, 8, 8188)
+        xq, xsf, owner = object(), object(), object()
+        pmc.stash_fused_woa(0x1000, 0x2000, 8188, 8192, 4, 8, xq, xsf, wo_a=owner)
+        got = pmc.consume_fused_woa(o, pos, 4, 8, 8188, wo_a=owner)
         self.assertEqual(got, (8192, xq, xsf))
         # Consumed once -> second call returns None
-        self.assertIsNone(pmc.consume_fused_woa(o, pos, 4, 8, 8188))
-        # Mismatch clears slot so stale tensor cannot leak to later layer
-        pmc.stash_fused_woa(0x1000, 0x2000, 8188, 8192, 4, 8, xq, xsf)
-        self.assertIsNone(pmc.consume_fused_woa(_FakePtr(0x9999), pos, 4, 8, 8188))
-        self.assertIsNone(pmc.consume_fused_woa(o, pos, 4, 8, 8188))
+        self.assertIsNone(pmc.consume_fused_woa(o, pos, 4, 8, 8188, wo_a=owner))
+        # A stale handoff must never masquerade as stock BF16 output.
+        for i, wrong in enumerate((_FakePtr(0x9999), _FakePtr(0x1111), 8, 4, 8192, object())):
+            with self.subTest(field=i):
+                call = [o, pos, 4, 8, 8188, owner]
+                call[i] = wrong
+                pmc.stash_fused_woa(0x1000, 0x2000, 8188, 8192, 4, 8, xq, xsf, wo_a=owner)
+                with self.assertRaisesRegex(RuntimeError, "does not match"):
+                    pmc.consume_fused_woa(*call[:5], wo_a=call[5])
+                self.assertIsNone(pmc.consume_fused_woa(o, pos, 4, 8, 8188, wo_a=owner))
 
     def test_f8_128x4_direct_swizzle_offset_exact(self) -> None:
         """Verify f8_128x4_int32_offset matches swizzle_mxfp8_scale byte-for-byte for M % 128 != 0."""
@@ -242,7 +250,12 @@ class TrackC1MlaPrefillFusedF8Tests(unittest.TestCase):
         self.assertTrue(mpf.enabled({"DSV41_MLA_PREFILL_FUSED_F8": "1"}))
         self.assertEqual(mpf.min_m({}), 512)
         self.assertEqual(mpf.min_m({"DSV41_PREFILL_MXFP8_CUDNN_MIN_M": "1024"}), 1024)
-        self.assertEqual(mpf.min_m({"DSV41_MLA_PREFILL_FUSED_F8_MIN_M": "768", "DSV41_PREFILL_MXFP8_CUDNN_MIN_M": "1024"}), 768)
+        self.assertEqual(mpf.min_m({mpf.ENV_MIN_M: "768", pmc.ENV_MIN_M: "1024"}), 1024)
+        self.assertEqual(mpf.min_m({mpf.ENV_MIN_M: "1024", pmc.ENV_MIN_M: "768"}), 1024)
+        self.assertEqual(mpf.min_m({mpf.ENV_MIN_M: "256"}), 512)
+        self.assertEqual(mpf.min_m({mpf.ENV_MIN_M: "256", pmc.ENV_MIN_M: "256"}), 256)
+        with self.assertRaises(ValueError):
+            mpf.min_m({mpf.ENV_MIN_M: "256", pmc.ENV_MIN_M: "0"})
         with self.assertRaises(ValueError):
             mpf.min_m({"DSV41_MLA_PREFILL_FUSED_F8_MIN_M": "0"})
 
@@ -262,6 +275,19 @@ class TrackC1MlaPrefillFusedF8Tests(unittest.TestCase):
         cu_txt = (PATCH / "mla_prefill_fused_f8.cu").read_text(encoding="utf-8")
         self.assertIn("getCurrentCUDAStream", cu_txt)
         self.assertIn("reinterpret_cast<uint8_t*>(out_f8.data_ptr())", cu_txt)
+
+    def test_only_comment_revision_can_reuse_the_e23_prebuild(self):
+        from unittest.mock import call, patch
+        prior = "d148c5bfb2c1"
+        corrected = "b5df39a8a854"
+        old_binary = object()
+        with patch.object(mpf, "_load_prebuilt", side_effect=[None, old_binary]) as load:
+            self.assertIs(mpf._load_matching_prebuilt(corrected), old_binary)
+            self.assertEqual(load.call_args_list, [call(corrected), call(prior)])
+        for tag, binary in ((corrected, object()), ("a-different-source", None)):
+            with patch.object(mpf, "_load_prebuilt", return_value=binary) as load:
+                self.assertIs(mpf._load_matching_prebuilt(tag), binary)
+                load.assert_called_once_with(tag)
 
     def test_is_shape_eligible_guards(self) -> None:
         base = dict(
@@ -407,9 +433,9 @@ class TrackA2PrefillDsparkSliceTests(unittest.TestCase):
         plen = np.array([24000], dtype=np.int32)
         keep, all_inter = pds.compute_keep_indices(qsl, comp, plen, 1, 8188, sliding_window=128, retention_interval=4096)
         self.assertTrue(all_inter)
-        expected = list(range(3968, 4096)) + list(range(8060, 8188))
+        expected = list(range(3968, 4160)) + list(range(8060, 8188))
         self.assertEqual(keep, expected)
-        self.assertEqual(len(keep), 256)
+        self.assertEqual(len(keep), 320)
 
     def test_intermediate_chunk1_finishes_8192_and_keeps_12288_and_tail(self) -> None:
         qsl = np.array([0, 8188], dtype=np.int32)
@@ -417,7 +443,7 @@ class TrackA2PrefillDsparkSliceTests(unittest.TestCase):
         plen = np.array([24000], dtype=np.int32)
         keep, all_inter = pds.compute_keep_indices(qsl, comp, plen, 1, 8188, sliding_window=128, retention_interval=4096)
         self.assertTrue(all_inter)
-        expected = list(range(0, 4)) + list(range(3972, 4100)) + list(range(8060, 8188))
+        expected = list(range(0, 68)) + list(range(3972, 4164)) + list(range(8060, 8188))
         self.assertEqual(keep, expected)
 
     def test_final_chunk_sets_all_intermediate_false(self) -> None:
@@ -426,7 +452,8 @@ class TrackA2PrefillDsparkSliceTests(unittest.TestCase):
         plen = np.array([24000], dtype=np.int32)
         keep, all_inter = pds.compute_keep_indices(qsl, comp, plen, 1, 7624, sliding_window=128, retention_interval=4096)
         self.assertFalse(all_inter)
-        expected = list(range(0, 8)) + list(range(3976, 4104)) + list(range(7496, 7624))
+        # P=23936 with P-128 fallback, so preserve all rows from 23680.
+        expected = list(range(0, 72)) + list(range(3976, 4168)) + list(range(7304, 7624))
         self.assertEqual(keep, expected)
 
     def test_mixed_decode_and_prefill_batch(self) -> None:
@@ -437,13 +464,68 @@ class TrackA2PrefillDsparkSliceTests(unittest.TestCase):
         self.assertFalse(all_inter)
         self.assertEqual(keep, [0] + list(range(3969, 4097)))
 
-    def test_retention_disabled_keeps_only_tail(self) -> None:
+    def test_chunk_can_start_inside_a_cached_peek(self) -> None:
+        got, _ = pds.compute_keep_indices([0, 1024], [4100], [9000], 1, 1024)
+        self.assertEqual(got, list(range(60)) + list(range(896, 1024)))
+
+    def test_retention_zero_keeps_prompt_and_fallback_windows(self) -> None:
         qsl = np.array([0, 8188], dtype=np.int32)
         comp = np.array([0], dtype=np.int32)
         plen = np.array([8188], dtype=np.int32)
         keep, all_inter = pds.compute_keep_indices(qsl, comp, plen, 1, 8188, sliding_window=128, retention_interval=0)
         self.assertFalse(all_inter)
-        self.assertEqual(keep, list(range(8060, 8188)))
+        self.assertEqual(keep, list(range(7808, 8188)))
+
+    def test_every_prompt_residue_and_cross_chunk_junction(self) -> None:
+        # Check the union of what a subsequent DSpark call could read.
+        # Split in the middle of the junction and the prompt-end fallback.
+        for n in range(12544, 12544 + 128):
+            j = 7168
+            written = set()
+            chunks = [0, 4092, j - 40, n - 210, n]
+            for a, b in zip(chunks, chunks[1:]):
+                keep, intermediate = pds.compute_keep_indices(
+                    [0, b - a], [a], [n], 1, b - a, prefix_boundaries=([n], [j]),
+                )
+                self.assertEqual(intermediate, b < n)
+                self.assertEqual(keep, sorted(set(keep)))
+                written.update(a + i for i in keep)
+            p = (n - 1) // 128 * 128
+            for hit in (4096, 8192, 12288, j - 128, j, p - 128, p, n):
+                self.assertFalse(set(range(hit - 128, min(n, hit + 64))) - written, (n, hit))
+
+    def test_mixed_requests_clip_windows_per_request(self) -> None:
+        got, intermediate = pds.compute_keep_indices(
+            [0, 4096, 4097, 8121], [100, 90, 0], [4196, 90, 9000], 3, 8121,
+            retention_interval=0, prefix_boundaries=([4196, 90, 9000], [0, 0, 2560]),
+        )
+        self.assertFalse(intermediate)
+        self.assertEqual(got, list(range(3740, 4097)) + list(range(6401, 6721)) + list(range(7993, 8121)))
+
+    def test_runtime_requires_known_cache_geometry(self) -> None:
+        import decoder_replay as dr
+
+        cfg = types.SimpleNamespace(prefix_cache_retention_interval=0, block_size=64)
+        batch = types.SimpleNamespace(
+            num_reqs=1, num_tokens=4041, query_start_loc_np=[0, 4041],
+            prefill_len_np=[4041], num_computed_tokens_np=[0],
+        )
+        self.assertIsNone(pds.plan_prefill(batch, cfg, 128))
+        setattr(batch, dr.BATCH_PREFIX_ATTR, ([4041], [0]))
+        self.assertEqual(pds.plan_prefill(batch, cfg, 128), (list(range(3712, 4041)), False))
+        self.assertIsNone(pds.plan_prefill(batch, cfg, 256))
+        cfg.block_size = 128
+        self.assertIsNone(pds.plan_prefill(batch, cfg, 128))
+        cfg.block_size = 64
+        for bad_retention in (None, 4097):
+            cfg.prefix_cache_retention_interval = bad_retention
+            self.assertIsNone(pds.plan_prefill(batch, cfg, 128))
+
+    def test_dense_and_resumed_prompts_do_not_drop_rows(self) -> None:
+        for kwargs in (dict(retention_interval=None), dict(prefix_boundaries=([2400], [0])),
+                       dict(prefix_boundaries=([8192], [-1]))):
+            got, _ = pds.compute_keep_indices([0, 4096], [0], [8192], 1, 4096, **kwargs)
+            self.assertEqual(got, list(range(4096)))
 
 
 class TrackA3MoePrefillFuseSharedTests(unittest.TestCase):
@@ -750,10 +832,17 @@ def run_gpu_parity() -> int:
     print(f"[gpu-parity] loaded mla_prefill_fused_f8 tag={mpf.source_tag()} ABI={mod.ABI}", flush=True)
 
     # 1. Verify prefill_mxfp8_cudnn bucketed padding on unseen remainder M shapes
-    for m, k, n in ((2670, 5120, 1856), (7715, 4096, 5120), (8188, 4096, 5120)):
+    # 1214 replicates the 1280 + 512 QKV projection. Keep the older 1856 case
+    # and preserve its seeded inputs and all subsequent parity samples.
+    qkv_1214 = torch.Generator(device=dev).manual_seed(1214)
+    for m, k, n in (
+        (511, 5120, 1792), (2670, 5120, 1792), (2670, 5120, 1856),
+        (7715, 4096, 5120), (8188, 4096, 5120),
+    ):
         m_b = pmc.select_cudnn_bucket(m)
-        x = torch.randn((m, k), dtype=torch.bfloat16, device=dev) * 0.25
-        w = torch.randn((n, k), dtype=torch.bfloat16, device=dev) * 0.25
+        generator = qkv_1214 if (k, n) == (5120, 1792) else None
+        x = torch.randn((m, k), dtype=torch.bfloat16, device=dev, generator=generator) * 0.25
+        w = torch.randn((n, k), dtype=torch.bfloat16, device=dev, generator=generator) * 0.25
         a_mx, a_sf = mxfp8_e4m3_quantize(x, is_sf_swizzled_layout=True)
         w_mx, w_sf = mxfp8_e4m3_quantize(w, is_sf_swizzled_layout=True)
         a_pad, sf_pad = pmc.pad_mxfp8_for_cudnn(a_mx, a_sf, m, m_b, k)
@@ -859,18 +948,28 @@ def run_gpu_parity() -> int:
                 )
         got_sf = scale_i32.view(torch.uint8).reshape(4, -1)
 
-        f8_eq = float((out_f8.view(torch.uint8) == ref_f8.view(torch.uint8)).float().mean().item())
-        sf_eq = float((got_sf == ref_sf).float().mean().item())
-        assert f8_eq == 1.0 and sf_eq == 1.0, f"{mode} M={m} parity failed: f8_eq={f8_eq} sf_eq={sf_eq}"
+        f8_eq, sf_eq, finite = mpf._check_fused_bytes(torch, out_f8, ref_f8, got_sf, ref_sf)
+        assert finite and f8_eq == 1.0 and sf_eq == 1.0, (
+            f"{mode} M={m} parity failed: f8_eq={f8_eq} sf_eq={sf_eq} finite={finite}"
+        )
 
         # Verify end-to-end 4x mm_mxfp8(cudnn) matches bit-exact
         z_got = torch.empty((4, m_b, 1024), dtype=torch.bfloat16, device=dev)
         z_ref = torch.empty((4, m_b, 1024), dtype=torch.bfloat16, device=dev)
+        pmc._project_groups(flashinfer.mm_mxfp8, out_f8, got_sf, w_cols, w_sfs, z_got, "cudnn")
         for g in range(4):
-            flashinfer.mm_mxfp8(out_f8[g], w_cols[g], got_sf[g], w_sfs[g], out=z_got[g], out_dtype=torch.bfloat16, backend="cudnn")
             flashinfer.mm_mxfp8(ref_f8[g], w_cols[g], ref_sf[g], w_sfs[g], out=z_ref[g], out_dtype=torch.bfloat16, backend="cudnn")
         wo_max_abs = float((z_got[:, :m, :].float() - z_ref[:, :m, :].float()).abs().max().item())
         assert wo_max_abs == 0.0, f"{mode} M={m} wo_a max_abs={wo_max_abs}"
+        # Simulate invalid partial output. The retry must overwrite every group
+        # from fused bytes exactly as a fresh auto call on stock inputs would.
+        z_got.fill_(float("nan"))
+        pmc._project_groups(flashinfer.mm_mxfp8, out_f8, got_sf, w_cols, w_sfs, z_got, "auto")
+        for g in range(4):
+            retry_ref = flashinfer.mm_mxfp8(
+                ref_f8[g], w_cols[g], ref_sf[g], w_sfs[g], out_dtype=torch.bfloat16, backend="auto",
+            )
+            assert torch.equal(z_got[g, :m], retry_ref[:m]), f"{mode} M={m} fallback mismatch in group {g}"
         print(
             f"[gpu-parity] mla_prefill_fused_f8 mode={mode} M={m} -> M_b={m_b} split={split_at} "
             f"OK f8_eq={f8_eq:.6f} sf_eq={sf_eq:.6f} wo_a_max_abs={wo_max_abs:.1e}",

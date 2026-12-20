@@ -210,32 +210,40 @@ class CoopWiringTests(unittest.TestCase):
                 self.assertEqual(h.container_env(res[role]).get("DSV41_P2B_COOP"), value, role)
 
 
-class CoopMicrobenchSourceTests(unittest.TestCase):
-    def test_bench_toggles_coop_without_env(self) -> None:
-        mb = _load("make_bench_coop", ROOT / "kernel_study/p2b_coop/make_bench.py")
-        srcs = mb.build()
-        self.assertEqual(sorted(srcs), ["bench_coop.cu", "chain_coop.cu", "chain_srcsort.cu"])
-        self.assertIn("widen_p2b_srcsort", srcs["chain_srcsort.cu"])
-        self.assertNotIn("widen_p2b_coop", srcs["chain_srcsort.cu"])
-        self.assertEqual(srcs["chain_coop.cu"], _load("widen_p2b_coop").patch_cu(srcs["chain_srcsort.cu"]))
-        bench = srcs["bench_coop.cu"]
-        self.assertIn("g_bench_coop && m * e <= P2B_SORT_CAP", bench)
-        self.assertNotIn("p2b_coop_enabled() && m * e", bench)
-        for name in ('"set_coop"', '"occupancy"', '"p2b_fused_moe"'):
-            self.assertIn(f"mod.def({name}", bench)
+class CoopImageSourceTests(unittest.TestCase):
+    def test_coop_dispatch_and_occupancy_in_shipped_chain(self) -> None:
+        from p2b_chain import stages
 
-    def test_driver_geometry_matches_the_served_layer(self) -> None:
-        text = (ROOT / "kernel_study/p2b_coop/driver.py").read_text()
-        self.assertIn("HIDDEN, INTER, EXPERTS, TOPK = 5120, 1152, 384, 6", text)
-        self.assertIn("SWIGLU_LIMIT = 10.0", text)
-        self.assertIn('ap.add_argument("--dups", default="0,0.3,0.5")', text)
-        self.assertIn('ap.add_argument("--m", type=int, default=4', text)
-        self.assertIn("2, 2, 2, True, INTER, SWIGLU_LIMIT", text)  # K=2 gate/up/down, MCG
-        # The driver's default census is the Sept s10 routing census, which lives in the Sept
-        # recipe @ 3de9146, not here; without it the driver runs synth routings only, and
-        # --census '' skips census routings explicitly.
-        self.assertIn("results/2026-09-24-review/campaign/s10-diag-census-skew/census_npy", text)
-        self.assertIn("'' skips census routings", text)
+        cu, _ = stages()
+        self.assertNotIn("widen_p2b_coop", cu["srcsort"])
+        self.assertEqual(cu["coop"], _load("widen_p2b_coop").patch_cu(cu["srcsort"]))
+        final = cu["rmix"]
+        gate = final.index("if (p2b_coop_enabled() && m * e <= P2B_SORT_CAP)")
+        pointer = final.index("kernel = (void*) p2b_moe_batched_kernel<BITS, CB, 2>;", gate)
+        occupancy = final.index("cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, kernel, 256, 0);")
+        self.assertLess(pointer, occupancy)
+        self.assertLess(occupancy, final.index("cudaLaunchCooperativeKernel(kernel, dim3(grid), dim3(256)"))
+
+    def test_census_and_kernel_geometry_match_the_served_layer(self) -> None:
+        sys.path.insert(0, str(ROOT / "tools"))
+        import decode_timeline as dt
+        import moe_census as census
+        import numpy as np
+
+        model = dt.MODEL
+        self.assertEqual((model["hidden"], model["moe_inter"] // model["tp"]), (5120, 1152))
+        self.assertEqual((model["experts"], model["topk"]), (384, 6))
+        self.assertEqual((census.N_EXPERTS, census.TOP_K), (model["experts"], model["topk"]))
+        fixture = (ROOT / "tests/fixtures/exl3_e14.pin.py").read_text()
+        self.assertIn("SWIGLU_LIMIT_DEFAULT = 10.0", fixture)
+        # Exercise real census windows instead of depending on a private routing dump.
+        rng = random.Random(4)
+        for dup in (0.0, 0.3, 0.5):
+            rows = census.synth_routing(4, census.TOP_K, census.N_EXPERTS, dup, rng)
+            ids = [expert for row in rows for expert in row]
+            groups = coop_units(ids)
+            actual, = census.window_dup(np.array(rows), 4)
+            self.assertAlmostEqual(actual, 1.0 - len(groups) / len(ids))
 
 
 if __name__ == "__main__":

@@ -347,12 +347,14 @@ class TraceKernelsTests(unittest.TestCase):
         import gzip
         import json
         import tempfile
+        from collections import defaultdict
 
-        sys.path.insert(0, str(ROOT / "kernel_study" / "decode_levers"))
-        import trace_kernels as tk
+        sys.path.insert(0, str(ROOT / "tools"))
+        import decode_timeline as dt
+        import extract_kernels
 
         def k(name, dur, grid):
-            return {"ph": "X", "cat": "kernel", "name": name, "dur": dur, "args": {"grid": grid}}
+            return {"ph": "X", "cat": "kernel", "name": name, "ts": 1, "dur": dur, "args": {"grid": grid}}
 
         ev = [{"ph": "X", "cat": "cpu_op", "name": "aten::mm", "dur": 999}]
         for _ in range(2):  # two verify steps: 40 p2b calls each
@@ -364,18 +366,37 @@ class TraceKernelsTests(unittest.TestCase):
             path = str(Path(td) / "t.json.gz")
             with gzip.open(path, "wt") as fh:
                 json.dump({"schemaVersion": 1, "traceEvents": ev, "deviceProperties": []}, fh, indent=1)
-            events = tk.load_events(path)
-            self.assertEqual(len(events), 2 * (40 + 43 + 3 + 86))
-            small = list(tk.iter_events(path, chunk=97))  # objects straddle chunk edges
-            self.assertEqual(len(small), len(ev))
-        res = tk.summarize(events, "p2b_moe_batched_kernel", 40)
-        self.assertEqual(res["steps"], 2.0)
-        rows = {(r["pattern"], tuple(r["grid"])): r for r in res["rows"]}
-        pack = rows[("woa_pack", (22, 4, 1))]
-        self.assertEqual(pack["calls_per_step"], 43.0)
-        self.assertEqual(pack["ms_per_step"], 0.817)
-        self.assertEqual(rows[("woa_pack", (12, 1, 1))]["calls_per_step"], 3.0)
-        self.assertEqual(rows[("mhc_prenorm_gemm", (16, 1, 1))]["ms_per_step"], 1.72)
+            # Exercise the public extractor across partial event boundaries.
+            # The stdlib fallback is only for this tiny fixture on a bare host.
+            def items(fh, prefix, *, use_float):
+                self.assertEqual(prefix, "traceEvents.item")
+                self.assertTrue(use_float)
+                if installed is None:
+                    data = b"".join(iter(lambda: fh.read(97), b""))
+                    events = json.loads(data)["traceEvents"]
+                else:
+                    events = list(installed.items(fh, prefix, use_float=True, buf_size=97))
+                self.assertEqual(events, ev)
+                yield from events
+
+            # Preserve the installed parser while overriding only the buffer size.
+            try:
+                import ijson as installed
+            except ImportError:
+                installed = None
+            with mock.patch.dict(sys.modules, {"ijson": types.SimpleNamespace(items=items)}):
+                names, events = extract_kernels.extract(path)
+        self.assertEqual(len(events), 2 * (40 + 43 + 3 + 86))
+        durations = defaultdict(list)
+        for _, us, name_id, grid, *_ in events:
+            durations[dt.classify(names[name_id]), grid].append(us)
+        steps = len(durations["p2b_moe", (1, 1, 1)]) / dt.MODEL["layers"]
+        self.assertEqual(steps, 2.0)
+        pack = durations["woa_pack", (22, 4, 1)]
+        self.assertEqual(len(pack) / steps, 43)
+        self.assertEqual(sum(pack) / steps / 1000, 0.817)
+        self.assertEqual(len(durations["woa_pack", (12, 1, 1)]) / steps, 3)
+        self.assertEqual(sum(durations["mhc_prenorm_gemm", (16, 1, 1)]) / steps / 1000, 1.72)
 
 
 if __name__ == "__main__":

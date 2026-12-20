@@ -430,6 +430,49 @@ class StockSchedulerTests(unittest.TestCase):
 
 
 class CapTests(unittest.TestCase):
+    def test_tiny_tail_share_keeps_decode_intact_and_pays_the_requested_steps(self) -> None:
+        for async_ in (True, False):
+            eng = Engine(arm(with_replay(make_scheduler(async_)), cap=1, steps=9))
+            # Start with no decode-only steps left from the first prompt.
+            ids = decoders(eng, n=1, prompt=1 + K)
+            eng.add("p", 2 * (1 + K) + 1)
+            steps = eng.until_prefilled("p", limit=24)
+            self.assertEqual([st.get("p", 0) for st in steps], [1 + K] + [0] * 9 + [1 + K] + [0] * 9 + [1])
+            self.assertTrue(all(st[ids[0]] == 1 + K for st in steps))
+
+    def test_small_share_keeps_a_whole_mm_item_when_chunking_is_disabled(self) -> None:
+        for atomic in (False, True):
+            s = arm(make_scheduler(), cap=100)
+            s.scheduler_config.disable_chunked_mm_input = atomic
+            eng = Engine(s)
+            ids = decoders(eng, n=1)
+            eng.add("image", 510)
+            req = s.requests["image"]
+            req.has_encoder_inputs = True
+            req.mm_features = [types.SimpleNamespace(mm_position=types.SimpleNamespace(offset=1, length=256))]
+            # Model the pinned encoder scheduler's lookahead rollback at the
+            # beginning of an indivisible image. No GPU encoder is required.
+            def try_encoder(request, start, count, budget, shift_computed_tokens):
+                pos = request.mm_features[0].mm_position
+                if atomic and start < pos.offset and start + count < pos.offset + pos.length:
+                    count = max(0, pos.offset - start - shift_computed_tokens)
+                return [], count, budget, []
+
+            s._try_schedule_encoder_inputs = try_encoder
+            steps = eng.until_prefilled("image", limit=6)
+            self.assertEqual(steps[0]["image"], 257 if atomic else 100)
+            self.assertEqual(sum(st["image"] for st in steps), 510)
+            self.assertTrue(all(st[ids[0]] == 1 + K for st in steps))
+
+    def test_prefill_sharing_leaves_room_for_decoders_above_sixteen(self) -> None:
+        for n in (17, 32, 127):
+            eng = Engine(arm(make_scheduler(max_seqs=128, budget=4096), cap=100))
+            ids = decoders(eng, n=n, prompt=8)
+            eng.add("p", 205)
+            steps = eng.until_prefilled("p")
+            self.assertEqual([st["p"] for st in steps], [100, 100, 5])
+            self.assertTrue(all(st[rid] == 1 + K for rid in ids for st in steps))
+
     def test_a_lone_request_is_scheduled_exactly_as_stock(self) -> None:
         for async_ in (True, False):
             runs = []
@@ -582,7 +625,8 @@ class KnobAndWiringTests(unittest.TestCase):
         self.assertEqual(spc.knobs({}), (0, 0))
         self.assertEqual(spc.knobs({spc.ENV_CAP: "", spc.ENV_STEPS: ""}), (0, 0))
         self.assertEqual(spc.knobs({spc.ENV_CAP: "2048", spc.ENV_STEPS: "1"}), (2048, 1))
-        for bad in ({spc.ENV_CAP: "100"}, {spc.ENV_CAP: "-1"}, {spc.ENV_STEPS: "9"}, {spc.ENV_STEPS: "-1"}):
+        self.assertEqual(spc.knobs({spc.ENV_CAP: "100", spc.ENV_STEPS: "9"}), (100, 9))
+        for bad in ({spc.ENV_CAP: "bad"}, {spc.ENV_CAP: "-1"}, {spc.ENV_STEPS: "bad"}, {spc.ENV_STEPS: "-1"}):
             with self.assertRaises(ValueError):
                 spc.knobs(bad)
         self.assertEqual(spc.install({}), "off")  # returns before importing vLLM

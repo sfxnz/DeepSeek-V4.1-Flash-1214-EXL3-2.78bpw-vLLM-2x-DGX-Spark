@@ -3,7 +3,7 @@
 //
 // SM120/SM121a Sparse MLA Prefill Fused Inverse-RoPE + MXFP8 F8_128x4 Extension.
 // Derived from FlashInfer sparse_mla_sm120/prefill_kernel.cuh (NVIDIA BSD-3-Clause;
-// flashinfer-ai/flashinfer v0.6.18 commit 39c024e2b5a17679ce442c7a31fd10e13e07df2b, Apache-2.0).
+// flashinfer-ai/flashinfer v0.6.18 commit 69ff11fc4954396d98326656dc85debd2223f637, Apache-2.0).
 // Inverse-RoPE + MXFP8 F8_128x4 swizzle math adapted from vLLM (Apache-2.0).
 
 #include <ATen/cuda/CUDAContext.h>

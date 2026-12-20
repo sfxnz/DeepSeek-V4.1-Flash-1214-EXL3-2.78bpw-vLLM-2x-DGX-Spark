@@ -58,11 +58,13 @@ Junction anchors (exact W only). When e15 flags a shared-prefix junction J
 (Request.shared_prefix_boundary: the full-attention groups matched J tokens an
 SWA group did not, e.g. a second request that shares only a long system prompt
 with a cached one) and the prefill trims, the request also keeps the run
-[J - 2542, J) (from the hit on; 2542 = 18*127 + 2*128), its window clamped at
+[J - 2542, J+64) (from the hit on; 2542 = 18*127 + 2*128), its window clamped at
 the run start. The SWA KV of every decoder layer and the DSpark taps are then
-exact on [J-256, J): the window of a hit at J and of its fallback J-128. The
-scheduler exempts those blocks and the peek block [J, J+64), whose content a
-hit drops, from the frontier, so a third request hits J as with stock e15. A
+exact on [J-256, J+64): the windows of hits at J and J-128 and the EAGLE
+peek block. A J hit drops that block, but e15's block pool returns the first
+copy by hash. A hit at J+128 can read the old peek as a window block after
+another request supplies its neighbors. Every cacheable block must be valid.
+The scheduler exempts these blocks from the frontier. A
 chunk keeps the span of its kept rows (one segment per request: the attention
 builders size per-request state by max_num_seqs), so when the run ending at J
 and the end window share a chunk the gap between them runs too. The scheduler
@@ -93,6 +95,18 @@ trimmed one misses (as with stock e15) and anchors the junction; the third
 hits it. Under kv-pack's 4096 interval the checkpoints below the frontier are
 lost. Prompt-logprob and pooling requests keep every row and are never masked.
 
+DSV41_CED_WAVEFRONT=1 (opt-in). On an exact, single-request text prefill
+whose entire end window is in the final chunk, drop more rows before each
+new index source. The input H_i is exact from S + (i - 21) * 127 for i >= 21.
+Discarding earlier rows and clamping at or before that frontier cannot
+invalidate any later exact row: the next exact output starts 127 rows
+further right, so it never reads a discarded key. Layer 20 still writes
+all compressed and index KV. Move its per-row candidate blocks with the
+suffix. At each transition a new index source publishes fresh top-k rows
+before any consumer runs. Preserve the full exact tail for prefix hits and
+all taps. This guarantees the same dependencies in real arithmetic; changed
+GEMM sizes and BF16 atomic order still require numerical qualification.
+
 Gates (worker; LOG_DISARMED names the first that fails): one DeepseekV4Model
 holding all 40 layers, no SP / PCP / DCP / DP / ubatching / EPLB / LoRA /
 routed-expert return / fast MoE cold start / adaptive verification, Engram
@@ -114,12 +128,17 @@ LOG_ENGAGED = "dsv41: decoder replay armed"
 LOG_DISARMED = "dsv41: decoder replay DISABLED ->"
 
 ENV = "DSV41_DECODER_REPLAY_ROWS"
+WAVEFRONT_ENV = "DSV41_CED_WAVEFRONT"
 DEFAULT_ROWS = 2670
 # Request attribute (scheduler process), set at admission: (first prompt row whose SWA
 # blocks may be cached, junction anchor J or 0).
 ATTR = "_dsv41_replay_frontier"
 # NewRequestData attribute: the request's junction anchor J (0 = none), scheduler -> workers.
 ANCHOR_ATTR = "_dsv41_replay_anchor"
+# The raw junction is also needed when replay does not trim. DSpark's
+# context-KV slicer must write every cacheable prefix tail in those calls.
+JUNCTION_ATTR = "_dsv41_prefix_junction"
+BATCH_PREFIX_ATTR = "_dsv41_prefix_boundaries"
 # Rows per dummy-Q chunk in forward_kv (the e15 insert op also writes a padded Q).
 INSERT_CHUNK = 1024
 # First replay builds that check the SWA rows are the stock causal window layout.
@@ -176,6 +195,44 @@ def valid_tail(rows: int, window: int, after: int) -> int:
     return window
 
 
+def wavefront_stages(core, rows: int, cut: int, window: int) -> tuple[tuple[int, int], ...]:
+    """(first layer, kept rows) for each stage, or () for rectangular replay.
+
+    Only split where a fresh top-k replaces the prior indexer's rows. Round
+    up to match the 128-row MXFP8 scale layout. At W=2670 the pinned model
+    uses 2670/2304/1792/1280/768 rows at layers 20/24/28/32/36 respectively.
+    """
+    cfg = core.config
+    end = core.end_layer
+    candidates = getattr(core, "candidate_block_buffer", None)
+    if (window != 128 or rows < exact_min_rows(window, end - cut - 1)
+            or getattr(cfg, "candidate_source_layer_id", None) != cut
+            or candidates is None or candidates.ndim != 2 or candidates.shape[0] < rows
+            or candidates.shape[1] != getattr(cfg, "candidate_topk_blocks", None)):
+        return ()
+    stages = [(cut, rows)]
+    for i in range(cut, end):
+        a = core.layers[i].attn
+        if getattr(a, "candidate_block_buffer", None) is not candidates:
+            return ()
+        if a.indexer is None:
+            if i == cut:
+                return ()
+            continue
+        if not getattr(a, "is_index_source", False) or a.compress_ratio != 1:
+            return ()
+        needed = rows - max(i - cut - 1, 0) * (window - 1)
+        aligned = ((needed + 127) // 128) * 128
+        if aligned < stages[-1][1]:
+            stages.append((i, aligned))
+    # A single scatter map is valid only if every decoder-side tap has
+    # already reached its final width before we collect the first tap.
+    taps = getattr(core, "aux_hidden_state_layers", None)
+    if len(stages) < 2 or taps is None or any(cut < tap <= stages[-1][0] for tap in taps):
+        return ()
+    return tuple(stages)
+
+
 def anchor_rows(window: int, after: int) -> int:
     """Rows of a junction run [J - this, J): exact on [J - 2*window, J), the windows of a hit
     at J and at J - window (the prefix-end fallback)."""
@@ -220,7 +277,10 @@ def block_mask(num_cached_blocks: int, num_full_blocks: int, block_size: int, fr
         lo = b * block_size
         if lo >= front:
             return True
-        return bool(anchor) and anchor - before <= lo and (lo + block_size <= anchor or lo == anchor)
+        # The run writes through J + window/2. A larger peek must stay
+        # uncached even if a non-default block size asks to retain it.
+        peek = lo == anchor and block_size <= before // 4
+        return bool(anchor) and anchor - before <= lo and (lo + block_size <= anchor or peek)
 
     mask = [keep(b) for b in range(num_cached_blocks, num_full_blocks)]
     return None if all(mask) else mask
@@ -235,19 +295,21 @@ def and_masks(a: list[bool] | None, b: list[bool] | None) -> list[bool] | None:
     return [x and y for x, y in zip(a, b)]
 
 
-def kept_runs(rows: int, prompt_len: int, hit: int, anchor: int = 0, anchor_len: int = 0) -> list:
+def kept_runs(rows: int, prompt_len: int, hit: int, anchor: int = 0, anchor_len: int = 0,
+              *, window: int = 128) -> list:
     """Exact mode, a prefill that trims: its decoder-kept position runs [(first, end, clamp)]
     in order (end None = open). The end window [prompt_len - W, ...) and, with a junction
-    anchor J past the hit, [max(hit, J - anchor_len), J), merged when they meet. A run's
+    anchor J past the hit, [max(hit, J - anchor_len), J + peek), merged when they meet. A run's
     window is clamped at its first row, or not at all (0) when it starts at the hit."""
     s = prompt_len - rows
     runs = []
     if anchor_len and anchor > hit:
         a = max(hit, anchor - anchor_len)
-        if anchor >= s:
+        b = anchor + window // 2  # e15 SWA blocks are half a window
+        if b >= s:
             s = min(s, a)
         else:
-            runs.append((a, anchor, a if a > hit else 0))
+            runs.append((a, b, a if a > hit else 0))
     runs.append((s, None, s if s > hit else 0))
     return runs
 
@@ -285,7 +347,7 @@ def plan_batch(mode, rows, window, prompt_len, hit, keeps, prefilling, start, ql
             if q > rows:
                 lo[i], kept[i], clamp[i], needs[i] = q - rows, rows, s + q - rows, True
             continue
-        runs = kept_runs(rows, int(prompt_len[i]), int(hit[i]), int(anchor[i]), anchor_len)
+        runs = kept_runs(rows, int(prompt_len[i]), int(hit[i]), int(anchor[i]), anchor_len, window=window)
         segs = [(max(a, s), s + q if b is None else min(b, s + q), c) for a, b, c in runs]
         segs = [g for g in segs if g[0] < g[1]]
         if not segs:
@@ -567,16 +629,17 @@ class ReplayBatch:
     reuses the step's metadata builders, whose buffers layers before the cut have
     consumed."""
 
-    __slots__ = ("attn_metadata", "rows", "kind", "build")
+    __slots__ = ("attn_metadata", "rows", "kind", "build", "stages")
 
-    def __init__(self, attn_metadata, rows, kind, build) -> None:
+    def __init__(self, attn_metadata, rows, kind, build, stages=()) -> None:
         self.attn_metadata, self.rows, self.kind, self.build = attn_metadata, rows, kind, build
+        self.stages = stages
 
 
 class ReplayRunner:
     """Worker side: per-step plan (model state) and the replay tail (model forward)."""
 
-    def __init__(self, vllm_config, core, rows: int, max_num_reqs: int, device) -> None:
+    def __init__(self, vllm_config, core, rows: int, max_num_reqs: int, device, *, wavefront=False) -> None:
         import numpy as np
 
         cfg = core.config
@@ -584,11 +647,15 @@ class ReplayRunner:
         self.cut, self.after, self.window = geometry(cfg.kv_source_layer_ids, cfg.num_hidden_layers, cfg.sliding_window)
         self.mode = mode_for(rows, self.window, self.after)
         self.end = core.end_layer
+        self.stages = wavefront_stages(core, rows, self.cut, self.window) if wavefront else ()
+        self.wavefront_logged = False
         self.batch: ReplayBatch | None = None
         self.prompt_len = np.zeros(max_num_reqs, dtype=np.int64)
         self.hit = np.zeros(max_num_reqs, dtype=np.int64)
         self.keeps = np.ones(max_num_reqs, dtype=bool)
         self.anchor = np.zeros(max_num_reqs, dtype=np.int64)
+        self.junction = np.full(max_num_reqs, -1, dtype=np.int64)
+        self.multimodal = np.zeros(max_num_reqs, dtype=bool)
         self.anchor_len = anchor_rows(self.window, self.after) if self.mode == "exact" else 0
         tail = [core.layers[i].attn for i in range(self.cut, self.end)]
         self.cut_swa = tail[0].swa_cache_layer.prefix
@@ -607,7 +674,7 @@ class ReplayRunner:
             f"W={self.rows} {self.mode} (exact from {exact_min_rows(self.window, self.after)}), "
             f"cut={self.cut}, layers {self.cut}-{self.end - 1} on kept rows in eager prefill steps, "
             f"valid tail {valid_tail(self.rows, self.window, self.after)} rows, "
-            f"junction runs {self.anchor_len} rows"
+            f"junction runs {self.anchor_len} rows plus peek, wavefront stages {self.stages or 'off'}"
         )
 
     def add_request(self, req_index: int, new_req_data) -> None:
@@ -615,6 +682,8 @@ class ReplayRunner:
         self.hit[req_index] = int(new_req_data.num_computed_tokens)
         params = new_req_data.sampling_params
         self.keeps[req_index] = params is None or params.prompt_logprobs is not None
+        self.junction[req_index] = int(getattr(new_req_data, JUNCTION_ATTR, -1))
+        self.multimodal[req_index] = bool(self.stages and getattr(new_req_data, "mm_features", None))
         # The scheduler's anchor (scheduler_guard admission); warmup requests built here have none.
         anchor = int(getattr(new_req_data, ANCHOR_ATTR, 0) or 0) if self.anchor_len else 0
         self.anchor[req_index] = anchor
@@ -622,14 +691,42 @@ class ReplayRunner:
             print(
                 "dsv41: decoder replay junction anchor: first at J=%d (prompt %d, hit %d): rows [%d, %d) run "
                 "layers %d-%d" % (anchor, self.prompt_len[req_index], self.hit[req_index],
-                                  max(self.hit[req_index], anchor - self.anchor_len), anchor, self.cut, self.end - 1),
+                                  max(self.hit[req_index], anchor - self.anchor_len), anchor + self.window // 2,
+                                  self.cut, self.end - 1),
                 flush=True,
             )
         _STATE["anchors"] += bool(anchor)
 
+    def share_prefix_boundaries(self, input_batch) -> None:
+        """Carry CPU prefix metadata to DSpark.propose on this exact step's batch.
+
+        A missing scheduler hook or an incompatible batch keeps stock drafting.
+        Keep the original prompt length distinct from the prefill length when
+        resuming a preempted request with generated tokens.
+        """
+        idx = input_batch.idx_mapping_np[: input_batch.num_reqs]
+        boundaries = (self.prompt_len[idx], self.junction[idx])
+        try:
+            setattr(input_batch, BATCH_PREFIX_ATTR, boundaries)
+        except (AttributeError, TypeError):
+            pass
+
     def _disarm(self, reason: str) -> None:
         self.disarmed = reason
         print("dsv41: decoder replay DISABLED -> %s; every step runs every layer" % reason, flush=True)
+
+    def stages_for_step(self, input_batch, kind, kept):
+        """An intact final suffix needs no cross-chunk decoder-side state."""
+        if (not self.stages or kind != "trim" or input_batch.num_reqs != 1
+                or int(kept[0]) != self.rows):
+            return ()
+        i = int(input_batch.idx_mapping_np[0])
+        end = int(input_batch.num_computed_tokens_np[0]) + int(input_batch.query_start_loc_np[1])
+        if (self.keeps[i] or self.anchor[i] or self.junction[i] != 0 or self.multimodal[i]
+                or any(self.cut < tap <= self.stages[-1][0] for tap in self.core.aux_hidden_state_layers)
+                or end != self.prompt_len[i] or end != int(input_batch.prefill_len_np[0])):
+            return ()
+        return self.stages
 
     def _sub_groups(self, attn_groups):
         """Attention groups the replay layers read, checked once (both ranks agree)."""
@@ -723,14 +820,23 @@ class ReplayRunner:
         # Rows of each request's chunk after its kept segment (a run ending at a junction).
         after = (np.diff(qsl) - lo - kept).astype(np.int64)
 
-        def build(positions):
+        stages = self.stages_for_step(input_batch, kind, kept)
+        def build(positions, first=None, stop=None):
+            if stages:
+                width = int(positions.shape[0])
+                active = {self.core.layers[i].attn.swa_cache_layer.prefix for i in range(first, stop)}
+                return self._build(
+                    input_batch, block_tables, slot_mappings, attn_groups, kv_cache_config,
+                    np.array([width], dtype=np.int64), clamp + (self.rows - width),
+                    after, rows[-width:], positions, active_swa=active,
+                )
             return self._build(input_batch, block_tables, slot_mappings, attn_groups, kv_cache_config,
                                kept, clamp, after, rows, positions)
 
-        self.batch = ReplayBatch(attn_metadata, rows, kind, build)
+        self.batch = ReplayBatch(attn_metadata, rows, kind, build, stages)
 
     def _build(self, input_batch, block_tables, slot_mappings, attn_groups, kv_cache_config,
-               kept, clamp, after, rows, positions):
+               kept, clamp, after, rows, positions, active_swa=None):
         import numpy as np
         import torch
         from vllm.config.compilation import CUDAGraphMode
@@ -741,6 +847,14 @@ class ReplayRunner:
         from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 
         groups, needed, cut_copy = self._sub_groups(attn_groups)
+        clamp_swa = self.clamp_swa
+        if active_swa is not None:
+            # Rebuild only this stage's SWA groups. Compressed and index KV
+            # keep the original block tables and full sequence length.
+            active = (self.prefixes - self.clamp_swa - {self.cut_swa}) | active_swa
+            groups = [[g for g in gs if not active.isdisjoint(g.layer_names)] for gs in groups]
+            needed = {i for i, gs in enumerate(groups) if gs}
+            clamp_swa = self.clamp_swa & active_swa
         sel = np.nonzero(kept > 0)[0]
         kept_sel = kept[sel]
         qsl_np = np.zeros(sel.size + 1, dtype=np.int32)
@@ -781,7 +895,7 @@ class ReplayRunner:
             tok_clamp = torch.from_numpy(tok_clamp_np).to(self.device, non_blocking=True)
             verify = _STATE["verify_left"] > 0
             done = set()
-            for prefix in sorted(self.clamp_swa):
+            for prefix in sorted(clamp_swa):
                 m = meta.get(prefix)
                 if m is None or id(m) in done:
                     continue
@@ -795,7 +909,7 @@ class ReplayRunner:
                                    tok_clamp[nd : nd + np_], self.window, verify)
             if verify:
                 _STATE["verify_left"] -= 1
-            if id(meta.get(self.cut_swa)) in done:
+            if (active_swa is None or self.cut_swa in active_swa) and id(meta.get(self.cut_swa)) in done:
                 if cut_copy is None:
                     raise RuntimeError(f"{self.cut_swa} shares clamped SWA metadata without a builder of its own")
                 gid, copy = cut_copy
@@ -860,15 +974,30 @@ def run_tail(core, hidden_states, positions, input_ids, pre_mix, post_mix, res_m
     from vllm.forward_context import override_forward_context
 
     m = _model_module()
-    context = batch.build(pos)
     aux, recon = [], None
-    with override_forward_context(context):
-        for idx in range(cut, end):
-            h, r, pm, rm, pre = core.layers[idx](h, pos, ids, pre, pm, rm, r, None, None)
-            if idx + 1 in core.aux_hidden_state_layers:
-                recon = m.mhc_post_tilelang(h, r, pm, rm)
-                aux.append(recon.mean(dim=1))
-        h = recon if end in core.aux_hidden_state_layers else m.mhc_post_tilelang(h, r, pm, rm)
+    stages = batch.stages or ((cut, int(pos.shape[0])),)
+    if batch.stages and not runner.wavefront_logged:
+        print(f"dsv41: CED wavefront engaged: {stages}", flush=True)
+        runner.wavefront_logged = True
+    for s, (first, width) in enumerate(stages):
+        stop = stages[s + 1][0] if s + 1 < len(stages) else end
+        if s:
+            # The indexer reads candidates at buffer[:width]. Source and
+            # destination overlap, so take a temporary before moving them.
+            candidates = core.candidate_block_buffer
+            old = int(pos.shape[0])
+            candidates[:width].copy_(candidates[old - width:old].clone())
+            h, r, pm, rm, pre, pos, rows = (t[-width:] for t in (h, r, pm, rm, pre, pos, rows))
+            ids = None if ids is None else ids[-width:]
+        context = batch.build(pos, first, stop) if batch.stages else batch.build(pos)
+        with override_forward_context(context):
+            for idx in range(first, stop):
+                h, r, pm, rm, pre = core.layers[idx](h, pos, ids, pre, pm, rm, r, None, None)
+                if idx + 1 in core.aux_hidden_state_layers:
+                    recon = m.mhc_post_tilelang(h, r, pm, rm)
+                    aux.append(recon.mean(dim=1))
+            if stop == end:
+                h = recon if end in core.aux_hidden_state_layers else m.mhc_post_tilelang(h, r, pm, rm)
     if stream is None:
         return h, pre, aux
     filler = stream.mean(dim=1) if aux else None
@@ -1024,6 +1153,7 @@ def install_scheduler(env=None) -> str:
     def from_request(cls, request, *args, **kwargs):
         data = from_stock(cls, request, *args, **kwargs)
         setattr(data, ANCHOR_ATTR, anchor_of(request))
+        setattr(data, JUNCTION_ATTR, int(getattr(request, "shared_prefix_boundary", 0) or 0))
         return data
 
     @functools.wraps(cache_full)
@@ -1094,7 +1224,8 @@ def install_worker(env=None) -> str:
         if reason is not None:
             print("dsv41: decoder replay DISABLED -> %s; every step runs every layer" % reason, flush=True)
             return
-        runner = ReplayRunner(vllm_config, core, rows, self.max_num_reqs, device)
+        wavefront = (os.environ if env is None else env).get(WAVEFRONT_ENV, "0") == "1"
+        runner = ReplayRunner(vllm_config, core, rows, self.max_num_reqs, device, wavefront=wavefront)
         core._dsv41_replay = runner
         self._dsv41_replay = runner
         _STATE["armed"] = True
@@ -1115,6 +1246,8 @@ def install_worker(env=None) -> str:
         runner = getattr(self, "_dsv41_replay", None)
         if runner is not None:
             runner.batch = None
+            if not for_capture and input_batch.has_prefill:
+                runner.share_prefix_boundaries(input_batch)
             if cudagraph_mode == CUDAGraphMode.NONE and not for_capture and input_batch.has_prefill:
                 runner.prepare(input_batch, attn_metadata, block_tables, slot_mappings, attn_groups,
                                kv_cache_config)

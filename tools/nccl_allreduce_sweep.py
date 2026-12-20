@@ -53,6 +53,10 @@ def run(args) -> int:
     rows = []
     for n in sizes(args.min, args.max):
         x = torch.ones(max(1, n // 2), dtype=torch.bfloat16, device="cuda")
+        dist.all_reduce(x)
+        if x[0].item() != args.world:
+            raise RuntimeError(f"Incorrect all-reduce result at {n} bytes")
+        x.zero_()  # Avoid overflow when the BF16 payload is doubled 200 times.
         it = iters_for(n)
         for _ in range(5):
             dist.all_reduce(x)

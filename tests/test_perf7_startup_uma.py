@@ -11,6 +11,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 PATCH = ROOT / "docker" / "patch"
@@ -25,6 +26,7 @@ import uma_headless_exec as uhe  # noqa: E402
 import vision_rank0_only as vr0  # noqa: E402
 import nvme_kv_odirect_connector as nkv  # noqa: E402
 import odirect_loader as odl  # noqa: E402
+import widen_p2b_rmix as rmix  # noqa: E402
 
 try:
     import torch
@@ -49,6 +51,73 @@ def _write_fake_safetensors(path: Path, tensors: dict[str, tuple[str, list[int],
 
 
 class TrackA1FastLoadTests(unittest.TestCase):
+    def test_rmix_python_load_and_lazy_fallback_share_checked_views(self) -> None:
+        layout = rmix.compute_pool_layout((2, 4), (3, 2), hidden_tiles=8, inter_tiles=6)
+        layer = types.SimpleNamespace(
+            _exl3_is_rmix=True, _exl3_pool_layout=layout,
+            _exl3_hidden_size=128, _exl3_intermediate_local=96,
+            _map_global_expert_id_to_local_expert_id=lambda eid: eid,
+            _dsv41_tp_geom=(0, 2),
+        )
+        copied = []
+
+        def narrow(dim, offset, words):
+            self.assertEqual(dim, 0)
+
+            def view(shape):
+                self.assertEqual(words, shape[0] * shape[1] * shape[2])
+                return types.SimpleNamespace(
+                    shape=shape, offset=offset,
+                    copy_=lambda src, non_blocking: copied.append((offset, src.shape)),
+                )
+            return types.SimpleNamespace(view=view)
+
+        def pool(words, offsets):
+            return types.SimpleNamespace(
+                shape=(words,), _exl3_rmix_offsets=offsets, _exl3_owner=layer,
+                element_size=lambda: 2, data=types.SimpleNamespace(narrow=narrow),
+            )
+
+        layer.w13_trellis = pool(layout.w13_total_words, (layout.w13_gate_word_offsets, layout.w13_up_word_offsets))
+        layer.w2_trellis = pool(layout.w2_total_words, (layout.w2_word_offsets,))
+        layer.w13_suh = layer.w13_svh = {(1, 0): None, (1, 1): None}
+        layer.w2_suh = layer.w2_svh = {1: None}
+        shared = types.SimpleNamespace(tolist=lambda: [False, True])
+        inners = sfl._LazyExl3Inners(layer, 2, lambda t, *_: t, (False,) * 6, shared)
+        expected = [
+            (layout.w13_gate_word_offsets[1], (8, 6, 64)),
+            (layout.w13_up_word_offsets[1], (8, 6, 64)),
+            (layout.w2_word_offsets[1], (6, 8, 32)),
+        ]
+        expert = inners[-1]
+        self.assertEqual([(expert[k].offset, expert[k].shape) for k in ("gate", "up", "down")], expected)
+        self.assertTrue(expert["_exl3_gate_up_shared_suh"])
+
+        class Method:
+            def _load_exl3(self):
+                pass
+
+            def process_weights_after_loading(self):
+                pass
+
+        fake = types.SimpleNamespace(
+            Exl3MoEMethod=Method, _suffix_from_mapped_name=lambda name: "trellis",
+            shard_exl3_col=lambda src, *_: src, shard_exl3_row=lambda src, *_: src,
+        )
+        modules = {"vllm_exl3": types.SimpleNamespace(exl3=fake), "torch": types.ModuleType("torch")}
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, DSV41_FAST_LOAD="1"):
+            sfl.install_exl3_fast_load()
+            src = types.SimpleNamespace(is_contiguous=lambda: True, is_cuda=True)
+            src.detach = lambda: src
+            for (_, shape), proj in zip(expected, ("w1", "w3", "w2")):
+                src.shape = shape
+                pool_param = layer.w2_trellis if proj == "w2" else layer.w13_trellis
+                Method()._load_exl3(pool_param, src, "trellis", shard_id=proj, expert_id=1)
+            src.shape = (6, 8, 48)
+            with self.assertRaisesRegex(RuntimeError, "shape mismatch"):
+                Method()._load_exl3(layer.w2_trellis, src, "trellis", shard_id="w2", expert_id=1)
+        self.assertEqual(copied, expected)
+
     def test_o1_expert_lookup_matches_linear_scan_for_all_384_experts(self) -> None:
         mapping = []
         for eid in range(384):
@@ -480,6 +549,38 @@ class TrackA2KvPlannerAndBootCacheTests(unittest.TestCase):
                 sbc._detect_model_path(argv=["vllm"], env={"DSV41_SERVE_MODEL": "/ok", "MODEL_PATH": "/bad"}),
                 "/ok",
             )
+
+    def test_boot_cache_tracks_pack_and_runtime_changes_across_spawn(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shard = root / "model.safetensors"
+            index = root / "model.safetensors.index.json"
+            shard.write_bytes(b"first")
+            index.write_text("{}")
+            opts = {"DSV41_BOOT_RUNTIME_ID": "cli-a", "DSV41_MOE_PREFILL_FP8": "1"}
+            def signature():
+                return sbc.compute_boot_signature(
+                    image_id="img", model_path=td, patch_dir=root / "patch", env=opts,
+                )
+            key = signature()
+            opts.update(sbc.CACHE_HIT_VERIFY_OVERRIDES)
+            self.assertEqual(signature(), key)
+            opts["DSV41_BOOT_RUNTIME_ID"] = "cli-b"
+            self.assertNotEqual(signature(), key)
+            opts["DSV41_BOOT_RUNTIME_ID"] = "cli-a"
+            opts["DSV41_MOE_PREFILL_FP8"] = "0"
+            self.assertNotEqual(signature(), key)
+            opts["DSV41_MOE_PREFILL_FP8"] = "1"
+            index.write_text('{"weight_map":{}}')
+            self.assertNotEqual(signature(), key)
+            index.write_text("{}")
+            self.assertEqual(signature(), key)
+            original = shard.stat()
+            replacement = root / "replacement"
+            replacement.write_bytes(b"other")
+            os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+            replacement.replace(shard)
+            self.assertNotEqual(signature(), key)
 
 
 class TrackA3HeadlessAndB2aVisionTests(unittest.TestCase):
@@ -1213,14 +1314,20 @@ class Wave2StartupUmaKvTests(unittest.TestCase):
                 return eid if eid < 4 else -1
 
         owner = _FakeOwner()
+        layout = rmix.compute_pool_layout((2, 4, 2, 3), (4, 3, 3, 2), 8, 6)
+        owner._exl3_is_rmix = True
+        owner._exl3_pool_layout = layout
+        owner._exl3_hidden_size = 8 * 16
+        owner._exl3_intermediate_local = 6 * 16
         fake_lib = types.SimpleNamespace(dsv41_scatter_chunk_cuda=types.SimpleNamespace())
         dtype_map = {"I16": "i16", "F16": "f16", "I32": "i32"}
         params = {
             "layers.3.ffn.experts.w13_trellis": _FakeParam(
-                (4,), "i16", 2, owner, ((10, 20, 30, 40), (100, 200, 300, 400))
+                (layout.w13_total_words,), "i16", 2, owner,
+                (layout.w13_gate_word_offsets, layout.w13_up_word_offsets),
             ),
             "layers.3.ffn.experts.w2_trellis": _FakeParam(
-                (4,), "i16", 2, owner, ((1000, 2000, 3000, 4000),)
+                (layout.w2_total_words,), "i16", 2, owner, (layout.w2_word_offsets,)
             ),
             "layers.3.ffn.experts.w13_suh": _FakeParam((4, 2, 128), "f16", 2, owner),
             "layers.3.ffn.experts.w13_svh": _FakeParam((4, 2, 64), "f16", 2, owner),
@@ -1250,22 +1357,38 @@ class Wave2StartupUmaKvTests(unittest.TestCase):
         self.assertFalse(skip_w1)
         self.assertEqual(pname_w1, "layers.3.ffn.experts.w13_trellis")
         self.assertIsNotNone(op_w1)
-        self.assertEqual(struct.unpack(sfl.DIRECT_OP_FMT, op_w1)[4], 30 * 2)
+        self.assertEqual(struct.unpack(sfl.DIRECT_OP_FMT, op_w1)[4], layout.w13_gate_word_offsets[2] * 2)
 
         op_w3, _, skip_w3 = scatter.plan_entry(
             "layers.3.ffn.experts.2.w3.trellis", "I16", [8, 12, 32], 0, 8 * 12 * 32 * 2, dtype_map
         )
         self.assertFalse(skip_w3)
         self.assertIsNotNone(op_w3)
-        self.assertEqual(struct.unpack(sfl.DIRECT_OP_FMT, op_w3)[4], 300 * 2)
+        self.assertEqual(struct.unpack(sfl.DIRECT_OP_FMT, op_w3)[4], layout.w13_up_word_offsets[2] * 2)
 
         op_w2, pname_w2, skip_w2 = scatter.plan_entry(
-            "layers.3.ffn.experts.2.w2.trellis", "I16", [8, 12, 32], 0, 8 * 12 * 32 * 2, dtype_map
+            "layers.3.ffn.experts.2.w2.trellis", "I16", [12, 8, 48], 0, 12 * 8 * 48 * 2, dtype_map
         )
         self.assertFalse(skip_w2)
         self.assertEqual(pname_w2, "layers.3.ffn.experts.w2_trellis")
         self.assertIsNotNone(op_w2)
-        self.assertEqual(struct.unpack(sfl.DIRECT_OP_FMT, op_w2)[4], 3000 * 2)
+        self.assertEqual(struct.unpack(sfl.DIRECT_OP_FMT, op_w2)[4], layout.w2_word_offsets[2] * 2)
+
+        # A wrong K, transposed dimensions or missing dimension must never
+        # generate a raw copy, even when the number of bytes happens to fit.
+        for shape in ([8, 12, 64], [12, 8, 32], [96, 32]):
+            op, _, skip = scatter.plan_entry(
+                "layers.3.ffn.experts.2.w1.trellis", "I16", shape, 0,
+                8 * 12 * shape[-1] * 2, dtype_map,
+            )
+            self.assertIsNone(op)
+            self.assertFalse(skip)
+        pool = params["layers.3.ffn.experts.w2_trellis"]
+        pool.shape = (layout.w2_total_words - 1,)
+        with self.assertRaisesRegex(ValueError, "mixed-K pool slot"):
+            scatter.plan_entry(
+                "layers.3.ffn.experts.3.w2.trellis", "I16", [12, 8, 32], 0, 12 * 8 * 32 * 2, dtype_map
+            )
 
         # suh/svh still use the contiguous per-expert slot destination.
         op_suh, pname_suh, skip_suh = scatter.plan_entry(
@@ -1454,20 +1577,12 @@ class Wave2StartupUmaKvTests(unittest.TestCase):
             self.assertIsNone(md._selftest_gemm())
             self.assertIsNone(md._selftest_post_norm_li())
 
-            # engram_wkv_tp (must set engram._dsv41_wkv_collapse=True and increment _STATE counters!)
-            ew_state = {"engaged": 0, "collapsed": 0, "disarmed": 0}
-            ew = types.SimpleNamespace(
-                _STATE=ew_state,
-                self_check=lambda *a, **k: (_ for _ in ()).throw(AssertionError("ran")),
-                collapse_self_check=lambda *a, **k: (_ for _ in ()).throw(AssertionError("ran")),
-            )
-            fake_engram = types.SimpleNamespace(_dsv41_wkv_collapse=False)
-            self.assertEqual(sbc.apply_module_cache_hit("engram_wkv_tp", ew), "cached engram_wkv_tp")
-            self.assertTrue(ew.self_check(None, fake_engram, types.SimpleNamespace(prefix="L0")))
-            self.assertTrue(ew.collapse_self_check(None, fake_engram, types.SimpleNamespace(prefix="L0"), 0))
-            self.assertTrue(fake_engram._dsv41_wkv_collapse)
-            self.assertEqual(ew_state["engaged"], 2)
-            self.assertEqual(ew_state["collapsed"], 1)
+            # A cache hit on only one node must leave both collective checks intact.
+            check, collapse = object(), object()
+            ew = types.SimpleNamespace(self_check=check, collapse_self_check=collapse)
+            self.assertEqual(sbc.apply_module_cache_hit("engram_wkv_tp", ew), "retained collective checks")
+            self.assertIs(ew.self_check, check)
+            self.assertIs(ew.collapse_self_check, collapse)
 
             # dspark_fast_draft
             df = types.SimpleNamespace(_WKV_VERIFIED=False, _MARKOV_VERIFIED=False)

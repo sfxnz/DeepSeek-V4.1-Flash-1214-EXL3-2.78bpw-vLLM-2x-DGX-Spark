@@ -2,13 +2,9 @@
 """Perf7 Track B2: Zero-GPU-compute causal Suffix Automaton (SAM) draft extension past k=5.
 
 Extends DSpark (k_base=5) speculative drafts up to k_base + max_extra (e.g. K=10..15)
-using an online O(1)-amortized Suffix Automaton maintained per request on CPU in
-EngineCore (~2.4 us/step) and verified losslessly by the target model.
-
-Offline replay results (`perf7/microbench/f_sam_replay_results.json`):
-- code_edit_agent: +73.2% C1 tok/s (E[acc] 4.64 -> 9.28, 95.3% trigger, 92.0% prec)
-- rag_quote_json:  +30.9% C1 tok/s (E[acc] 4.38 -> 6.18, 63.3% trigger, 79.5% prec)
-- prose / structured_count / selfcons: 0.0% to +0.3% (zero regression)
+using a per-request CPU suffix automaton. The target still verifies every
+proposal. This experimental path is for greedy text copy spans. The earlier
+offline replay used known DSpark drafts, unlike the asynchronous scheduler.
 
 Attribution & License:
 - Design inspired by Snowflake Arctic Inference Suffix Decoding and upstream vLLM
@@ -29,7 +25,9 @@ Environment variables:
 from __future__ import annotations
 
 import functools
+import math
 import os
+from bisect import bisect_right
 from dataclasses import dataclass, field
 
 ENV_FLAG = "DSV41_SAM_DRAFT_EXT"
@@ -69,7 +67,7 @@ def config_from_env(env=None) -> SAMConfig:
         raise ValueError(f"{ENV_MAX_EXTRA}={max_extra}: must be >= 0")
     if min_match < 1:
         raise ValueError(f"{ENV_MIN_MATCH}={min_match}: must be >= 1")
-    if spec_factor <= 0.0:
+    if not math.isfinite(spec_factor) or spec_factor <= 0.0:
         raise ValueError(f"{ENV_SPEC_FACTOR}={spec_factor}: must be > 0")
     if pattern_win < min_match:
         raise ValueError(f"{ENV_PATTERN_WIN}={pattern_win} < {ENV_MIN_MATCH}={min_match}")
@@ -88,33 +86,37 @@ def config_from_env(env=None) -> SAMConfig:
     )
 
 
-@dataclass
+@dataclass(slots=True)
 class _SAMNode:
     length: int = 0
     link: int = -1
-    endpos: int = -1
+    first_end: int = -1
     transitions: dict[int, int] = field(default_factory=dict)
 
 
 class CausalSuffixAutomaton:
-    """Online O(1)-amortized Suffix Automaton over integer token IDs.
+    """Online suffix automaton over integer token IDs with amortized O(1) append.
 
     Strictly causal: only fed prompt tokens and verified committed outputs.
-    Tracks the freshest `endpos` along suffix links so queries jump directly
-    to the most recent occurrence in the request's token history.
+    Each state stores its earliest end position. This proves whether a
+    continuation is available even when the newest occurrence is the live
+    suffix itself. A sorted position list per token resolves recency on hits
+    without walking an unbounded chain of suffix links on every append.
     """
 
     def __init__(self) -> None:
-        self.states: list[_SAMNode] = [_SAMNode(length=0, link=-1, endpos=-1)]
+        self.states: list[_SAMNode] = [_SAMNode()]
         self.last: int = 0
         self.tokens: list[int] = []
+        self._positions: dict[int, list[int]] = {}
 
     def extend(self, tok: int) -> None:
         t = int(tok)
         pos = len(self.tokens)
         self.tokens.append(t)
+        self._positions.setdefault(t, []).append(pos)
         cur = len(self.states)
-        self.states.append(_SAMNode(length=self.states[self.last].length + 1, link=0, endpos=pos))
+        self.states.append(_SAMNode(length=self.states[self.last].length + 1, link=0, first_end=pos))
         p = self.last
         while p != -1 and t not in self.states[p].transitions:
             self.states[p].transitions[t] = cur
@@ -129,7 +131,7 @@ class CausalSuffixAutomaton:
                     _SAMNode(
                         length=self.states[p].length + 1,
                         link=self.states[q].link,
-                        endpos=self.states[q].endpos,
+                        first_end=self.states[q].first_end,
                         transitions=dict(self.states[q].transitions),
                     )
                 )
@@ -138,15 +140,29 @@ class CausalSuffixAutomaton:
                     p = self.states[p].link
                 self.states[q].link = clone
                 self.states[cur].link = clone
-        u = self.states[cur].link
-        while u > 0 and self.states[u].endpos < pos:
-            self.states[u].endpos = pos
-            u = self.states[u].link
         self.last = cur
 
     def extend_many(self, toks) -> None:
         for t in toks:
             self.extend(t)
+
+    def _latest_end(self, length: int, first_end: int, last_allowed: int) -> int:
+        """Find the newest exact match with the requested continuation length.
+
+        Search backward from the last eligible occurrence of the rarest token
+        of the match. The immutable first occurrence is a guaranteed fallback.
+        """
+        first = first_end + 1 - length
+        anchor = min(range(first, first_end + 1), key=lambda i: len(self._positions[self.tokens[i]]))
+        positions = self._positions[self.tokens[anchor]]
+        i = bisect_right(positions, last_allowed - (first_end - anchor)) - 1
+        pattern = self.tokens[first : first_end + 1]
+        while i >= 0 and positions[i] > anchor:
+            end = positions[i] + first_end - anchor
+            if self.tokens[end + 1 - length : end + 1] == pattern:
+                return end
+            i -= 1
+        return first_end
 
     def query(
         self,
@@ -158,11 +174,14 @@ class CausalSuffixAutomaton:
     ) -> tuple[int, list[int]]:
         """Query longest causal suffix of `pattern` in history.
 
-        `skip_after_match` skips `k_base` tokens when predicting asynchronously
-        ahead of DSpark's own `k_base` slots. Caps output length to
+        `skip_after_match` skips outstanding output slots and DSpark's own
+        `k_base` tokens when predicting asynchronously. Caps output length to
         `min(max_tokens, int(spec_factor * match_len))` (Arctic-style adaptive cap).
+        Prefer the newest match with enough history for the entire proposal.
         """
         n_toks = len(self.tokens)
+        if skip_after_match < 0:
+            raise ValueError("skip_after_match must be nonnegative")
         if not pattern or max_tokens <= 0 or n_toks < min_match_len + skip_after_match + 1:
             return 0, []
 
@@ -181,13 +200,17 @@ class CausalSuffixAutomaton:
                 st = self.states[st].transitions[t]
                 cur_len += 1
 
+        last_allowed = n_toks - skip_after_match - 2
         while st > 0 and cur_len >= min_match_len:
-            ep = self.states[st].endpos
-            start = ep + 1 + skip_after_match
-            if ep >= 0 and start < n_toks:
-                cap = min(max_tokens, max(1, int(spec_factor * cur_len)))
-                end = min(n_toks, start + cap)
-                return cur_len, self.tokens[start:end]
+            first_end = self.states[st].first_end
+            if 0 <= first_end <= last_allowed:
+                cap = max_tokens if spec_factor >= max_tokens / cur_len else max(1, int(spec_factor * cur_len))
+                # Choosing the last position with just *one* available token
+                # would reduce every repeated-token run to a one-token tail.
+                count = min(cap, n_toks - skip_after_match - first_end - 1)
+                ep = self._latest_end(cur_len, first_end, n_toks - skip_after_match - count - 1)
+                start = ep + 1 + skip_after_match
+                return cur_len, self.tokens[start : start + count]
             st = self.states[st].link
             if st > 0:
                 cur_len = self.states[st].length
@@ -221,7 +244,9 @@ class RequestSAMTracker:
         self._cooldown.pop(req_id, None)
         self._last_proposed_extra.pop(req_id, None)
 
-    def on_committed_tokens(self, req_id: str, new_token_ids: list[int], k_base: int) -> None:
+    def on_committed_tokens(
+        self, req_id: str, new_token_ids: list[int], k_base: int, scheduled_extra: int | None = None,
+    ) -> None:
         sam = self._sams.get(req_id)
         if sam is None or not new_token_ids:
             return
@@ -229,7 +254,9 @@ class RequestSAMTracker:
         # Hysteresis feedback: if we proposed SAM tokens past k_base on the prior
         # step and target accepted <= k_base (zero SAM tokens accepted), increment
         # miss streak; any SAM hit resets streak to 0.
-        last_ext = self._last_proposed_extra.get(req_id, 0)
+        # The scheduler may have already queued another proposal by the time
+        # this result arrives. Charge only the SAM tail actually verified.
+        last_ext = self._last_proposed_extra.get(req_id, 0) if scheduled_extra is None else scheduled_extra
         if last_ext > 0:
             if len(new_token_ids) > k_base + 1:
                 self._miss_streak[req_id] = 0
@@ -246,13 +273,15 @@ class RequestSAMTracker:
         k_base: int,
         dspark_drafts: list[int] | None = None,
         remaining_tokens_budget: int | None = None,
+        pending_tokens: int = 0,
     ) -> list[int]:
         """Return 0..max_extra SAM continuation tokens past `k_base`.
 
         - Sync mode (`dspark_drafts` provided): queries `committed + dspark_drafts`
           and returns the immediate continuation past `dspark_drafts`.
-        - Async mode (`dspark_drafts is None`): queries `committed` and returns the
-          continuation at offset `k_base` (leaving slots `0..k_base-1` for DSpark).
+        - Async mode (`dspark_drafts is None`): assume full acceptance of pending
+          output slots and leave the next `k_base` slots to DSpark. If earlier
+          drafts miss, the target still verifies the proposed continuation.
         """
         sam = self._sams.get(req_id)
         if sam is None:
@@ -270,9 +299,13 @@ class RequestSAMTracker:
             self._last_proposed_extra[req_id] = 0
             return []
 
-        if dspark_drafts:
+        if dspark_drafts is not None:
+            if len(dspark_drafts) != k_base or any(t < 0 for t in dspark_drafts):
+                self._last_proposed_extra[req_id] = 0
+                return []
             prefix_len = max(0, self.cfg.pattern_window - len(dspark_drafts))
-            pat = sam.tokens[-prefix_len:] + list(dspark_drafts) if prefix_len > 0 else list(dspark_drafts)
+            pat = sam.tokens[-prefix_len:] if prefix_len else []
+            pat.extend(dspark_drafts[-self.cfg.pattern_window:])
             _, ext = sam.query(
                 pat,
                 min_match_len=self.cfg.min_match_len,
@@ -286,11 +319,40 @@ class RequestSAMTracker:
                 pat,
                 min_match_len=self.cfg.min_match_len,
                 max_tokens=max_ext,
-                skip_after_match=k_base,
+                skip_after_match=k_base + pending_tokens,
                 spec_factor=self.cfg.spec_factor,
             )
         self._last_proposed_extra[req_id] = len(ext)
         return ext
+
+
+def _compatible_runner(owner) -> bool:
+    """Only one-hot proposals with standard rejection support wider tails.
+
+    Probabilistic draft logits, synthetic acceptance rates and vLLM's native
+    adaptive verifier each allocate metadata only for the base width.
+    """
+    spec = getattr(getattr(owner, "vllm_config", None), "speculative_config", None)
+    return (
+        getattr(spec, "method", None) == "dspark"
+        and getattr(spec, "draft_sample_method", None) == "greedy"
+        and getattr(spec, "rejection_sample_method", None) == "standard"
+        and not getattr(spec, "enable_adaptive_verification", False)
+    )
+
+
+def _eligible_request(request) -> bool:
+    # Keep sampled and grammar-constrained requests on the original path.
+    # Multimodal placeholder IDs and resumable prompt updates cannot be used
+    # as ordinary causal text history.
+    return (
+        getattr(getattr(request, "sampling_params", None), "temperature", None) == 0
+        and not getattr(request, "use_structured_output", False)
+        and not getattr(request, "resumable", False)
+        and not getattr(request, "mm_features", None)
+        and getattr(request, "prompt_embeds", None) is None
+        and getattr(request, "prompt_token_ids", None) is not None
+    )
 
 
 def _patch_wide_spec_metrics() -> None:
@@ -345,6 +407,7 @@ def _install_scheduler_hooks(cfg: SAMConfig) -> str:
     orig_add = Scheduler.add_request
     orig_finish = Scheduler.finish_requests
     orig_preempt = Scheduler._preempt_request
+    orig_update_from_output = Scheduler.update_from_output
     orig_update_out = Scheduler._update_request_with_output
     orig_update_drafts = Scheduler.update_draft_token_ids
     orig_update_drafts_in_out = getattr(Scheduler, "update_draft_token_ids_in_output", None)
@@ -352,6 +415,9 @@ def _install_scheduler_hooks(cfg: SAMConfig) -> str:
 
     def sched_init(self, *args, **kwargs):
         orig_init(self, *args, **kwargs)
+        if not _compatible_runner(self):
+            print("dsv41: sam draft ext DISABLED -> requires greedy DSpark with standard rejection", flush=True)
+            return
         self._dsv41_sam = RequestSAMTracker(cfg)
         print(
             f"dsv41: sam draft ext scheduler armed (max_extra={cfg.max_extra}, min_match={cfg.min_match_len}, "
@@ -363,16 +429,19 @@ def _install_scheduler_hooks(cfg: SAMConfig) -> str:
         out = orig_add(self, request, *args, **kwargs)
         tracker = getattr(self, "_dsv41_sam", None)
         if tracker is not None:
-            tracker.on_add_request(request.request_id, getattr(request, "prompt_token_ids", None))
+            if self.requests.get(request.request_id) is request and _eligible_request(request):
+                tracker.on_add_request(request.request_id, request.prompt_token_ids)
+            else:
+                tracker.on_remove_request(request.request_id)
         return out
 
     def sched_finish(self, request_ids, *args, **kwargs):
+        finished = orig_finish(self, request_ids, *args, **kwargs)
         tracker = getattr(self, "_dsv41_sam", None)
         if tracker is not None:
-            ids = [request_ids] if isinstance(request_ids, str) else list(request_ids)
-            for rid in ids:
-                tracker.on_remove_request(rid)
-        return orig_finish(self, request_ids, *args, **kwargs)
+            for request in finished:
+                tracker.on_remove_request(request.request_id)
+        return finished
 
     def sched_preempt(self, request, *args, **kwargs):
         tracker = getattr(self, "_dsv41_sam", None)
@@ -380,48 +449,70 @@ def _install_scheduler_hooks(cfg: SAMConfig) -> str:
             tracker.on_remove_request(request.request_id)
         return orig_preempt(self, request, *args, **kwargs)
 
+    def sched_update_from_output(self, scheduler_output, *args, **kwargs):
+        prev = getattr(self, "_dsv41_sam_commit", None)
+        self._dsv41_sam_commit = scheduler_output.scheduled_spec_decode_tokens
+        try:
+            return orig_update_from_output(self, scheduler_output, *args, **kwargs)
+        finally:
+            self._dsv41_sam_commit = prev
+
     def sched_update_out(self, request, new_token_ids, *args, **kwargs):
         new_toks, stopped = orig_update_out(self, request, new_token_ids, *args, **kwargs)
         tracker = getattr(self, "_dsv41_sam", None)
-        if tracker is not None:
+        if tracker is not None and self.requests.get(request.request_id) is request:
             if stopped:
                 tracker.on_remove_request(request.request_id)
             else:
-                tracker.on_committed_tokens(request.request_id, new_toks, int(self.num_spec_tokens))
+                k_base = int(self.num_spec_tokens)
+                scheduled = getattr(self, "_dsv41_sam_commit", None) or {}
+                tail = scheduled.get(request.request_id, ())[k_base:]
+                extra = len(tail) if tail and all(t >= 0 for t in tail) else 0
+                tracker.on_committed_tokens(request.request_id, new_toks, k_base, scheduled_extra=extra)
         return new_toks, stopped
 
     def sched_update_drafts(self, draft_token_ids, *args, **kwargs):
+        tracker = getattr(self, "_dsv41_sam", None)
+        if tracker is None:
+            return orig_update_drafts(self, draft_token_ids, *args, **kwargs)
         k_base = int(self.num_spec_tokens)
-        # Strip trailing -1 padding beyond k_base before stock grammar validation.
+        # The stock handler returns all -1 when no grammar needs validation.
+        # With a grammar in the batch it copies the full zero-padded tensor.
+        # Neither kind of SAM padding is a proposal.
         raw_lists = getattr(draft_token_ids, "draft_token_ids", None)
         if raw_lists is not None and k_base > 0:
             for i, toks in enumerate(raw_lists):
-                if len(toks) > k_base and all(t < 0 for t in toks[k_base:]):
+                if len(toks) > k_base and all(t <= 0 for t in toks[k_base:]):
                     raw_lists[i] = toks[:k_base]
         orig_update_drafts(self, draft_token_ids, *args, **kwargs)
-        tracker = getattr(self, "_dsv41_sam", None)
-        if tracker is None:
-            return
         for req_id in draft_token_ids.req_ids:
             req = self.requests.get(req_id)
             if req is None or req.is_finished() or req.is_prefill_chunk:
                 continue
-            if getattr(req, "use_structured_output", False):
-                continue  # keep grammar-validated drafts untouched
+            if not _eligible_request(req):
+                continue
             cur = list(req.spec_token_ids)
             if len(cur) > k_base and all(t < 0 for t in cur[k_base:]):
                 cur = cur[:k_base]
-            if len(cur) < k_base or any(t < 0 for t in cur[:k_base]):
+            if len(cur) < k_base:
+                continue
+            base = cur[:k_base]
+            unknown = all(t < 0 for t in base)
+            if not unknown and any(t < 0 for t in base):
                 continue
             rem = max(0, int(req.max_tokens) - len(req.output_token_ids) - 1)
             # SAM takes priority at 0 ms GPU cost; if no SAM match, preserve any Block-2 tail.
-            ext = tracker.propose_extension(req_id, k_base, dspark_drafts=cur[:k_base], remaining_tokens_budget=rem)
+            ext = tracker.propose_extension(
+                req_id, k_base, dspark_drafts=None if unknown else base, remaining_tokens_budget=rem,
+            )
             if ext:
                 req.spec_token_ids = cur[:k_base] + ext
             else:
                 req.spec_token_ids = cur
 
     def sched_update_drafts_in_out(self, draft_token_ids, scheduler_output, *args, **kwargs):
+        if getattr(self, "_dsv41_sam", None) is None:
+            return orig_update_drafts_in_out(self, draft_token_ids, scheduler_output, *args, **kwargs)
         k_base = int(self.num_spec_tokens)
         sched_spec = getattr(scheduler_output, "scheduled_spec_decode_tokens", None)
         saved_tails: dict[str, list[int]] = {}
@@ -444,30 +535,36 @@ def _install_scheduler_hooks(cfg: SAMConfig) -> str:
         k_base = int(getattr(self, "num_spec_tokens", 0) or 0)
         if k_base <= 0:
             return
-        any_b2_left = False
         for req_id in scheduler_output.num_scheduled_tokens:
             req = self.requests.get(req_id)
-            if req is None or req.is_prefill_chunk or getattr(req, "use_structured_output", False):
+            if req is None or req.is_prefill_chunk or not _eligible_request(req):
                 continue
             if len(req.spec_token_ids) < k_base:
                 continue
             # Allow SAM to take priority over Block-2 (-1) placeholders at 0 ms GPU cost.
             if len(req.spec_token_ids) > k_base and any(t >= 0 for t in req.spec_token_ids[k_base:]):
                 continue
-            rem = max(0, int(req.max_tokens) - len(req.output_token_ids) - int(req.num_output_placeholders) - 1)
-            ext = tracker.propose_extension(req_id, k_base, dspark_drafts=None, remaining_tokens_budget=rem)
+            pending = int(req.num_output_placeholders)
+            rem = max(0, int(req.max_tokens) - len(req.output_token_ids) - pending - 1)
+            ext = tracker.propose_extension(req_id, k_base, remaining_tokens_budget=rem, pending_tokens=pending)
             if ext:
                 # Slots 0..k_base-1 remain -1 (filled by GPU DSpark); slots k_base.. carry SAM tokens.
                 req.spec_token_ids = list(req.spec_token_ids[:k_base]) + ext
-            elif len(req.spec_token_ids) > k_base:
-                any_b2_left = True
-        if not any_b2_left and int(getattr(scheduler_output, "num_spec_tokens_to_schedule", k_base)) > k_base:
-            scheduler_output.num_spec_tokens_to_schedule = k_base
+        if int(scheduler_output.num_spec_tokens_to_schedule) > k_base:
+            # When SAM runs after Block-2, preserve the shared replay signal
+            # for any other request that still has Block-2 placeholders.
+            for req_id in scheduler_output.num_scheduled_tokens:
+                req = self.requests.get(req_id)
+                if req is not None and len(req.spec_token_ids) > k_base and all(t < 0 for t in req.spec_token_ids[k_base:]):
+                    break
+            else:
+                scheduler_output.num_spec_tokens_to_schedule = k_base
 
     Scheduler.__init__ = sched_init
     Scheduler.add_request = sched_add
     Scheduler.finish_requests = sched_finish
     Scheduler._preempt_request = sched_preempt
+    Scheduler.update_from_output = sched_update_from_output
     Scheduler._update_request_with_output = sched_update_out
     Scheduler.update_draft_token_ids = sched_update_drafts
     if orig_update_drafts_in_out is not None:
@@ -522,7 +619,7 @@ def _wrap_speculator_propose(speculator, max_extra: int, base_cls=None) -> bool:
 
 
 def _apply_sam_tails(runner, scheduler_output) -> None:
-    """Copy SAM tail tokens [k_base:] into req_states.draft_tokens and pad unused tail with -1."""
+    """Copy SAM proposals into req_states.draft_tokens and zero unused tail slots."""
     k_base = getattr(runner, "_dsv41_sam_k_base", 0)
     k_wide = getattr(runner, "_dsv41_sam_k_wide", 0)
     sched_drafts = getattr(scheduler_output, "scheduled_spec_decode_tokens", None) if scheduler_output is not None else None
@@ -546,13 +643,18 @@ def _apply_sam_tails(runner, scheduler_output) -> None:
             tail_vals = toks[k_base : k_base + n_copy]
             # Only copy real SAM tokens (non-negative); leave all-(-1) Block-2 placeholders
             # untouched so GPU-computed Block-2 drafts in req_states.draft_tokens survive!
-            if any(t >= 0 for t in tail_vals):
+            if all(t >= 0 for t in tail_vals):
                 tail = torch.tensor(tail_vals, dtype=dt.dtype, device=dt.device)
                 dt[req_idx, k_base : k_base + n_copy].copy_(tail, non_blocking=True)
                 if k_base + n_copy < k_wide:
                     dt[req_idx, k_base + n_copy : k_wide].zero_()
                 dirty.add(req_idx)
             else:
+                # An incomplete mixed tail cannot be a Block-2 placeholder.
+                # Never pass negative token IDs or a previous request's tail
+                # through the verifier's input embedding lookup.
+                if any(t >= 0 for t in tail_vals):
+                    dt[req_idx, k_base:k_wide].zero_()
                 dirty.discard(req_idx)
         elif req_idx in dirty:
             dt[req_idx, k_base:k_wide].zero_()
@@ -609,6 +711,8 @@ def _install_worker_hooks(cfg: SAMConfig) -> str:
         import torch
 
         orig_init(self, *args, **kwargs)
+        if not _compatible_runner(self):
+            return
         k_base = int(self.num_speculative_steps)
         if k_base > 0 and self.speculator is not None:
             cur_dt = self.req_states.draft_tokens

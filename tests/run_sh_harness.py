@@ -48,6 +48,7 @@ STUBS = {
     # STUB_HEAD_EXITS=1: the head container is never listed as running (`ps -a` still lists it).
     # STUB_GATEWAY_EXITS=1: the same for the gateway container (on the head).
     # STUB_WORKER_PS_OK=N: only the first N head-side `ssh worker docker ps` list it.
+    # STUB_WORKER_PS_ERRORS=N: fail the first N live status probes after launch.
     # STUB_WORKER_NO_IMAGE=1: `docker image inspect` fails on the worker.
     # `docker logs`: STUB_LOGS_HEAD / STUB_LOGS_WORKER, STUB_LOGS_GATEWAY for the gateway container.
     # `docker inspect`: prints STUB_INSPECT.
@@ -56,52 +57,116 @@ from pathlib import Path
 state = Path(os.environ["STUB_STATE"]) / ROLE
 names = state.read_text().split() if state.exists() else []
 cmd = sys.argv[1:2]
-gateway = os.environ.get("GATEWAY_CONTAINER_NAME")
+
+gateway = os.environ["STUB_GATEWAY_NAME"]
+def container_id(name):
+    return f"{ROLE}-{name}-id"
+def metadata(name):
+    return state.parent / f"{ROLE}.{name}.json"
+def arguments(name):
+    if metadata(name).exists():
+        return json.loads(metadata(name).read_text())
+    return ["/opt/dsv41-gateway/dsv41_gateway.py", "--served-model-name",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214"]
+def owner(name):
+    args = arguments(name)
+    if "--label" in args:
+        return args[args.index("--label") + 1].split("=", 1)[1]
+    return os.environ.get("STUB_ORPHAN_OWNER", "unrelated")
+def by_id():
+    return next((n for n in names if sys.argv[-1] == container_id(n)), None)
+
 if sys.argv[1:3] == ["image", "inspect"]:
     if ROLE == "worker" and os.environ.get("STUB_WORKER_NO_IMAGE") == "1":
         sys.exit(1)
     if "-f" in sys.argv:
         print(os.environ.get("STUB_IMAGE_LABELS", "null"))
 elif cmd == ["run"]:
-    state.write_text(" ".join(names + [sys.argv[sys.argv.index("--name") + 1]]))
-    print("0" * 64)
+    name = sys.argv[sys.argv.index("--name") + 1]
+    if name in names:
+        sys.exit(125)
+    state.write_text(" ".join(names + [name]))
+    if os.environ.get("STUB_COLLISION") == ("gateway" if name == gateway else ROLE):
+        sys.exit(125)
+    metadata(name).write_text(json.dumps(sys.argv[1:]))
+    print(container_id(name))
 elif cmd == ["ps"]:
     # An exited container is not running, but `ps -a` (and `docker logs`) still find it.
     if ROLE == "head" and os.environ.get("STUB_HEAD_EXITS") == "1" and "-a" not in sys.argv:
         names = [n for n in names if n != os.environ.get("CONTAINER_NAME")]
     if ROLE == "head" and os.environ.get("STUB_GATEWAY_EXITS") == "1" and "-a" not in sys.argv:
         names = [n for n in names if n != gateway]
-    if os.environ.get("STUB_ROLE") == "worker" and "STUB_WORKER_PS_OK" in os.environ:
+    if os.environ.get("STUB_ROLE") == "worker" and "-a" not in sys.argv and "--filter" in sys.argv:
         counter = state.with_suffix(".ps")
         n = int(counter.read_text()) if counter.exists() else 0
         counter.write_text(str(n + 1))
-        if n >= int(os.environ["STUB_WORKER_PS_OK"]):
+        if n < int(os.environ.get("STUB_WORKER_PS_ERRORS", "0")):
+            sys.exit(1)
+        if "STUB_WORKER_PS_OK" in os.environ and n >= int(os.environ["STUB_WORKER_PS_OK"]):
             names = []
+    if "--filter" in sys.argv:
+        launch_id = sys.argv[sys.argv.index("--filter") + 1].split("=", 2)[2]
+        names = [n for n in names if owner(n) == launch_id]
+    if any("{{.ID}}" in a for a in sys.argv):
+        names = [f"{container_id(n)} {n}" for n in names]
     print("\n".join(names))
 elif cmd == ["rm"]:
-    state.write_text(" ".join(n for n in names if n not in sys.argv))
+    assert by_id() and "-f" not in sys.argv
+    state.write_text(" ".join(n for n in names if n != by_id()))
+elif cmd == ["stop"]:
+    assert by_id() and sys.argv[2:-1] == ["--signal", "SIGTERM", "--time", "-1"]
 elif cmd == ["logs"]:
-    print(os.environ.get("STUB_LOGS_GATEWAY" if sys.argv[-1] == gateway else "STUB_LOGS_" + ROLE.upper(), ""))
+    assert by_id()
+    print(os.environ.get("STUB_LOGS_GATEWAY" if by_id() == gateway else "STUB_LOGS_" + ROLE.upper(), ""))
 elif cmd == ["inspect"]:
-    print(os.environ.get("STUB_INSPECT", ""))
+    if "--type" in sys.argv:
+        assert by_id()
+        if "{{.State.Running}}" in sys.argv:
+            print("false" if os.environ.get("STUB_HEAD_EXITS") == "1" else "true")
+            sys.exit(0)
+        print(owner(by_id()))
+        args = arguments(by_id())
+        print(next((x.split("=", 1)[1] for x in args if x.startswith("dsv41.recipe.admission=")), ""))
+        if "--entrypoint" in args:
+            args = args[args.index("--entrypoint") + 3:]
+        print("\n".join(args))
+    else:
+        print(os.environ.get("STUB_INSPECT", ""))
 ''',
     "ssh": _LOG + r'''
 import subprocess
 args = [a for a in sys.argv[1:] if a != "-q"]
 while args and args[0] == "-o":
     args = args[2:]
+if args[:1] == ["--"]:
+    args = args[1:]
 cmd = args[1] if len(args) > 1 else ""
 env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME") or k.startswith("STUB_")}
-if cmd.endswith("bash /tmp/dsv41-exl3-run.sh"):
-    cmd = cmd[: -len("/tmp/dsv41-exl3-run.sh")] + os.environ["STUB_RUN_SH"]
+if cmd.startswith("ROLE=worker ") and cmd.endswith("bash -s"):
     sys.exit(subprocess.run(["bash", "-c", cmd], env=env).returncode)
+if cmd.startswith("if docker image inspect "):
+    print("1")
+    sys.exit(0)
+if cmd.startswith("test -d ") and ".cache/dsv41-1214/patches/" in cmd:
+    sys.exit(subprocess.run(["bash", "-c", cmd], env=env).returncode)
+if cmd.startswith("bash -euo pipefail -c ") and "publish_worker_patch" in cmd:
+    from pathlib import Path
+    rc = subprocess.run(["bash", "-c", cmd], env=env).returncode
+    if rc == 0 and os.environ.get("STUB_PATCH_CORRUPT") == "1":
+        root = Path(os.environ["HOME"]) / ".cache/dsv41-1214/patches"
+        for patch in root.glob("*/sitecustomize.py"):
+            patch.write_text("# changed after staging")
+    sys.exit(rc)
+if args[1:] == ["bash", "-seuo", "pipefail"]:
+    env["STUB_ROLE"] = "worker"
+    sys.exit(subprocess.run(args[1:], env=env).returncode)
 if cmd.startswith("docker "):
     env["STUB_ROLE"] = "worker"
     sys.exit(subprocess.run(["bash", "-c", cmd], env=env).returncode)
 ''',
     "scp": _LOG,
     "hostname": "#!/bin/sh\necho spark1\n",
-    "sudo": "#!/bin/sh\nexit 1\n",
+    "sudo": _LOG + "sys.exit(1)\n",
     "sleep": "#!/bin/sh\nexit 0\n",
     "ip": "#!/bin/sh\nexit 0\n",
     # STUB_CURL_FAIL=1: no API ever comes up. STUB_CURL_FAIL_PORT=N: only 127.0.0.1:N never does.
@@ -118,7 +183,14 @@ url = next((a for a in args if a.startswith("http")), "")
 port = os.environ.get("STUB_CURL_FAIL_PORT")
 if os.environ.get("STUB_CURL_FAIL") == "1" or (port and f"127.0.0.1:{port}/" in url):
     sys.exit(7)
-print('{"data":[{"id":"deepseek-ai/DeepSeek-V4.1-Flash-1214"}]}')
+if url.endswith("/load"):
+    print('{"server_load":0}')
+    sys.exit(0)
+if url.endswith("/metrics"):
+    print("vllm:num_requests_running 0")
+    print("vllm:num_requests_waiting 0")
+    sys.exit(0)
+print(json.dumps({"data":[{"id":os.environ.get("SERVED_NAME","deepseek-ai/DeepSeek-V4.1-Flash-1214")}]}))
 ''',
 }
 # vLLM prints this when the headless worker starts connecting to the head.
@@ -165,6 +237,7 @@ def dry_run(make_snapshot: bool = True, gateway_site: bool = True, home_files: d
         repo = tmp / "repo"
         repo.mkdir()
         shutil.copy2(ROOT / "run.sh", repo / "run.sh")
+        shutil.copy2(ROOT / "stop.sh", repo / "stop.sh")
         for sub in ("docker", "tools", "gateway"):
             (repo / sub).symlink_to(ROOT / sub)
         gateway_cache = tmp / ".cache" / "dsv41-gateway"
@@ -215,6 +288,7 @@ def dry_run(make_snapshot: bool = True, gateway_site: bool = True, home_files: d
             "WARMUP": "0",
         }
         env.update(extra)
+        env["STUB_GATEWAY_NAME"] = env["GATEWAY_CONTAINER_NAME"]
         proc = subprocess.run(
             [str(repo / "run.sh")], cwd=str(tmp), env=env, capture_output=True, text=True, timeout=120
         )

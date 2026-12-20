@@ -1,4 +1,4 @@
-"""Track B2a: Rank-0-only resident Vision encoder + RoCE embedding broadcast.
+"""Vision encoder placement and on-demand, checked weight loading for DeepSeek V4.1.
 
 Under MM_ENCODER_TP_MODE=data, stock vLLM loads all 925.58 MiB (0.904 GiB) of
 DeepseekV4ViT + DeepseekV4Aligner onto BOTH TP ranks, eating directly into bottleneck
@@ -15,17 +15,20 @@ With DSV41_VISION_RANK0_ONLY=1 (TP world_size > 1, vision enabled):
      broadcasts the compact [N_img_tok, 5120] BF16 embeddings (<10 MiB, <0.5 ms over
      ConnectX-7 RoCE via tp_group.broadcast_object + tp_group.broadcast) to rank 1.
 
-Zero runtime UMA burst during 4x256K soak, zero image TTFT penalty, bit-exact vision=Red,
-and -925.55 MiB (-0.904 GiB) CUDA weights immediately reclaimed on bottleneck spark2.
-
 With DSV41_VISION_LAZY_LOAD=1 (and DSV41_VISION_RANK0_ONLY=0), both ranks stub
-Vision+Aligner at boot and load their own copy on demand on the first image. This is
+Vision+Aligner at boot and load their own copy on each uncached encoder call. This is
 the 1214 fallback when rank-0-only cannot be used: each rank keeps the stock
 MM_ENCODER_TP_MODE=data arithmetic, so the quality path is identical to stock, and
 both ranks reclaim 925.55 MiB (0.904 GiB) while no image request is in flight. The
 first image request transients 0.904 GiB per rank, so pair it with a KV budget that
 leaves that much headroom. DSV41_VISION_RANK0_ONLY=1 takes precedence when both are set.
-DSV41_VISION_LAZY_LOAD=0 restores the stock resident Vision+Aligner on both ranks.
+Setting both flags to 0 restores the stock resident Vision+Aligner on both ranks.
+
+With DSV41_VISION_STREAM_BLOCKS=1 in either lazy mode, keep the patch embed,
+norm, aligner and one reusable ViT block for the encode (165.68 MiB of BF16
+parameters on 1214). The pinned vLLM ViT iterates the blocks in order. Refill
+that slot synchronously on the current stream for each layer. This trades
+extra NVMe reads when a rank handles several images for lower peak memory.
 
 Lazy shard resolution scans every safetensors shard for vision./aligner. tensors. The
 1214 pack spreads vision weights over mixed shards (only model-00001 is pure), so
@@ -38,19 +41,22 @@ resident Vision+Aligner on both ranks.
 """
 from __future__ import annotations
 
-import ctypes
+import copy
 import functools
 import gc
+import itertools
 import json
+import math
 import mmap
 import os
 import struct
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 ENV_FLAG = "DSV41_VISION_RANK0_ONLY"
 ENV_LAZY_FLAG = "DSV41_VISION_LAZY_LOAD"
+ENV_STREAM_FLAG = "DSV41_VISION_STREAM_BLOCKS"
 LOG_ENGAGED = "dsv41: vision rank0-only"
 LOG_DISARMED = "dsv41: vision rank0-only DISABLED"
 
@@ -151,134 +157,205 @@ def should_skip_local_shard(path: str) -> bool:
     return True
 
 
+class _TensorInfo(NamedTuple):
+    path: str
+    name: str
+    dtype: str
+    shape: tuple[int, ...]
+    start: int
+    end: int
+
+
+def _vision_entries(paths):
+    """Index only vision entries. A missed mixed shard can leave an entire ViT block uninitialized."""
+    entries = []
+    seen = set()
+    for path in paths:
+        with open(path, "rb") as fh:
+            size = os.fstat(fh.fileno()).st_size
+            length = fh.read(8)
+            if len(length) != 8:
+                raise ValueError(f"Truncated header in {Path(path).name}")
+            base = 8 + struct.unpack("<Q", length)[0]
+            if base > size:
+                raise ValueError(f"Truncated header in {Path(path).name}")
+            header = json.loads(fh.read(base - 8))
+        for name, meta in header.items():
+            if not name.startswith(VISION_SKIP_PREFIXES):
+                continue
+            if name in seen:
+                raise ValueError(f"Duplicate vision tensor: {name}")
+            seen.add(name)
+            start, end = meta["data_offsets"]
+            if not 0 <= start < end <= size - base:
+                raise ValueError(f"Invalid or truncated vision data: {name}")
+            entries.append(_TensorInfo(str(path), name, meta["dtype"], tuple(meta["shape"]),
+                                       base + start, base + end))
+    return tuple(sorted(entries, key=lambda e: (e.path, e.start)))
+
+
+def _vision_plan(model_dir):
+    # The list of boot-skipped pure shards is incomplete for 1214. Never combine
+    # global paths from another checkpoint with this model's own directory.
+    paths = sorted(Path(model_dir).glob("*.safetensors")) if model_dir else _LAZY_VISION_SHARDS
+    return _vision_entries(paths)
+
+
 def resolve_vision_shards(model_dir: str | Path | None = None) -> list[str]:
-    """Return shard paths containing vision.*/aligner.* weights (cached from boot or scanned)."""
+    """Return all shards with Vision+Aligner tensors, including mixed shards."""
     if not model_dir:
         return list(_LAZY_VISION_SHARDS)
-    mdir = Path(model_dir)
-    found: list[str] = []
-    if mdir.is_dir():
-        for p in sorted(mdir.glob("*.safetensors")):
-            try:
-                with open(p, "rb") as fh:
-                    hdr_len = struct.unpack("<Q", fh.read(8))[0]
-                    hdr = json.loads(fh.read(hdr_len))
-                if any(k.startswith(VISION_SKIP_PREFIXES) for k in hdr.keys() if k != "__metadata__"):
-                    found.append(str(p))
-            except Exception:
-                continue
-    for p in _LAZY_VISION_SHARDS:
-        if p not in found:
-            found.append(p)
-    return found
+    return list(dict.fromkeys(e.path for e in _vision_plan(model_dir)))
 
 
-def iter_vision_weights_odirect(shard_paths: list[str]):
-    """Stream vision.*/aligner.* tensors via O_DIRECT (0 B page cache), falling back to safe_open."""
+def _read_direct_window(fd, start, end):
+    """One aligned read. The last page may end at EOF, but must cover the full payload."""
+    size = (end - start + _ALIGN - 1) // _ALIGN * _ALIGN
+    data = mmap.mmap(-1, size)
+    if os.preadv(fd, [data], start) < end - start:
+        raise OSError("short O_DIRECT read")
+    return data
+
+
+def _iter_vision_weights(entries):
+    """Read complete windows or fall back only for entries that have not yet been delivered."""
     import torch
 
-    dtype_map = {
+    dtypes = {
         "BF16": torch.bfloat16,
         "F16": torch.float16,
         "F32": torch.float32,
-        "F8_E4M3": getattr(torch, "float8_e4m3fn", torch.uint8),
+        "F8_E4M3": getattr(torch, "float8_e4m3fn", None),
         "U8": torch.uint8,
         "I32": torch.int32,
         "I64": torch.int64,
     }
-    libc = ctypes.CDLL("libc.so.6", use_errno=True)
-    libc.pread.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64]
-    libc.pread.restype = ctypes.c_ssize_t
-    o_direct = getattr(os, "O_DIRECT", 0)
-
-    for st_path in shard_paths:
-        used_odirect = False
-        if o_direct:
+    for path, group in itertools.groupby(entries, key=lambda e: e.path):
+        pending = list(group)
+        idx = 0
+        if getattr(os, "O_DIRECT", 0) and all(dtypes.get(e.dtype) is not None for e in pending):
+            fd = None
             try:
-                with open(st_path, "rb") as fh:
-                    hdr_len = struct.unpack("<Q", fh.read(8))[0]
-                    hdr = json.loads(fh.read(hdr_len))
-                data_base = 8 + hdr_len
-                entries = []
-                for name, meta in hdr.items():
-                    if name == "__metadata__" or not name.startswith(VISION_SKIP_PREFIXES):
-                        continue
-                    dt_str = meta["dtype"]
-                    if dt_str not in dtype_map:
-                        raise ValueError(f"unsupported dtype {dt_str}")
-                    s, e = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
-                    entries.append((s, e, name, dtype_map[dt_str], list(meta["shape"])))
-                entries.sort(key=lambda x: x[0])
-                if not entries:
-                    continue
-                fd = os.open(st_path, os.O_RDONLY | o_direct)
-                try:
-                    file_size = os.fstat(fd).st_size
-                    # Read shard in 32 MiB aligned O_DIRECT chunks and yield exact tensor clones.
-                    buf = mmap.mmap(-1, _ODIR_WIN)
-                    try:
-                        buf_addr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
-                        idx = 0
-                        while idx < len(entries):
-                            s0, e0, _, _, _ = entries[idx]
-                            w_start = ((data_base + s0) // _ALIGN) * _ALIGN
-                            w_end = ((data_base + e0 + _ALIGN - 1) // _ALIGN) * _ALIGN
-                            batch = [entries[idx]]
-                            idx += 1
-                            while idx < len(entries):
-                                _, en, _, _, _ = entries[idx]
-                                cand_end = ((data_base + en + _ALIGN - 1) // _ALIGN) * _ALIGN
-                                if cand_end - w_start <= _ODIR_WIN:
-                                    w_end = max(w_end, cand_end)
-                                    batch.append(entries[idx])
-                                    idx += 1
-                                else:
-                                    break
-                            need = w_end - w_start
-                            if need > _ODIR_WIN:
-                                big_sz = ((need + _ALIGN - 1) // _ALIGN) * _ALIGN
-                                big_mm = mmap.mmap(-1, big_sz)
-                                try:
-                                    b_addr = ctypes.addressof(ctypes.c_char.from_buffer(big_mm))
-                                    got = 0
-                                    want = min(need, file_size - w_start)
-                                    while got < want:
-                                        r = libc.pread(fd, b_addr + got, big_sz - got, w_start + got)
-                                        if r <= 0:
-                                            raise OSError(ctypes.get_errno(), "O_DIRECT pread failed")
-                                        got += r
-                                    for s, e, name, dt, shape in batch:
-                                        off = (data_base + s) - w_start
-                                        t = torch.frombuffer(big_mm, dtype=torch.uint8, count=e - s, offset=off).view(dt).reshape(shape).clone()
-                                        yield name, t
-                                finally:
-                                    big_mm.close()
-                            else:
-                                got = 0
-                                want = min(need, file_size - w_start)
-                                while got < want:
-                                    r = libc.pread(fd, buf_addr + got, need - got, w_start + got)
-                                    if r <= 0:
-                                        raise OSError(ctypes.get_errno(), "O_DIRECT pread failed")
-                                    got += r
-                                for s, e, name, dt, shape in batch:
-                                    off = (data_base + s) - w_start
-                                    t = torch.frombuffer(buf, dtype=torch.uint8, count=e - s, offset=off).view(dt).reshape(shape).clone()
-                                    yield name, t
-                        used_odirect = True
-                    finally:
-                        buf.close()
-                finally:
+                fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+                while idx < len(pending):
+                    start = pending[idx].start // _ALIGN * _ALIGN
+                    stop = idx + 1
+                    while stop < len(pending) and pending[stop].end - start <= _ODIR_WIN:
+                        stop += 1
+                    data = _read_direct_window(fd, start, pending[stop - 1].end)
+                    for e in pending[idx:stop]:
+                        dtype = dtypes[e.dtype]
+                        count = math.prod(e.shape)
+                        if e.end - e.start != count * dtype.itemsize:
+                            raise ValueError(f"Invalid vision tensor byte count: {e.name}")
+                        # Each mapping belongs to one window. frombuffer retains it
+                        # for the lifetime of the views, including across yields.
+                        tensor = torch.frombuffer(data, dtype=dtype, count=count, offset=e.start - start)
+                        idx += 1
+                        yield e.name, tensor.view(e.shape)
+                        del tensor
+                    del data
+            except OSError:
+                # Unsupported filesystem or a short read. Preserve exact-once
+                # delivery if earlier windows of the same file already loaded.
+                pass
+            finally:
+                if fd is not None:
                     os.close(fd)
-            except Exception:
-                used_odirect = False
-        if not used_odirect:
+        if idx < len(pending):
             from safetensors import safe_open
 
-            with safe_open(st_path, framework="pt") as sf:
-                for name in sf.keys():
-                    if name.startswith(VISION_SKIP_PREFIXES):
-                        yield name, sf.get_tensor(name)
+            with safe_open(path, framework="pt") as sf:
+                for e in pending[idx:]:
+                    yield e.name, sf.get_tensor(e.name)
+
+
+def iter_vision_weights_odirect(shard_paths: list[str]):
+    """Stream only Vision+Aligner tensors from the given safetensors files."""
+    yield from _iter_vision_weights(_vision_entries(shard_paths))
+
+
+def _load_checked(module, entries, mapper, prefix=""):
+    """The pinned vLLM AutoWeightsLoader returns loaded names even for partial loads."""
+    from vllm.model_executor.models.utils import AutoWeightsLoader
+
+    weights = _iter_vision_weights(entries)
+    if mapper is not None:
+        weights = mapper.apply(weights)
+    if prefix:
+        weights = ((name.removeprefix(prefix), tensor) for name, tensor in weights)
+    loaded = AutoWeightsLoader(module).load_weights(weights)
+    missing = sorted(prefix + name for name, _ in module.named_parameters() if name not in loaded)
+    if missing:
+        raise RuntimeError(f"Incomplete vision load: missing {len(missing)} tensors, first {missing[0]}")
+
+
+def _split_blocks(entries, count, slot):
+    """Validate all blocks before the first encode, including on ranks with no assigned images."""
+    base = []
+    layers = [[] for _ in range(count)]
+    for e in entries:
+        if not e.name.startswith("vision.blocks."):
+            base.append(e)
+            continue
+        index = int(e.name.split(".", 3)[2])
+        if not 0 <= index < count:
+            raise ValueError(f"Unexpected vision tensor: {e.name}")
+        layers[index].append(e)
+    expected = {name: tuple(param.shape) for name, param in slot.named_parameters()}
+    for i, layer in enumerate(layers):
+        actual = {e.name.removeprefix(f"vision.blocks.{i}."): e.shape for e in layer}
+        if actual != expected:
+            raise ValueError(f"Missing or incompatible vision block {i} weights")
+    return base, layers
+
+
+def _make_tower(ctx, config, dev, mapper, stream_blocks):
+    """Build the exact pinned vLLM modules. Keep the metadata index, never the weights."""
+    import torch
+    from torch import nn
+    from vllm.config import set_current_vllm_config
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    if "weight_plan" not in ctx:
+        ctx["weight_plan"] = _vision_plan(ctx.get("model_dir"))
+    entries = ctx["weight_plan"]
+    if not entries:
+        raise RuntimeError("No Vision+Aligner weights found for the active checkpoint")
+
+    # Construct directly on the target device in the serving dtype. Building a
+    # full FP32 CPU tower first can transiently double memory on GB10 UMA.
+    dtype = ctx.get("dtype") or torch.bfloat16
+    vit_config = config
+    if stream_blocks:
+        vit_config = copy.copy(config)
+        vit_config.vision_n_layers = 1
+    holder = nn.Module()
+    with set_current_vllm_config(ctx["vllm_config"]), set_default_torch_dtype(dtype), torch.device(dev):
+        holder.vision = ctx["vit_cls"](vit_config).to(dtype=dtype)
+        holder.aligner = ctx["aligner_cls"](config).to(dtype=dtype)
+
+    if stream_blocks:
+        slot = holder.vision.blocks[0]
+        holder.vision.blocks = nn.ModuleList()
+        entries, layers = _split_blocks(entries, config.vision_n_layers, slot)
+
+    _load_checked(holder, entries, mapper)
+    if stream_blocks:
+        # DeepseekV4ViT.forward in vLLM g179dd0fa9 iterates self.blocks.
+        # Keep its patching, RoPE, per-image order and DP all-gather untouched.
+        class StreamingBlocks(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.slot = slot
+
+            def __iter__(self):
+                for i, tensors in enumerate(layers):
+                    _load_checked(self.slot, tensors, mapper, f"vision.blocks.{i}.")
+                    yield self.slot
+
+        holder.vision.blocks = StreamingBlocks()
+    return holder.eval()
 
 
 def _dtype_from_name(name: str):
@@ -506,127 +583,43 @@ def install() -> str:
             out = broadcast_embeddings_from_rank0(embeds, tp_group, dev)
             return list(out) if not out else out
 
-        if mode == "lazy_both":
+        if mode in ("lazy_both", "lazy_owner"):
             image_input = self._parse_and_validate_image_input(**kwargs)
             if image_input is None:
+                if mode == "lazy_owner":
+                    broadcast_embeddings_from_rank0((), tp_group, dev)
+                    return []
                 return orig_embed_mm(self, **kwargs)
+
             import torch
-            from vllm.config import set_current_vllm_config
-            from vllm.model_executor.models.utils import AutoWeightsLoader
 
             ctx = self._dsv41_vision_lazy_ctx
-            shards = resolve_vision_shards(ctx.get("model_dir"))
-            if not shards:
-                raise RuntimeError(
-                    f"dsv41: vision lazy-both could not find vision shards under {ctx.get('model_dir')!r}"
-                )
+            stream_blocks = os.environ.get(ENV_STREAM_FLAG, "0") == "1"
             t0 = time.perf_counter()
-            orig_stub_vit = self.vision
-            orig_stub_aligner = self.aligner
-            tmp_vit = None
-            tmp_aligner = None
+            stubs = self.vision, self.aligner
             holder = None
             try:
-                vllm_cfg = ctx.get("vllm_config")
-                hf_cfg = ctx.get("hf_config") or self.config
-                dtype = ctx.get("dtype") or torch.bfloat16
                 with torch.no_grad():
-                    if vllm_cfg is not None:
-                        with set_current_vllm_config(vllm_cfg):
-                            tmp_vit = ctx["vit_cls"](hf_cfg)
-                            tmp_aligner = ctx["aligner_cls"](hf_cfg)
-                    else:
-                        tmp_vit = ctx["vit_cls"](hf_cfg)
-                        tmp_aligner = ctx["aligner_cls"](hf_cfg)
-                    tmp_vit.to(device=dev, dtype=dtype).eval()
-                    tmp_aligner.to(device=dev, dtype=dtype).eval()
-                    holder = nn.Module()
-                    holder.vision = tmp_vit
-                    holder.aligner = tmp_aligner
-                    raw_iter = iter_vision_weights_odirect(shards)
-                    mapper = getattr(self, "hf_to_vllm_mapper", None)
-                    mapped_iter = mapper.apply(raw_iter) if mapper is not None else raw_iter
-                    AutoWeightsLoader(holder).load_weights(mapped_iter)
-                    self.vision = tmp_vit
-                    self.aligner = tmp_aligner
+                    holder = _make_tower(
+                        ctx, ctx.get("hf_config") or self.config, dev,
+                        getattr(self, "hf_to_vllm_mapper", None), stream_blocks,
+                    )
+                    self.vision, self.aligner = holder.vision, holder.aligner
                     embeds = self._process_image_input(image_input)
+                    if mode == "lazy_owner":
+                        embeds = broadcast_embeddings_from_rank0(embeds, tp_group, dev)
                     dt_ms = (time.perf_counter() - t0) * 1000.0
+                    label = "lazy-both" if mode == "lazy_both" else "rank0-only lazy"
                     print(
-                        f"dsv41: vision lazy-both encode done in {dt_ms:.1f} ms rank "
-                        f"{int(get_tensor_model_parallel_rank())} (O_DIRECT stream + local encode; "
-                        "freeing 925.55 MiB)",
+                        f"dsv41: vision {label} encode done in {dt_ms:.1f} ms rank "
+                        f"{int(get_tensor_model_parallel_rank())} "
+                        f"(stream_blocks={int(stream_blocks)}, releasing tower)",
                         flush=True,
                     )
                     return embeds
             finally:
-                self.vision = orig_stub_vit
-                self.aligner = orig_stub_aligner
-                del tmp_vit, tmp_aligner, holder
-                gc.collect()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-
-        if mode == "lazy_owner":
-            image_input = self._parse_and_validate_image_input(**kwargs)
-            if image_input is None:
-                out = broadcast_embeddings_from_rank0((), tp_group, dev)
-                return list(out) if not out else out
-
-            import torch
-            from vllm.config import set_current_vllm_config
-            from vllm.model_executor.models.utils import AutoWeightsLoader
-
-            ctx = self._dsv41_vision_lazy_ctx
-            shards = resolve_vision_shards(ctx.get("model_dir"))
-            if not shards:
-                raise RuntimeError(
-                    f"dsv41: vision rank0-only lazy load could not find vision shards under {ctx.get('model_dir')!r}"
-                )
-
-            t0 = time.perf_counter()
-            orig_stub_vit = self.vision
-            orig_stub_aligner = self.aligner
-            tmp_vit = None
-            tmp_aligner = None
-            holder = None
-            try:
-                vllm_cfg = ctx.get("vllm_config")
-                hf_cfg = ctx.get("hf_config") or self.config
-                dtype = ctx.get("dtype") or torch.bfloat16
-                with torch.no_grad():
-                    if vllm_cfg is not None:
-                        with set_current_vllm_config(vllm_cfg):
-                            tmp_vit = ctx["vit_cls"](hf_cfg)
-                            tmp_aligner = ctx["aligner_cls"](hf_cfg)
-                    else:
-                        tmp_vit = ctx["vit_cls"](hf_cfg)
-                        tmp_aligner = ctx["aligner_cls"](hf_cfg)
-                    tmp_vit.to(device=dev, dtype=dtype).eval()
-                    tmp_aligner.to(device=dev, dtype=dtype).eval()
-
-                    holder = nn.Module()
-                    holder.vision = tmp_vit
-                    holder.aligner = tmp_aligner
-                    raw_iter = iter_vision_weights_odirect(shards)
-                    mapper = getattr(self, "hf_to_vllm_mapper", None)
-                    mapped_iter = mapper.apply(raw_iter) if mapper is not None else raw_iter
-                    AutoWeightsLoader(holder).load_weights(mapped_iter)
-
-                    self.vision = tmp_vit
-                    self.aligner = tmp_aligner
-                    embeds = self._process_image_input(image_input)
-                    out = broadcast_embeddings_from_rank0(embeds, tp_group, dev)
-                    dt_ms = (time.perf_counter() - t0) * 1000.0
-                    print(
-                        f"dsv41: vision rank0-only lazy encode done in {dt_ms:.1f} ms "
-                        f"(O_DIRECT stream + encode + RoCE broadcast; freeing 925.55 MiB)",
-                        flush=True,
-                    )
-                    return list(out) if not out else out
-            finally:
-                self.vision = orig_stub_vit
-                self.aligner = orig_stub_aligner
-                del tmp_vit, tmp_aligner, holder
+                self.vision, self.aligner = stubs
+                del holder
                 gc.collect()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()

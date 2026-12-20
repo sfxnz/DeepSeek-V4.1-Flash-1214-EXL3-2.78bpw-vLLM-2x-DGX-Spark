@@ -2,8 +2,9 @@
 
 Computes a cryptographic SHA-256 fingerprint over:
   1. Docker image ID (DSV41_IMAGE_ID passed by run.sh)
-  2. Served checkpoint snapshot path + config.json SHA-256 (resolved from argv/env)
-  3. Every file in /opt/dsv41-patch (sorted relative paths + file bytes)
+  2. Snapshot path, config and index bytes, and safetensors file identities
+  3. Launch geometry and kernel options inherited by every worker
+  4. Every file in /opt/dsv41-patch (sorted relative paths + file bytes)
 
 On FIRST boot for a given fingerprint (cache MISS):
   - All boot self-tests run at full default verification counts.
@@ -16,8 +17,9 @@ On REPEAT boot with IDENTICAL fingerprint (cache HIT):
     256-row synthetic self-check that emits LOG_ENGAGED) unless explicitly overridden
     by the caller.
   - Preserves 100% of tools/engagement_audit.py LOG_ENGAGED markers.
-  - Any edit to any file in docker/patch/, any new image, or any weight change
-    invalidates the cache automatically.
+  - Collective self-tests still run on every rank. A peer can have a cold cache.
+  - Shard metadata detects local replacement without reading hundreds of GB.
+    The cache does not verify weight contents or replace a pinned snapshot.
 
 Env: DSV41_BOOT_SELFTEST_CACHE=1 (default on in run.sh; 0 = always full verify).
 """
@@ -86,20 +88,40 @@ def compute_boot_signature(
     image_id: str | None = None,
     model_path: str | None = None,
     patch_dir: str | Path = DEFAULT_PATCH_DIR,
+    env: dict[str, str] | None = None,
 ) -> str:
-    """Compute SHA-256 hex digest over image ID, weight config.json, and all patch files."""
+    """Key local checks by the executable, pack, and options used to run them."""
     h = hashlib.sha256()
-    img = image_id if image_id is not None else os.environ.get(ENV_IMAGE_ID, "unknown")
+    options = os.environ if env is None else env
+    img = image_id if image_id is not None else options.get(ENV_IMAGE_ID, "unknown")
     h.update(f"image:{img}\n".encode("utf-8"))
 
-    mpath = model_path if model_path is not None else _detect_model_path()
+    # The launcher forwards DSV41_BOOT_RUNTIME_ID even when a spawned worker
+    # no longer has the serve CLI. A previous cache hit can set *_VERIFY in
+    # the parent's environment, so those counters must not change the key.
+    runtime = sorted(
+        (key, value) for key, value in options.items()
+        if key.startswith(("DSV41_", "VLLM_EXL3_"))
+        and key not in CACHE_HIT_VERIFY_OVERRIDES
+    )
+    h.update(json.dumps(runtime, separators=(",", ":")).encode("utf-8"))
+    mpath = model_path if model_path is not None else _detect_model_path(env=options)
     h.update(f"model:{mpath}\n".encode("utf-8"))
     if mpath:
-        cfg = Path(mpath) / "config.json"
-        if cfg.is_file():
-            h.update(b"config.json:")
-            h.update(cfg.read_bytes())
-            h.update(b"\n")
+        root = Path(mpath)
+        for name in ("config.json", "model.safetensors.index.json"):
+            path = root / name
+            if path.is_file():
+                h.update(name.encode("utf-8"))
+                with path.open("rb") as f:
+                    for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                        h.update(chunk)
+        # Follow HF snapshot symlinks. In-place replacement can preserve size
+        # and mtime, so include the local inode and ctime as well.
+        for path in sorted(root.glob("*.safetensors")):
+            st = path.stat()
+            identity = (path.name, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            h.update(json.dumps(identity).encode("utf-8"))
 
     pdir = Path(patch_dir)
     if pdir.is_dir():
@@ -130,9 +152,10 @@ def apply_env_overrides(
     model_path: str | None = None,
     env: dict[str, str] | None = None,
 ) -> tuple[bool, str, Path]:
-    """Check sentinel and apply verify overrides on cache hit. Pure stdlib, ~5 ms."""
+    """Check sentinel and apply verify overrides on cache hit."""
     target_env = os.environ if env is None else env
-    sig = compute_boot_signature(image_id=image_id, model_path=model_path, patch_dir=patch_dir)
+    _STATE.update(sig=None, sentinel=None, hit=False)
+    sig = compute_boot_signature(image_id=image_id, model_path=model_path, patch_dir=patch_dir, env=target_env)
     spath = sentinel_path(sig, cache_dir)
     hit = False
     if spath.is_file():
@@ -219,41 +242,9 @@ def apply_module_cache_hit(mod_name: str, mod=None) -> str:
         return "cached mhc_det"
 
     if mod_name == "engram_wkv_tp":
-        if getattr(mod, "_dsv41_boot_cached", False):
-            return "already"
-        if hasattr(mod, "self_check"):
-            def _cached_wkv_check(torch_mod, engram, layer, *a, **k):
-                st = getattr(mod, "_STATE", None)
-                if isinstance(st, dict):
-                    st["engaged"] = int(st.get("engaged", 0)) + 1
-                prefix = getattr(layer, "prefix", "engram.wkv")
-                print(
-                    f"dsv41: engram wkv column-parallel self-check bit-exact ({prefix}: cached boot self-test hit)",
-                    flush=True,
-                )
-                return True
-            mod.self_check = _cached_wkv_check
-        if hasattr(mod, "collapse_self_check"):
-            def _cached_collapse_check(torch_mod, engram, layer, tp_rank, *a, **k):
-                st = getattr(mod, "_STATE", None)
-                if isinstance(st, dict):
-                    st["engaged"] = int(st.get("engaged", 0)) + 1
-                    st["collapsed"] = int(st.get("collapsed", 0)) + 1
-                if engram is not None:
-                    engram._dsv41_wkv_collapse = True
-                prefix = getattr(layer, "prefix", "engram.wkv")
-                print(
-                    f"dsv41: engram wkv column-parallel self-check bit-exact ({prefix}: cached boot self-test hit)",
-                    flush=True,
-                )
-                print(
-                    f"dsv41: engram wkv key-collapse self-check bit-exact ({prefix}: rank {tp_rank}, cached boot self-test hit)",
-                    flush=True,
-                )
-                return True
-            mod.collapse_self_check = _cached_collapse_check
-        mod._dsv41_boot_cached = True
-        return "cached engram_wkv_tp"
+        # Both checks contain AllGather and AllReduce. Skipping either based
+        # on a local sentinel can leave the other rank waiting indefinitely.
+        return "retained collective checks"
 
     if mod_name == "dspark_fast_draft":
         if getattr(mod, "_dsv41_boot_cached", False):

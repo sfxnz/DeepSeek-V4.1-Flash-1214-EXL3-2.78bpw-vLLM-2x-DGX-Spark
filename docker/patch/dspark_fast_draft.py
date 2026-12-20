@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Perf7 Track A2: DSpark fast draft path (local top-k AllGather, fused Markov, wkv slice).
 
-Two independent, lossless/bit-exact DSpark optimizations:
+Two independent DSpark optimizations:
 
 1. Local per-rank top-k before TP AllGather + 1-kernel fused Markov/argmax/confidence
    (`DSV41_DSPARK_LOCAL_TOPK=512`, 0 = off):
@@ -11,12 +11,13 @@ Two independent, lossless/bit-exact DSpark optimizations:
    - Instead, each rank runs local topk(K_local) on its 64,640-row shard, packs
      (global_id: int32, base_logit_f32_bits: int32) into [B*k, K_local, 2] int32,
      and AllGathers ONLY 20 KB (C1) / 80 KB (C4) per rank (64x smaller).
-   - On greedy steps (`draft_logits is None`), runs the single-launch NVRTC kernel
-     `dspark_fused_markov_greedy_bf16` (1 CTA/req, 8 warps) covering all n_spec
-     Markov gather-dots, argmax tie-breaking, and optional confidence_head.
-   - On probabilistic steps (`draft_logits is not None`, e.g. L.A.I.L T=0.2), keeps
-     the 64x smaller AllGather and hands the 2*K_local gathered candidates to the
-     stock `apply_markov_bias_gathered` + `gumbel_sample` path (zero dist drift).
+   - On greedy draft steps (`draft_logits is None`), uses split-K Markov
+     gather-dots, argmax tie-breaking, and an optional confidence head.
+     Per-shard candidates can differ from global top-k. This can change draft
+     acceptance. Every proposed token still goes through the target verifier.
+   - On uniform probabilistic drafts, hands the gathered candidates to
+     `apply_markov_bias_gathered` + `gumbel_sample`. Dynamic probabilistic
+     drafts keep the existing per-batch sampling path.
 
 2. Zero-copy `wkv` row slice in `DSparkDeepseekV4Model.precompute_and_store_context_kv`
    (`DSV41_DSPARK_WKV_SLICE=1`, 0 = off):
@@ -533,14 +534,19 @@ def _install_local_topk_markov(k_local: int) -> str:
     use_fused = fused_markov_from_env()
     n_parts = markov_parts_from_env()
 
-    def _sample_sequential_fast(self, num_reqs: int, head_hidden):
+    def _try_sample_local_topk(self, num_reqs: int, head_hidden, n_spec: int) -> bool:
+        """Sample one explicit query width. Leave the fallback to its caller.
+
+        During graph capture the descriptor can have a smaller k than the
+        speculator's configured maximum. Both the row count and the Markov
+        anchor stride must use the current width, including on Block-2 replay.
+        """
         global _MARKOV_VERIFIED, _MARKOV_DISARMED
         import torch
 
         if _MARKOV_DISARMED or self.model.draft_id_to_target_id is not None:
-            return orig_sample(self, num_reqs, head_hidden)
+            return False
 
-        n_spec = int(self.num_speculative_steps)
         num_sample = num_reqs * n_spec
         sample_hidden = head_hidden[self.sample_indices[:num_sample]]
 
@@ -549,7 +555,7 @@ def _install_local_topk_markov(k_local: int) -> str:
         except Exception as exc:  # noqa: BLE001
             _MARKOV_DISARMED = True
             print(f"dsv41: dspark local topk DISABLED -> local topk failed ({exc!r}); stock stays", flush=True)
-            return orig_sample(self, num_reqs, head_hidden)
+            return False
 
         if self.draft_logits is None:
             if not use_fused:
@@ -560,7 +566,7 @@ def _install_local_topk_markov(k_local: int) -> str:
                         f"dsv41: dspark local topk + fused markov engaged (k_local={k_local}, m_cand={m_cand}, torch-gathered greedy)",
                         flush=True,
                     )
-                return
+                return True
 
             # Greedy fast path: multi-CTA fused Markov gather-dot + argmax + confidence.
             try:
@@ -568,7 +574,7 @@ def _install_local_topk_markov(k_local: int) -> str:
             except Exception as exc:  # noqa: BLE001
                 _MARKOV_DISARMED = True
                 print(f"dsv41: dspark local topk DISABLED -> fused kernel failed ({exc!r}); stock stays", flush=True)
-                return orig_sample(self, num_reqs, head_hidden)
+                return False
 
             if not _MARKOV_VERIFIED and not torch.cuda.is_current_stream_capturing():
                 got_toks = self.draft_tokens[:num_reqs, :n_spec].clone()
@@ -610,14 +616,14 @@ def _install_local_topk_markov(k_local: int) -> str:
                         "stock stays",
                         flush=True,
                     )
-                    return orig_sample(self, num_reqs, head_hidden)
+                    return False
                 _MARKOV_VERIFIED = True
                 print(
                     f"dsv41: dspark local topk + fused markov engaged (k_local={k_local}, m_cand={m_cand}, "
                     f"multi-CTA P={n_parts} greedy+conf verified)",
                     flush=True,
                 )
-            return
+            return True
 
         # Probabilistic (temperature > 0, e.g. L.A.I.L): keep 64x smaller AllGather,
         # scatter gathered candidates into a -inf dense buffer for stock gumbel_sample.
@@ -659,8 +665,14 @@ def _install_local_topk_markov(k_local: int) -> str:
                 torch.stack(confidence_markov_embeds, dim=1).flatten(0, 1),
             )
             self.draft_token_confidence_probs[:num_reqs, :n_spec] = confidence.view(num_reqs, n_spec)
+        return True
+
+    def _sample_sequential_fast(self, num_reqs: int, head_hidden):
+        if not _try_sample_local_topk(self, num_reqs, head_hidden, int(self.num_speculative_steps)):
+            return orig_sample(self, num_reqs, head_hidden)
 
     _sample_sequential_fast._dsv41_local_topk = True
+    DSparkSpeculator._dsv41_try_sample_local_topk = _try_sample_local_topk
     DSparkSpeculator._sample_sequential = _sample_sequential_fast
     return f"hooked DSparkSpeculator._sample_sequential (k_local={k_local})"
 

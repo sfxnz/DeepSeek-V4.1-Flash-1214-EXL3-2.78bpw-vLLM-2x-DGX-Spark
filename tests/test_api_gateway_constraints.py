@@ -40,8 +40,11 @@ except ImportError:
     dr = None
 
 MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
-PACK = Path.home() / ".cache/huggingface/hub/models--sfxnz--DeepSeek-V4.1-Flash-1214-EXL3/snapshots/2.7bpw-mcg-hq"
-IMAGE = os.environ.get("DSV41_IMAGE", "dsv41-flash-exl3-sm121:e16-rows")
+SNAPSHOTS = Path.home() / ".cache/huggingface/hub/models--sfxnz--DeepSeek-V4.1-Flash-1214-EXL3/snapshots"
+PACK = SNAPSHOTS / "72eafca558ce82ae241ee81e9937a64e843ce26c"
+if not (PACK / "tokenizer.json").is_file():
+    PACK = SNAPSHOTS / "main"  # local assembly
+IMAGE = os.environ.get("DSV41_IMAGE", "dsv41-flash-exl3-sm121:e23-1214")
 PREFILL = "\n\n<｜DSML｜ calls>\n"
 
 
@@ -177,6 +180,12 @@ def build_fixture(dr) -> dict:
         ("chat_auto_strict", "chat", {"messages": _user("Weather in Paris?"), "tools": STRICT_TOOLS[:2]}, "structural_tag",
          [prose, w_said, wf, two], [w_said.replace('name="city"', 'name="town"'), bad["enum_violation"]]),
         ("chat_auto", "chat", {"messages": _user("Weather in Paris?"), "tools": weather_tools}, None, [], []),
+        ("chat_auto_serial", "chat", {"messages": _user("Weather in Paris?"), "tools": weather_tools,
+                                     "parallel_tool_calls": False}, "structural_tag",
+         [prose, wf, w_said], [two, w_twice, wf + wf]),
+        ("chat_required_serial", "chat", {"messages": _user("Weather in Paris?"), "tools": weather_tools,
+                                         "tool_choice": "required", "parallel_tool_calls": False}, "structural_tag",
+         [inner(wf)], [inner(two), inner(w_twice), prose]),
         ("chat_rf_plus_tools", "chat", {"messages": _user("Weather in Paris? Reply in json."), "tools": weather_tools,
                                         "response_format": {"type": "json_object"}}, None, [], []),
         ("chat_tools_none_rf", "chat", {"messages": _user("Extract: Ada Lovelace, 36."), "tools": weather_tools,
@@ -214,7 +223,7 @@ def _case(name):
 
 def _so(name):
     case = _case(name)
-    return c.structured_outputs_for(chk.stub(case), thinking=case["thinking"])
+    return c.structured_outputs_for(chk.stub(case), **chk.grammar_options(case))
 
 
 def _tag_format(so):
@@ -230,7 +239,7 @@ def _invokes(calls):
 class MappingTests(unittest.TestCase):
     def test_every_fixture_request_maps_to_its_kind(self) -> None:
         for case in chk.load_cases():
-            so = c.structured_outputs_for(chk.stub(case), thinking=case["thinking"])
+            so = c.structured_outputs_for(chk.stub(case), **chk.grammar_options(case))
             self.assertEqual(chk.result_kind(so), case["expect"], case["name"])
             json.dumps(so)  # the gateway posts it as JSON
 
@@ -278,6 +287,13 @@ class MappingTests(unittest.TestCase):
         self.assertEqual(_case("chat_rf_plus_tools")["constraint"]["kind"], "tool_call")
         self.assertIsNone(_so("chat_rf_plus_tools"))
         self.assertEqual(json.loads(_so("chat_tools_none_rf")["json"]), PERSON)
+
+    def test_serial_mode_limits_invocations_and_blocks(self) -> None:
+        auto = _tag_format(_so("chat_auto_serial"))
+        self.assertTrue(auto["stop_after_first"])
+        self.assertTrue(auto["tags"][0]["content"]["stop_after_first"])
+        required = _tag_format(_so("chat_required_serial"))
+        self.assertTrue(required["elements"][0]["stop_after_first"])
 
     def test_strict_parameters_are_declared_in_order_and_typed(self) -> None:
         inv = _invokes(_tag_format(_so("chat_required_strict"))["elements"][0])
@@ -338,8 +354,8 @@ class WheelTests(unittest.TestCase):
         protocols = {"chat": dr.ChatCompletionRequest, "responses": dr.ResponsesRequest, "messages": dr.MessagesRequest}
         for case in chk.load_cases():
             req = protocols[case["protocol"]](json.dumps(dict(case["body"], model=MODEL))).convert(opts)
-            self.assertEqual(c.structured_outputs_for(req, thinking=req.conversation.thinking_mode),
-                             c.structured_outputs_for(chk.stub(case), thinking=case["thinking"]), case["name"])
+            self.assertEqual(c.structured_outputs_for(req, **chk.grammar_options(case)),
+                             c.structured_outputs_for(chk.stub(case), **chk.grammar_options(case)), case["name"])
 
 
 @unittest.skipUnless(os.environ.get("DSV41_IMAGE_TESTS") == "1" and shutil.which("docker") and (PACK / "tokenizer.json").is_file(),
@@ -352,6 +368,8 @@ class ImageTests(unittest.TestCase):
             os.chmod(d, 0o755)
             proc = subprocess.run(
                 ["docker", "run", "--rm", "--network", "none", "--memory", "4g", "--name", f"dsv41-gw-constraints-{os.getpid()}",
+                 "--runtime", "runc", "-e", "NVIDIA_VISIBLE_DEVICES=void", "-e", "CUDA_VISIBLE_DEVICES=",
+                 "-e", "VLLM_TARGET_DEVICE=cpu", "-e", "PYTHONDONTWRITEBYTECODE=1", "--oom-score-adj", "500",
                  "-v", f"{ROOT}:/repo:ro",
                  "-v", f"{ROOT}/docker/patch:/opt/dsv41-patch:ro",
                  "-v", f"{ROOT}/docker/patch/sitecustomize.py:/usr/lib/python3.12/sitecustomize.py:ro",

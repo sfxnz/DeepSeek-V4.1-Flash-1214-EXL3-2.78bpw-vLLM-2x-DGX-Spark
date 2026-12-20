@@ -837,11 +837,11 @@ def run_gpu_parity() -> int:
     mod_m = Module((PATCH / "dspark_fused_markov.cu").read_text(), "dspark_fused_markov.cu")
     fn_part = mod_m.function("dspark_markov_part_bf16")
     fn_red = mod_m.function("dspark_markov_reduce_bf16")
-    V, R, H, n_spec, m_cand, n_parts = 4096, 256, 5120, 5, 1024, 16
+    V, R, H, max_spec, m_cand, n_parts = 4096, 256, 5120, 5, 1024, 16
     w1 = torch.randn(V, R, generator=gen, device=dev).to(torch.bfloat16)
     w2 = torch.randn(V, R, generator=gen, device=dev).to(torch.bfloat16)
     conf_w = torch.randn(H + R, generator=gen, device=dev, dtype=torch.float32) * 0.02
-    for B in (1, 4):
+    for B, n_spec in ((1, 5), (4, 5), (4, 3), (8, 2), (16, 1)):
         cand_ids = torch.randint(0, V, (B, n_spec, m_cand), generator=gen, device=dev, dtype=torch.int32)
         cand_vals = torch.randn(B, n_spec, m_cand, generator=gen, device=dev, dtype=torch.float32)
         packed = torch.stack((cand_ids, cand_vals.view(torch.int32)), dim=-1).contiguous()
@@ -849,8 +849,10 @@ def run_gpu_parity() -> int:
         anchor_idx = torch.arange(B, device=dev, dtype=torch.int64) * n_spec
         head_hidden = torch.randn(B * n_spec, H, generator=gen, device=dev).to(torch.bfloat16)
         sample_indices = torch.arange(B * n_spec, device=dev, dtype=torch.int64)
-        got_toks = torch.empty((B, n_spec), dtype=torch.int64, device=dev)
-        got_conf = torch.empty((B, n_spec), dtype=torch.float32, device=dev)
+        # Captured tiers pack inputs with stride k but write to stride k_max.
+        # Check untouched tail columns as well as every token and confidence.
+        got_toks = torch.full((B, max_spec), -1, dtype=torch.int64, device=dev)
+        got_conf = torch.full((B, max_spec), -1.0, dtype=torch.float32, device=dev)
         part_val = torch.empty((B, n_parts), dtype=torch.float32, device=dev)
         part_id = torch.empty((B, n_parts), dtype=torch.int32, device=dev)
 
@@ -902,8 +904,8 @@ def run_gpu_parity() -> int:
         avg_ms = (time.perf_counter() - t0) * 1000.0 / 20.0
         # Reference
         prev = input_ids[anchor_idx]
-        ref_toks = torch.empty_like(got_toks)
-        ref_conf = torch.empty_like(got_conf)
+        ref_toks = torch.full_like(got_toks, -1)
+        ref_conf = torch.full_like(got_conf, -1.0)
         for s in range(n_spec):
             me = w1[prev.long()].float()
             w2g = w2[cand_ids[:, s].long()].float()
@@ -917,10 +919,10 @@ def run_gpu_parity() -> int:
             ref_conf[:, s] = torch.sigmoid(logit)
             prev = picked
         torch.cuda.synchronize()
-        assert torch.equal(got_toks, ref_toks), f"Markov token mismatch B={B}"
+        assert torch.equal(got_toks, ref_toks), f"Markov token mismatch B={B} k={n_spec}"
         err = float((got_conf - ref_conf).abs().max().item())
-        assert err <= 1e-4, f"Markov conf max_abs={err} B={B}"
-        print(f"  B={B}: tokens EXACT, conf max_abs={err:.2e}, avg={avg_ms:.3f} ms/5-step")
+        assert err <= 1e-4, f"Markov conf max_abs={err} B={B} k={n_spec}"
+        print(f"  B={B} k={n_spec}: tokens EXACT, conf max_abs={err:.2e}, avg={avg_ms:.3f} ms/draft")
 
     # 2. Verify dspark_block2 Triton bookend kernels (null-block-0 guard, mixed SAM k_req=0, conf gate/restore)
     print("[gpu-parity] 2/4 dspark_block2 Triton bookend kernels...")
@@ -959,7 +961,12 @@ def run_gpu_parity() -> int:
     )
     bt = torch.tensor([[1, 2, 3], [1, 2, 3], [1, 0, 3], [1, 2, 3]], dtype=torch.int32, device=dev)
     smap = torch.full((B2 * kb,), -99, dtype=torch.int64, device=dev)
-    fn_slots[(B2,)](pos, bt, bt.stride(0), smap, req_k, s_ok, 3, bs, max_len, PAD_SLOT_ID=-1, k_base=kb, K_BLOCK=8)
+    idx_mapping = torch.tensor([1, 2, 3, 0], dtype=torch.int64, device=dev)
+    num_blocks = torch.full((B2,), 3, dtype=torch.int32, device=dev)
+    fn_slots[(B2,)](
+        pos, bt, bt.stride(0), smap, req_k, s_ok, 3, bs, max_len, idx_mapping, num_blocks,
+        PAD_SLOT_ID=-1, k_base=kb, K_BLOCK=8,
+    )
     b2_d = torch.tensor(
         [
             [110, 111, 112, 113, 114],
@@ -970,23 +977,44 @@ def run_gpu_parity() -> int:
         dtype=torch.int64, device=dev,
     )
     b2_c = torch.full((B2, kb), 0.92, dtype=torch.float32, device=dev)
+    b2_c[0, 2] = 0.2
     wide = torch.full((B2, kw), -7, dtype=torch.int64, device=dev)
-    restored_c = torch.zeros_like(b1_c)
     fn_commit[(B2,)](
         s_d1, s_c1, b2_d, b2_d.stride(0), b2_c, b2_c.stride(0), req_k, s_ok,
-        wide, wide.stride(0), restored_c, restored_c.stride(0), 0.0, k_base=kb, k_wide=kw, K_BLOCK=8,
+        wide, wide.stride(0), 0.5, k_base=kb, k_wide=kw, K_BLOCK=8,
     )
     torch.cuda.synchronize()
     assert s_ok.tolist() == [1, 0, 0, 0], f"unexpected gate_ok={s_ok.tolist()}"
-    assert wide[0].tolist() == [11, 12, 13, 14, 15, 110, 111, 112, 113], f"row0={wide[0].tolist()}"
+    assert wide[0].tolist() == [11, 12, 13, 14, 15, 110, 111, 0, 0], f"row0={wide[0].tolist()}"
     assert wide[1].tolist() == [21, 22, 23, 24, 25, 0, 0, 0, 0], f"row1={wide[1].tolist()}"
     assert wide[2].tolist() == [31, 32, 33, 34, 35, 0, 0, 0, 0], f"row2={wide[2].tolist()}"
     assert wide[3].tolist() == [41, 42, 43, 44, 45, 0, 0, 0, 0], f"row3={wide[3].tolist()}"
-    assert smap[0:5].tolist() == [31, 32, 33, 34, -1], f"row0 smap={smap[0:5].tolist()}"
-    assert smap[10:15].tolist() == [31, -1, -1, -1, -1], f"null-block-0 smap={smap[10:15].tolist()}"
+    # Noncausal DSpark reads all five slots even when only four tokens are proposed.
+    assert smap[0:5].tolist() == [31, 32, 33, 34, 35], f"row0 smap={smap[0:5].tolist()}"
+    assert smap[5:10].tolist() == [-1] * 5, f"confidence smap={smap[5:10].tolist()}"
+    assert smap[10:15].tolist() == [-1] * 5, f"null-block-0 smap={smap[10:15].tolist()}"
     assert smap[15:20].tolist() == [-1, -1, -1, -1, -1], f"sam-row smap={smap[15:20].tolist()}"
-    assert torch.equal(restored_c, b1_c), "Block-1 conf restore mismatch"
-    print("  dspark_block2 bookends: gate_ok + null-block-0 + sam-pad + zero-pad + conf-restore EXACT")
+    assert torch.equal(b2_c, b1_c), "Block-1 conf restore mismatch"
+    # Replay a shorter request in a reused table row. Active rows are only
+    # refreshed up to num_blocks[req_state]. Column 1 is stale for rows 0
+    # and 2. Row 2 has enough space for the proposal but lacks its noise KV.
+    bt = torch.tensor([[16, 91], [17, 12], [18, 93], [19, 94]], dtype=torch.int32, device=dev)
+    owned = torch.tensor([1, 1, 2, 1], dtype=torch.int32, device=dev)
+    pos = torch.tensor(
+        [start + off for start in (64, 64, 60, 59) for off in range(kb)], dtype=torch.int64, device=dev
+    )
+    s_ok.fill_(1)
+    req_k.fill_(4)
+    smap.fill_(-99)
+    fn_slots[(B2,)](
+        pos, bt, bt.stride(0), smap, req_k, s_ok, 2, 64, max_len, idx_mapping, owned,
+        PAD_SLOT_ID=-1, k_base=kb, K_BLOCK=8,
+    )
+    torch.cuda.synchronize()
+    assert s_ok.tolist() == [0, 1, 0, 1], f"ownership gate={s_ok.tolist()}"
+    expected = [[-1] * kb, list(range(768, 773)), [-1] * kb, list(range(1275, 1280))]
+    assert smap.view(B2, kb).tolist() == expected, f"ownership smap={smap.tolist()}"
+    print("  dspark_block2 bookends: allocation + null-block-0 + sam-pad + zero-pad + conf-restore EXACT")
 
     # 3. NVRTC compile + verify mhc_det_post_norm_li bitwise vs (mhc_det_post -> mhc_det_norm_li)
     print("[gpu-parity] 3/4 mhc_det_post_norm_li...")

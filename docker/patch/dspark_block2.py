@@ -20,9 +20,12 @@ Architecture:
      - Both TP ranks compute the exact same per-request Block-2 depth deterministically
        from `scheduler_output` and CPU `num_computed_tokens_np`, so NCCL AllReduces
        inside the 3 draft layers never diverge.
-     - Per-request GPU confidence gate (`min(b1_conf) >= tau_b1_min`) and null-block-0
-       slot guard (`bid <= 0` -> `PAD_SLOT_ID = -1` and `gate_ok = 0`) execute on GPU
-       with zero host syncs.
+     - Per-request confidence, allocation and null-block guards run on GPU.
+       The pinned vLLM worker reserves only the first block of lookahead.
+       A replay needs a full second query block in every draft KV group.
+       Use the live request's allocated block count, never stale gathered
+       table columns. Mapping assumes the recipe's unsharded context (CP=1).
+       Noncausal attention reads all query slots even for a shorter proposal.
   3. Clean composition with `sam_draft_ext`, `prefill_dspark_slice`, `ttft_early_token0`,
      and `dspark_adaptive`:
      - SAM B2 takes priority on verbatim/code/RAG spans (0 ms GPU cost); Block-2 fills
@@ -298,11 +301,14 @@ def resolve_worker_block2_depths(
       at least one decode request is armed for Block-2 on step t+1. Every non-SAM request
       receives `k_b2` here while GPU `_prepare_block2_tokens_kernel` gates each request
       individually on `min(b1_conf) >= tau_b1_min` and `bid > 0`.
-    - Sync fallback: if `next_spec_tokens <= k_base`, checks whether `sched_drafts` carries
-      explicit Block-2 placeholders (`all(t < 0)` in `[k_base:]`).
+    - A shorter next tier cannot replay the full-width Block-2 graph. With
+      no next-step signal or a full-width first block, the sync fallback
+      checks for explicit Block-2 placeholders in `sched_drafts`.
     """
     num_reqs = len(req_ids)
     if not cfg.enabled or k_base <= 0 or num_reqs <= 0 or has_prefill or has_structured_output:
+        return False, [0] * num_reqs
+    if 0 < next_spec_tokens < k_base:
         return False, [0] * num_reqs
     sched = scheduled_spec_decode_tokens or {}
     next_extra = min(max(0, int(next_spec_tokens) - k_base), k_base) if next_spec_tokens > k_base else 0
@@ -392,7 +398,9 @@ def get_block2_triton_kernels():
 
         k_req = tl.load(req_k_b2_ptr + r)
         c1_min = tl.min(tl.where(m, c1, 2.0), axis=0)
-        oob_cnt = tl.sum(tl.where(m & (offs < k_req), tl.where(in_len, 0, 1), 0), axis=0)
+        # Clamped positions alias the last slot. Suppress the entire replay
+        # row if even its last noise token would cross the context boundary.
+        oob_cnt = tl.sum(tl.where(m, tl.where(in_len, 0, 1), 0), axis=0)
         ok = (k_req > 0) & (c1_min >= tau_b1_min) & (oob_cnt == 0)
         tl.store(gate_ok_ptr + r, ok.to(tl.int8))
 
@@ -407,6 +415,8 @@ def get_block2_triton_kernels():
         max_blocks_per_req,
         block_size,
         max_model_len,
+        idx_mapping_ptr,
+        num_blocks_ptr,
         PAD_SLOT_ID: tl.constexpr,
         k_base: tl.constexpr,
         K_BLOCK: tl.constexpr,
@@ -419,15 +429,22 @@ def get_block2_triton_kernels():
         k_req = tl.load(req_k_b2_ptr + r)
         pos = tl.load(positions_ptr + base_tok, mask=m, other=0)
         bnum = pos // block_size
-        in_bt = m & (pos >= 0) & (pos < max_model_len) & (bnum >= 0) & (bnum < max_blocks_per_req)
+        # vLLM's _gather_block_tables_kernel only overwrites num_blocks
+        # columns for real requests. A positive ID past that prefix may
+        # belong to another request. Counts use persistent request order.
+        state = tl.load(idx_mapping_ptr + r)
+        owned = tl.minimum(tl.load(num_blocks_ptr + state), max_blocks_per_req)
+        in_bt = m & (pos >= 0) & (pos < max_model_len) & (bnum >= 0) & (bnum < owned)
         bid = tl.load(block_table_ptr + r * bt_stride + bnum, mask=in_bt, other=0)
         valid_slot = in_bt & (bid > 0)
-        # Gate KV writes on (offs < k_req) so non-Block-2 rows (e.g. SAM k_req==0) and
-        # unused Block-2 tail slots write PAD_SLOT_ID and never touch KV blocks.
-        slot = tl.where(valid_slot & (offs < k_req), bid * block_size + (pos % block_size), PAD_SLOT_ID)
+        # Each noncausal query reads the entire block, including noise rows
+        # after k_req. Publish all k_base slots or none. All-PAD rows skip
+        # both KV writes and SWA index gathering on the pinned backend.
+        bad_cnt = tl.sum(tl.where(m, tl.where(valid_slot, 0, 1), 0), axis=0)
+        active = (k_req > 0) & (tl.load(gate_ok_ptr + r) != 0) & (bad_cnt == 0)
+        slot = tl.where(active, bid * block_size + (pos % block_size), PAD_SLOT_ID)
         tl.store(slot_map_ptr + base_tok, slot, mask=m)
 
-        bad_cnt = tl.sum(tl.where(m & (offs < k_req), tl.where(valid_slot, 0, 1), 0), axis=0)
         if bad_cnt > 0:
             tl.store(gate_ok_ptr + r, tl.zeros((), dtype=tl.int8))
 
@@ -443,8 +460,6 @@ def get_block2_triton_kernels():
         gate_ok_ptr,
         wide_draft_ptr,
         wide_draft_stride,
-        restore_conf_ptr,
-        restore_conf_stride,
         tau_b2_tok,
         k_base: tl.constexpr,
         k_wide: tl.constexpr,
@@ -459,10 +474,13 @@ def get_block2_triton_kernels():
         d1 = tl.load(saved_b1_draft_ptr + r * k_base + offs, mask=mb, other=0)
         c1 = tl.load(saved_b1_conf_ptr + r * k_base + offs, mask=mb, other=0.0)
         tl.store(wide_draft_ptr + r * wide_draft_stride + offs, d1, mask=mb)
-        tl.store(restore_conf_ptr + r * restore_conf_stride + offs, c1, mask=mb)
 
         d2 = tl.load(b2_draft_ptr + r * b2_draft_stride + offs, mask=mb, other=0)
-        c2 = tl.load(b2_conf_ptr + r * b2_conf_stride + offs, mask=mb, other=0.0)
+        # Both blocks replay into the same confidence buffer. Read Block-2
+        # before restoring Block-1 through the same pointer.
+        conf = b2_conf_ptr + r * b2_conf_stride + offs
+        c2 = tl.load(conf, mask=mb, other=0.0)
+        tl.store(conf, c1, mask=mb)
         below = mb & (c2 < tau_b2_tok)
         first_bad = tl.min(tl.where(below, offs, k_base), axis=0)
         keep2 = ok & mb & (offs < k_req) & (offs < first_bad) & ((k_base + offs) < k_wide)
@@ -575,12 +593,14 @@ def _install_scheduler_hooks(cfg: Block2Config) -> str:
         return out
 
     def sched_finish(self, request_ids, *args, **kwargs):
+        # vLLM accepts None (abort all) or a one-shot iterable. Let it
+        # consume the IDs and use the list of requests it actually finished.
+        finished = orig_finish(self, request_ids, *args, **kwargs)
         gate = getattr(self, "_dsv41_b2", None)
         if gate is not None:
-            ids = [request_ids] if isinstance(request_ids, str) else list(request_ids)
-            for rid in ids:
-                gate.on_remove_request(rid)
-        return orig_finish(self, request_ids, *args, **kwargs)
+            for request in finished:
+                gate.on_remove_request(request.request_id)
+        return finished
 
     def sched_preempt(self, request, *args, **kwargs):
         gate = getattr(self, "_dsv41_b2", None)
@@ -738,6 +758,19 @@ def _prepare_with_block2(runner, cfg: Block2Config, orig_prepare, *args, **kwarg
         req_ids = list(getattr(input_batch, "req_ids", ()))
         num_reqs = int(getattr(input_batch, "num_reqs", len(req_ids)))
         req_ids = req_ids[:num_reqs]
+        # The current verify step can still carry wide placeholders after a
+        # batch change. Block-2 indexes the new draft rows at stride k_base.
+        # Check the actual proposal tier here, before propose restores its
+        # configured maximum and hides the shorter row stride.
+        lookup = getattr(spec, "_dsv41_pbd_lookup", None)
+        if (
+            lookup is not None
+            and not getattr(spec, "_dsv41_pbd_filter_only", False)
+            and 0 < num_reqs < len(lookup)
+            and lookup[num_reqs] != k_base
+        ):
+            spec._dsv41_b2_pending = (False, [0] * num_reqs)
+            return input_batch
         has_prefill = bool(getattr(input_batch, "has_prefill", False))
         has_struct = bool(getattr(scheduler_output, "has_structured_output_requests", False))
         next_k = int(getattr(scheduler_output, "num_spec_tokens_to_schedule", k_base) or k_base)
@@ -842,6 +875,8 @@ def _wrap_speculator_propose_block2(speculator, cfg: Block2Config, max_extra: in
             and k_base <= 8
             and k_wide > k_base
             and getattr(spec_self, "draft_kv_cache_group_id", -1) >= 0
+            and getattr(spec_self.block_tables, "cp_size", None) == 1
+            and getattr(getattr(spec_self.block_tables, "num_blocks", None), "gpu", None) is not None
             and not torch.cuda.is_current_stream_capturing()
         )
 
@@ -850,7 +885,9 @@ def _wrap_speculator_propose_block2(speculator, cfg: Block2Config, max_extra: in
                 copy_cols = int(out.shape[1])
                 wide_buf[:r, :copy_cols].copy_(out)
                 if getattr(spec_self, "_dsv41_b2_tail_dirty", False) and copy_cols < k_wide:
-                    wide_buf[:r, copy_cols:k_wide].zero_()
+                    # The dirty flag covers the whole buffer. A smaller batch
+                    # can leave another request's proposals in inactive rows.
+                    wide_buf[:, copy_cols:k_wide].zero_()
                     spec_self._dsv41_b2_tail_dirty = False
                 return wide_buf[:r]
             return out
@@ -908,7 +945,8 @@ def _wrap_speculator_propose_block2(speculator, cfg: Block2Config, max_extra: in
                 K_BLOCK=k_block,
             )
 
-            # 1b) Update slot_mappings for EVERY draft KV group with null-block-0 guard.
+            # 1b) Validate every group's live allocation on the current stream.
+            # Fetch the current UVA view here. It rotates after staged writes.
             for gid in spec_self.draft_kv_cache_group_ids:
                 bt = spec_self.block_tables.input_block_tables[gid]
                 bs = int(spec_self.block_tables.kernel_block_sizes[gid])
@@ -922,6 +960,8 @@ def _wrap_speculator_propose_block2(speculator, cfg: Block2Config, max_extra: in
                     int(bt.shape[1]),
                     bs,
                     int(spec_self.max_model_len),
+                    input_batch.idx_mapping,
+                    spec_self.block_tables.num_blocks.gpu[gid],
                     PAD_SLOT_ID=int(PAD_SLOT_ID),
                     k_base=k_base,
                     K_BLOCK=k_block,
@@ -993,8 +1033,6 @@ def _wrap_speculator_propose_block2(speculator, cfg: Block2Config, max_extra: in
                 s_ok,
                 wide_buf,
                 wide_buf.stride(0),
-                spec_self.draft_token_confidence_probs,
-                spec_self.draft_token_confidence_probs.stride(0),
                 float(cfg.tau_b2_tok),
                 k_base=k_base,
                 k_wide=k_wide,

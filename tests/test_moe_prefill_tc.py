@@ -110,23 +110,46 @@ class WiringTests(unittest.TestCase):
         self.assertNotIn(("moe_prefill_tc.py", tc.LOG_ENGAGED), off)
 
     def test_default_image_prebuilds_the_kernel(self) -> None:
-        """docker/Dockerfile (from scratch) and docker/Dockerfile.e16 (on e15-kbits) both build e16-rows with the
-        kernel prebuilt for the shipped sources, after the extensions it links against and before sitecustomize."""
+        """Keep e16's ABI checks and verify both e23 build paths export mixed-K kernels."""
         self.assertFalse((ROOT / "docker/Dockerfile.e16p").exists())
         self.assertEqual(str(tc.PREBUILT_ROOT), "/opt/dsv41-moe-prefill-tc")
-        for name in ("docker/Dockerfile", "docker/Dockerfile.e16"):
+        for name in ("docker/Dockerfile", "docker/Dockerfile.e16", "docker/Dockerfile.e23"):
             df = (ROOT / name).read_text()
-            self.assertIn("moe_prefill_tc.py \\\n      --prebuild /opt/dsv41-moe-prefill-tc --arch 121a", df, name)
-            self.assertIn("print('moe_prefill_tc prebuilt ok', tag)", df, name)
-            self.assertLess(df.index("pip install --no-build-isolation --no-deps"), df.index("--prebuild /opt/dsv41-moe-prefill-tc"), name)
-            self.assertLess(df.index("--prebuild /opt/dsv41-moe-prefill-tc"), df.index("sitecustomize.py"), name)
+            prebuild = "moe_prefill_tc.py \\\n      --prebuild /opt/dsv41-moe-prefill-tc --arch 121a"
+            self.assertIn(prebuild, df, name)
+            self.assertLess(df.index("pip install --no-build-isolation --no-deps"), df.index(prebuild), name)
+            self.assertLess(df.index(prebuild), df.index("print('moe_prefill_tc prebuilt ok', tag)"), name)
             label = re.search(r'LABEL dsv41\.recipe\.patches="([^"]+)"', df).group(1).split(",")
-            self.assertTrue(any(p.startswith("moe_prefill_tc") for p in label), (name, label))
+            if name.endswith(".e23"):
+                # The layered image inherits sitecustomize. Skip it for the prebuild.
+                self.assertIn("DSV41_SKIP_SITECUSTOMIZE=1", df[:df.index(prebuild)].splitlines()[-1], name)
+            else:
+                self.assertLess(df.index(prebuild), df.index("sitecustomize.py"), name)
+                self.assertTrue(any(p.startswith("moe_prefill_tc") for p in label), (name, label))
+            self.assertIn("mod = m._load_prebuilt(tag); assert mod is not None and int(mod.ABI) == 1", df)
+            self.assertIn("hasattr(mod, 'moe_prefill_tc')", df)
+            if not name.endswith(".e16"):
+                self.assertIn("moe_prefill_3bucket", label)
+                self.assertIn("hasattr(mod, 'moe_prefill_tc_fp8')", df)
+                self.assertIn("hasattr(mod, 'moe_prefill_tc_fp8_rmix')", df)
 
-    def test_source_tag_covers_both_sources(self) -> None:
+    def test_source_tag_covers_binding_and_both_headers(self) -> None:
         tag = tc.source_tag()
         self.assertRegex(tag, r"^[0-9a-f]{12}$")
-        self.assertEqual(tc.SOURCES, ("moe_prefill_tc.cu", "moe_prefill_tc.cuh"))
+        sources = ("moe_prefill_tc.cu", "moe_prefill_tc.cuh", "moe_prefill_tc_rmix_buckets.cuh")
+        self.assertEqual(tc.SOURCES, sources)
+        self.assertEqual(re.findall(r'^#include "(moe_prefill_tc[^"]*)"', CU, re.M), list(sources[1:]))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in sources:
+                (root / name).write_bytes((PATCH / name).read_bytes())
+            self.assertEqual(tc.source_tag(root), tag)
+            for name in sources:
+                with self.subTest(source=name):
+                    data = (root / name).read_bytes()
+                    (root / name).write_bytes(data + b"\n// changed\n")
+                    self.assertNotEqual(tc.source_tag(root), tag)
+                    (root / name).write_bytes(data)
 
 
 class KernelSourceTests(unittest.TestCase):

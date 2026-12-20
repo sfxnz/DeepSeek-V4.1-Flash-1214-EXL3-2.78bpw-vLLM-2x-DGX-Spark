@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""widen_p2b_rows.py (native p2b decode MoE for 9..24 rows: the dataflow kernel with a 144-pair sort cap):
+"""widen_p2b_rows.py (native p2b decode MoE through 32 rows with 192 top-6 pairs):
 patch anchors, idempotence, the edits and nothing else, the wide kernel = the dataflow kernel's text with
 the listed substitutions only, host gates, control-word layout, the plugin's row cap, and Dockerfile.e16
-sync. CPU only; the GPU gates are kernel_study/p2b_rows/ (sass_identity_rows.sh, bench_rows.py).
+sync through the mixed-K stage. CPU-only source checks.
 """
 from __future__ import annotations
 
@@ -163,15 +163,29 @@ class RowsCudaPatchTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             r.patch_bindings("PYBIND11_MODULE(x, m) {}\n")
 
-    def test_bench_sources(self) -> None:
-        mb = _load("make_bench_rows", ROOT / "kernel_study/p2b_rows/make_bench_rows.py")
-        srcs = mb.build()
-        self.assertEqual(srcs["chain_kbits.cu"], self.kb)
-        self.assertEqual(srcs["chain_rows.cu"], self.patched)
-        bench = srcs["bench_rows.cu"]
-        self.assertIn("static int p2b_coop_mode()\n{\n    return g_bench_variant;\n", bench)
-        self.assertIn("if (p2b_coop_mode() == 2 && p2b_dfw_rows_ok(m, e, hidden, inter)) {", bench)
-        self.assertIn('mod.def("set_variant"', bench)
+    def test_mixed_expert_rows_use_wide_scratch_and_dispatch(self) -> None:
+        sys.path.insert(0, str(ROOT / "tests"))
+        from p2b_chain import stages
+        import widen_p2b_rmix as rmix
+
+        cu, py = stages()
+        self.assertEqual(cu["kbits"], self.kb)
+        self.assertEqual(cu["rows"], self.patched)
+        self.assertTrue(cu["rmix"].startswith(self.patched))
+        self.assertEqual(rmix.patch_cu(cu["rmix"]), cu["rmix"])
+        self.assertIn("return module.p2b_fused_moe_rmix(", py)
+        self.assertIn("safe_ids, safe_weights, intermediate, clamp_limit,", py)
+        wide = _block(cu["rmix"], "void p2b_coop_dfw_kernel_rmix(", "\n}\n")
+        self.assertNotIn("P2B_SORT_CAP", wide)
+        self.assertIn("coop[2 * P2B_WIDE_CAP]", wide)
+        self.assertIn("p2b_dfw_build<3>(ids, m * experts)", wide)
+        self.assertIn("p2b_dfw_red<3>()", wide)
+        self.assertIn("ctl + P2B_DFW_ACT + u * hb_n + hb", wide)
+        host = cu["rmix"][cu["rmix"].index("at::Tensor p2b_fused_moe_rmix("):]
+        self.assertIn("TORCH_CHECK(m * e <= P2B_WIDE_CAP,", host)
+        self.assertIn("const bool use_wide = p2b_dfw_rows_ok(m, e, hidden, inter);", host)
+        self.assertIn("use_wide ? (void*) p2b_coop_dfw_kernel_rmix<1>", host)
+        self.assertIn(": (void*) p2b_coop_df_kernel_rmix<1>;", host)
 
 
 class RowsPluginPatchTests(unittest.TestCase):

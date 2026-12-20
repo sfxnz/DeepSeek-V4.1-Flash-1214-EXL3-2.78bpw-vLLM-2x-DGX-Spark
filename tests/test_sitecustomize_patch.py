@@ -34,6 +34,11 @@ REQUIRED = {
     "indexer_expanded_lazy",
     "indexer_ragged_decode",
     "image_16bit_gray",
+    "priority_graphs",
+    "rope_runtime",
+    "head_inproc",
+    "dspark_alias",
+    "compression_ring",
 }
 REQUIRED_UNLESS_LM_ONLY = {"swa_image_width", "attention_image_width"}
 sys.path.insert(0, str(ROOT / "docker/patch"))

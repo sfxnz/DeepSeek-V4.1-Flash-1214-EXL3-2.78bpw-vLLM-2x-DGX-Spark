@@ -140,6 +140,8 @@ class WindowArithmeticTests(unittest.TestCase):
         got = dr.block_mask(0, 12, 64, 700, anchor=512, before=256)
         self.assertEqual([b for b, k in enumerate(got) if k], [4, 5, 6, 7, 8, 11])
         self.assertEqual(dr.block_mask(0, 12, 64, 700), [b >= 11 for b in range(12)])
+        # A 128-row peek at J would overrun the 64 rows after the anchor.
+        self.assertEqual(dr.block_mask(4, 5, 128, 700, anchor=512, before=256), [False])
         # an unaligned anchor exempts only whole blocks below it (no peek block starts at it)
         got = dr.block_mask(0, 12, 64, 700, anchor=520, before=256)
         self.assertEqual([b for b, k in enumerate(got) if k], [5, 6, 7, 11])
@@ -534,6 +536,40 @@ class RetentionTests(unittest.TestCase):
                         ok = p == 0 or p - 128 >= n - tail or (j - 256 <= p - 128 and p <= j)
                         self.assertTrue(ok, (mode, sys_len, q, shared, p))
 
+    def test_peek_can_become_a_window_block_on_a_later_hit(self):
+        # A caches through its peek at J. B prefills from J and caches the
+        # same block plus the two neighbors. The first copy can be selected
+        # by hash for a third request's window [J,J+128).
+        self.assertIn("we return the first block in the cache", _pinned_e15("BlockPool.get_cached_block"))
+        j, n = 7168, 12800
+        first = self._cached(n, 0, dr.DEFAULT_ROWS, j, fallback=True)
+        second = self._cached(j + 200, 0, dr.DEFAULT_ROWS, hit=j, fallback=True)
+        self.assertEqual(self._hit(first, j + 192, n), j)
+        self.assertEqual(self._hit(first | second, j + 192, n), j + 128)
+        self.assertIn(j // 64, first & second)
+        self.assertTrue(any(a <= j and (b is None or b >= j + 64)
+                            for a, b, _ in dr.kept_runs(dr.DEFAULT_ROWS, n, 0, j, ANCHOR)))
+
+    def test_every_cacheable_swa_block_has_draft_rows(self):
+        import prefill_dspark_slice as pds
+
+        for n in (12544, 12545, 12608, 12609, 12671):
+            for mode in (0, 4096):
+                for hit, junction in ((0, 7168), (4096, 7168), (11264, 0)):
+                    cached = self._cached(n, mode, dr.DEFAULT_ROWS, junction, fallback=True, hit=hit)
+                    written = np.zeros(n, dtype=bool)
+                    for start in range(hit, n, 1027):
+                        size = min(1027, n - start)
+                        keep, _ = pds.compute_keep_indices(
+                            [0, size], [start], [n], 1, size, retention_interval=mode,
+                            prefix_boundaries=([n], [junction]),
+                        )
+                        written[start + np.asarray(keep)] = True
+                    self.assertTrue(cached)
+                    for block in cached:
+                        self.assertTrue(written[block * 64 : (block + 1) * 64].all(),
+                                        (n, mode, hit, junction, block))
+
     # -- (C) decode-filled blocks, prefix_reply_retain.py
 
     def test_reply_retain_hits_at_the_reply_end(self) -> None:
@@ -652,29 +688,29 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(dr.kept_rows(qsl, [0, 0, 0]).size, 0)
 
     def test_junction_run(self) -> None:
-        """A 64000-token prompt with a junction at 16384 also keeps [16384 - 2542, 16384), its
-        window clamped at 13842: exact on [J - 256, J)."""
+        """A 64000-token prompt with a junction at 16384 keeps [16384 - 2542, 16448).
+        Its window is clamped at 13842. [J - 256, J + 64) stays exact."""
         self.assertEqual(ANCHOR, 2542)
-        self.assertEqual(dr.kept_runs(2606, 64000, 0, 16384, ANCHOR), [(13842, 16384, 13842), (61394, None, 61394)])
+        self.assertEqual(dr.kept_runs(2606, 64000, 0, 16384, ANCHOR), [(13842, 16448, 13842), (61394, None, 61394)])
         # chunk [8192, 16384) ends at J: a suffix
         self.assertEqual(_plan("exact", 2606, 64000, 0, False, True, 8192, 8192, anchor=16384, with_lo=True),
                          (2542, 13842, True, 5650))
         # J inside a chunk with trimmed rows after it: one segment, not a suffix
         self.assertEqual(_plan("exact", 2606, 64000, 0, False, True, 12000, 8192, anchor=16384, with_lo=True),
-                         (2542, 13842, True, 1842))
-        self.assertEqual(_plan("exact", 2606, 64000, 0, False, True, 16384, 8192, anchor=16384), (0, 61394, True))
+                         (2606, 13842, True, 1842))
+        self.assertEqual(_plan("exact", 2606, 64000, 0, False, True, 16384, 8192, anchor=16384), (64, 13842, True))
         # the junction run starts at the hit: no clamp
-        self.assertEqual(dr.kept_runs(2606, 64000, 15000, 16384, ANCHOR), [(15000, 16384, 0), (61394, None, 61394)])
+        self.assertEqual(dr.kept_runs(2606, 64000, 15000, 16384, ANCHOR), [(15000, 16448, 0), (61394, None, 61394)])
         self.assertEqual(_plan("exact", 2606, 64000, 15000, False, True, 15000, 8192, anchor=16384, with_lo=True),
-                         (1384, 0, True, 0))
+                         (1448, 0, True, 0))
         # without an anchor the same chunk keeps nothing
         self.assertEqual(_plan("exact", 2606, 64000, 0, False, True, 8192, 8192), (0, 61394, True))
 
     def test_junction_run_and_end_window_in_one_chunk(self) -> None:
         """J = 16384, prompt 19500: the end window starts at 16894, inside J's next chunk; with a
         prompt of 18600 it starts at 15994 < J and the two runs merge."""
-        self.assertEqual(dr.kept_runs(2606, 19500, 0, 16384, ANCHOR), [(13842, 16384, 13842), (16894, None, 16894)])
-        # chunk [12000, 19500) holds the end of J's run, the gap [16384, 16894) and the end window:
+        self.assertEqual(dr.kept_runs(2606, 19500, 0, 16384, ANCHOR), [(13842, 16448, 13842), (16894, None, 16894)])
+        # chunk [12000, 19500) holds the end of J's run, the gap [16448, 16894) and the end window:
         # one span from 13842 to the chunk end under J's clamp
         self.assertEqual(_plan("exact", 2606, 19500, 0, False, True, 12000, 7500, anchor=16384, with_lo=True),
                          (5658, 13842, True, 1842))
@@ -738,6 +774,22 @@ class StepDecisionTests(unittest.TestCase):
         self.assertEqual(dr.step_kind([0, 0], [8192, 100]), "skip")
         self.assertEqual(dr.step_kind([8192, 100], [8192, 100]), "clamp")
         self.assertEqual(dr.step_kind([4, 0], [4, 8188]), "trim")
+
+    def test_prefix_boundaries_are_snapshot_in_batch_order_even_without_a_trim(self) -> None:
+        runner = self._ranks()[0]
+        new = types.SimpleNamespace(prompt_len=1600, num_computed_tokens=0,
+                                    sampling_params=types.SimpleNamespace(prompt_logprobs=None))
+        setattr(new, dr.JUNCTION_ATTR, 512)
+        runner.add_request(5, new)
+        self.assertEqual(runner.anchor[5], 0)
+        batch = _input_batch([(5, 0, 1600, True), (2, 0, 500, True)])
+        runner.share_prefix_boundaries(batch)
+        prompt, junction = getattr(batch, dr.BATCH_PREFIX_ATTR)
+        delattr(new, dr.JUNCTION_ATTR)
+        new.prompt_len = 800
+        runner.add_request(5, new)
+        self.assertEqual((prompt.tolist(), junction.tolist()), ([1600, 500], [512, -1]))
+        self.assertEqual(runner.junction[5], -1)
 
     def test_both_ranks_take_the_same_branch(self) -> None:
         steps = [
@@ -836,6 +888,7 @@ class AnchorTransportTests(unittest.TestCase):
         setattr(req, dr.ATTR, (19680, 16384))
         data = cls.from_request(req, ([7],))
         setattr(data, dr.ANCHOR_ATTR, dr.anchor_of(req))  # install()'s from_request wrapper
+        setattr(data, dr.JUNCTION_ATTR, 16384)
         # MessageQueue.enqueue / recv (shm for local readers, ZMQ for the headless rank): a
         # Pickler over copyreg's dispatch table, HIGHEST_PROTOCOL, out-of-band buffers.
         enq, recv = _pinned_e15("MessageQueue.enqueue"), _pinned_e15("MessageQueue.recv")
@@ -850,6 +903,7 @@ class AnchorTransportTests(unittest.TestCase):
             got = pickle.loads(bio.getvalue())
         sent = got[1][0].scheduled_new_reqs[0]
         self.assertEqual((sent.req_id, sent.prompt_len, getattr(sent, dr.ANCHOR_ATTR)), ("r1", 3, 16384))
+        self.assertEqual(getattr(sent, dr.JUNCTION_ATTR), 16384)
         self.assertEqual(dr.anchor_of(types.SimpleNamespace()), 0)
 
     def test_e15_sets_the_junction_before_allocating_and_resends_resumed_requests_new(self) -> None:
@@ -910,6 +964,24 @@ class _NT:
     @property
     def shape(self):
         return self.a.shape
+
+    @property
+    def ndim(self):
+        return self.a.ndim
+
+    def __getitem__(self, index):
+        return _NT(self.a[index])
+
+    def to(self, *args, **kwargs):
+        return self
+
+    def clone(self):
+        return _NT(self.a.copy())
+
+    def copy_(self, other):
+        assert not np.shares_memory(self.a, other.a)
+        self.a[:] = other.a
+        return self
 
     def index_select(self, dim, idx):
         assert dim == 0
@@ -1027,6 +1099,149 @@ class RunTailHostTests(unittest.TestCase):
             hk, rk = hk * 2 + i, rk + 1
         np.testing.assert_array_equal(h.a, rk + hk[:, None, :])
         self.assertEqual(len(aux), 2)
+
+
+class WavefrontReplayTests(unittest.TestCase):
+    """Exercise the real host plan and gather/scatter against a causal integer stack."""
+
+    STAGES = ((20, 2670), (24, 2304), (28, 1792), (32, 1280), (36, 768))
+
+    def _core(self):
+        core = _fake_core()
+        core.config.candidate_source_layer_id = 20
+        core.config.candidate_topk_blocks = 2
+        core.aux_hidden_state_layers = (37, 38, 39)
+        core.candidate_block_buffer = _NT(np.full((4096, 2), -1, dtype=np.int64))
+        for i in range(20, LAYERS):
+            attn = core.layers[i].attn
+            attn.candidate_block_buffer = core.candidate_block_buffer
+            attn.compress_ratio = 1
+            attn.is_index_source = i % 4 == 0
+            if attn.is_index_source:
+                attn.indexer = core.layers[20].attn.indexer
+        return core
+
+    def _step(self):
+        core = self._core()
+        runner = dr.ReplayRunner(None, core, 2670, 2, "cpu", wavefront=True)
+        new = types.SimpleNamespace(prompt_len=4041, num_computed_tokens=0, mm_features=[],
+                                    sampling_params=types.SimpleNamespace(prompt_logprobs=None))
+        setattr(new, dr.JUNCTION_ATTR, 0)
+        runner.add_request(1, new)
+        batch = _input_batch([(1, 0, new.prompt_len, True)])
+        batch.prefill_len_np = np.array([new.prompt_len])
+        return runner, batch
+
+    def test_opt_in_and_geometry_guards(self):
+        core = self._core()
+        self.assertEqual(dr.ReplayRunner(None, core, 2670, 2, "cpu").stages, ())
+        self.assertEqual(dr.wavefront_stages(core, 2670, 20, 128), self.STAGES)
+        self.assertEqual(dr.wavefront_stages(core, 2413, 20, 128), ())
+        self.assertEqual(dr.wavefront_stages(core, 2670, 20, 64), ())
+        core.layers[24].attn.is_index_source = False
+        self.assertEqual(dr.wavefront_stages(core, 2670, 20, 128), ())
+        core.layers[24].attn.is_index_source = True
+        core.aux_hidden_state_layers = (36, 37, 38, 39)
+        self.assertEqual(dr.wavefront_stages(core, 2670, 20, 128), ())
+        core.aux_hidden_state_layers = (37, 38, 39)
+        core.layers[28].attn.candidate_block_buffer = core.candidate_block_buffer.clone()
+        self.assertEqual(dr.wavefront_stages(core, 2670, 20, 128), ())
+
+    def test_step_guards(self):
+        runner, batch = self._step()
+        self.assertEqual(runner.stages_for_step(batch, "trim", [2670]), self.STAGES)
+        for kind, kept in (("skip", 0), ("clamp", 2670), ("trim", 2048)):
+            self.assertEqual(runner.stages_for_step(batch, kind, [kept]), ())
+        for field, value in (("junction", 512), ("junction", -1), ("anchor", 512),
+                             ("multimodal", True), ("keeps", True), ("prompt_len", 4042)):
+            runner, batch = self._step()
+            getattr(runner, field)[1] = value
+            self.assertEqual(runner.stages_for_step(batch, "trim", [2670]), (), field)
+        runner, batch = self._step()
+        batch.prefill_len_np[0] += 1
+        self.assertEqual(runner.stages_for_step(batch, "trim", [2670]), ())
+        batch.prefill_len_np[0] -= 1
+        batch.num_reqs = 2
+        self.assertEqual(runner.stages_for_step(batch, "trim", [2670, 1]), ())
+
+    def test_exact_dependencies_and_candidate_alignment(self):
+        from contextlib import nullcontext
+        from unittest import mock
+
+        runner, batch = self._step()
+        core = runner.core
+        core._dsv41_replay = runner
+        n = int(batch.prefill_len_np[0])
+        pos = np.arange(n)
+        ref = {20: (pos * 173 + 13) % 65521}
+
+        def layer_out(i, x):
+            csum = np.concatenate(([0], np.cumsum(x)))
+            start = np.maximum(np.arange(len(x)) - WINDOW + 1, 0)
+            return (csum[1:] - csum[start] + 3 * x + i) % 65521
+
+        for i in range(20, LAYERS):
+            ref[i + 1] = layer_out(i, ref[i])
+
+        widths, builds = [], []
+
+        def build(batch_arg, tables, slots, groups, cfg, kept, clamp, after, rows, positions, active_swa):
+            width = int(kept[0])
+            self.assertEqual(clamp.tolist(), [n - width])
+            self.assertEqual(after.tolist(), [0])
+            np.testing.assert_array_equal(rows.a, pos[-width:])
+            np.testing.assert_array_equal(positions.a, pos[-width:])
+            first = self.STAGES[len(builds)][0]
+            self.assertEqual(active_swa, {f"layers.{i}.attn.swa" for i in range(first, first + 4)})
+            builds.append((first, width))
+
+        class Layer:
+            def __init__(self, i, attn):
+                self.i, self.attn = i, attn
+
+            def write_kv(self, h, positions, *rest):
+                np.testing.assert_array_equal(h.a, ref[20])
+                np.testing.assert_array_equal(positions.a, pos)
+                return _NT(np.full((n, 1), -1))
+
+            def __call__(self, h, positions, ids, pre, pm, rm, r, eh, em):
+                i, width = self.i, len(h.a)
+                widths.append(width)
+                for tensor in (positions, ids, pre, pm, rm, r):
+                    np.testing.assert_array_equal(tensor.a, pos[-width:])
+                # Every target layer's prefix-reusable KV input, including
+                # H_39's final 384 rows, must agree with full untrimmed replay.
+                exact = 2670 - max(i - 21, 0) * 127
+                np.testing.assert_array_equal(h.a[-exact:], ref[i][-exact:])
+                candidates = core.candidate_block_buffer.a[:width]
+                if i == 20:
+                    candidates[:, 0] = positions.a
+                    candidates[:, 1] = -positions.a
+                    out = ref[21][-width:]  # cut reads the full KV from write_kv
+                else:
+                    np.testing.assert_array_equal(candidates[:, 0], positions.a)
+                    np.testing.assert_array_equal(candidates[:, 1], -positions.a)
+                    out = layer_out(i, h.a)
+                return _NT(out), r, pm, rm, pre
+
+        for i in range(20, LAYERS):
+            core.layers[i] = Layer(i, core.layers[i].attn)
+        runner._sub_groups = lambda groups: None
+        runner._build = build
+        model = types.SimpleNamespace(mhc_post_tilelang=lambda h, r, pm, rm: _NT(h.a[:, None]))
+        mods = {"torch": types.SimpleNamespace(from_numpy=_NT), "vllm": types.ModuleType("vllm"),
+                "vllm.forward_context": types.SimpleNamespace(override_forward_context=nullcontext)}
+        with mock.patch.dict(sys.modules, mods), mock.patch.object(dr, "_model_module", lambda: model), \
+                mock.patch.dict(dr._STATE):
+            runner.prepare(batch, None, (), None, (), None)
+            h, pre, taps = dr.run_tail(core, _NT(ref[20]), *(_NT(pos) for _ in range(6)))
+        self.assertEqual(builds, list(self.STAGES))
+        self.assertEqual(sum(widths), 35256)
+        np.testing.assert_array_equal(h.a[:-768], -1)
+        np.testing.assert_array_equal(h.a[-257:, 0], ref[40][-257:])
+        self.assertEqual(len(taps), 3)
+        for tap, i in zip(taps, core.aux_hidden_state_layers):
+            np.testing.assert_array_equal(tap.a[-384:], ref[i][-384:])
 
 
 class ClampReferenceTests(unittest.TestCase):
@@ -1236,8 +1451,8 @@ class ToyExactnessTests(unittest.TestCase):
         self.assertNotEqual(served_b[0][self.toy.n][len(h_b) - 1], self.toy.full(h_b)[0][self.toy.n][len(h_b) - 1])
 
     def test_junction_run_is_exact_on_the_windows_of_j_and_j_minus_one_unit(self) -> None:
-        """B (a junction J below its end window) keeps [J - anchor_rows, J): every layer's KV on
-        [J - 2W, J) is the full forward's, so a third request C that hits J or J - 2*BS (the
+        """B (a junction J below its end window) keeps [J - anchor_rows, J + BS): every layer's KV on
+        [J - 2W, J + BS) is the full forward's, so a third request C that hits J or J - 2*BS (the
         fallback) on B's cached window blocks serves exactly; without the anchor it does not."""
         before, unit = 2 * self.W, self.NEED * self.BS  # the 256 and 128 analogs
         self.assertEqual(dr.anchor_rows(self.W, self.AFTER), 15 + before)
@@ -1248,7 +1463,8 @@ class ToyExactnessTests(unittest.TestCase):
             served_b = self.toy.serve(h_b, self.default, "exact", chunk, anchor=j_at)
             self._assert_decode_state_exact(n_b, self.default, served_b, ref_b, dr.valid_tail(self.default, self.W, self.AFTER))
             for j in range(self.toy.n):
-                np.testing.assert_array_equal(served_b[1][j][j_at - before : j_at], ref_b[1][j][j_at - before : j_at],
+                exact = slice(j_at - before, j_at + self.BS)
+                np.testing.assert_array_equal(served_b[1][j][exact], ref_b[1][j][exact],
                                               f"layer {j} KV under J={j_at}")
             bare = self.toy.serve(h_b, self.default, "exact", chunk)[1]
             for p in (j_at, j_at - unit):  # C hits J, or the fallback one unit below

@@ -3,7 +3,7 @@
 
 Host, stdlib: the golden fixtures (tools/api_gateway_fixtures.py, from deepseek-recipe itself) cover what
 the gateway must reproduce, and the module keeps what run.sh and the audit rely on: top-level imports are
-stdlib, deepseek_recipe and constraints only (no vLLM, torch or web stack), the env names, the startup marker.
+stdlib, deepseek_recipe and gateway modules only (no vLLM, torch or web stack), the env names, the startup marker.
 
 CoreTests (skipped unless deepseek_recipe imports and the pack tokenizer is in the HF cache): every fixture
 request -> the API's prompt token IDs, max_tokens and sampling; every fallback fixture falls back, or returns
@@ -35,15 +35,19 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 GATEWAY = ROOT / "gateway/dsv41_gateway.py"
 FIXTURES = ROOT / "tests/fixtures/api_gateway"
 HUB = Path.home() / ".cache/huggingface/hub"
-PACK = HUB / "models--sfxnz--DeepSeek-V4.1-Flash-1214-EXL3/snapshots/2.7bpw-mcg-hq"
+SNAPSHOTS = HUB / "models--sfxnz--DeepSeek-V4.1-Flash-1214-EXL3/snapshots"
+PACK = SNAPSHOTS / "72eafca558ce82ae241ee81e9937a64e843ce26c"
+if not (PACK / "tokenizer.json").is_file():
+    PACK = SNAPSHOTS / "main"  # local assembly
 TOKENIZER = Path(os.environ.get("DSV41_TEST_TOKENIZER", PACK / "tokenizer.json"))
 WHEEL = Path(os.environ.get("DSV41_GATEWAY_WHEEL_DIR", Path.home() / ".cache/dsv41-gateway/deepseek_recipe-0.2.0"))
-IMAGE = os.environ.get("DSV41_IMAGE", "dsv41-flash-exl3-sm121:e16-rows")
+IMAGE = os.environ.get("DSV41_IMAGE", "dsv41-flash-exl3-sm121:e23-1214")
 SERVED = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
 sys.path.insert(0, str(ROOT / "tools"))
 import api_gateway_fixtures as fx  # noqa: E402  (stdlib at import)
@@ -100,7 +104,7 @@ class SourceTests(unittest.TestCase):
         tree = ast.parse(GATEWAY.read_text())
         mods = {a.name.split(".")[0] for n in tree.body if isinstance(n, ast.Import) for a in n.names}
         mods |= {n.module.split(".")[0] for n in tree.body if isinstance(n, ast.ImportFrom)}
-        self.assertEqual(mods - set(sys.stdlib_module_names), {"deepseek_recipe", "constraints"})
+        self.assertEqual(mods - set(sys.stdlib_module_names), {"deepseek_recipe", "constraints", "tool_calls"})
 
     def test_env_names_and_startup_marker(self) -> None:
         consts = module_constants()
@@ -208,6 +212,105 @@ class CoreTests(unittest.TestCase):
         # Tool results arrive b then a; the prompt renders them in call order a (red) then b (blue).
         self.assertEqual(got, [base64.b64decode(u.split(",", 1)[1]) for u in (fx.RED, fx.BLUE)])
 
+    def test_low_detail_image_bytes_match_token_budget_and_context(self):
+        d = self.G.d
+        for protocol, width, height, count in (("chat", 1024, 1024, 184), ("responses", 1920, 1080, 192)):
+            with self.subTest(protocol=protocol):
+                url = fx.png(width, height, (20, 120, 250))
+                if protocol == "chat":
+                    item = {"type": "image_url", "image_url": {"url": url, "detail": "low"}}
+                    body = {"messages": [{"role": "user", "content": [item]}], "max_tokens": 1}
+                else:
+                    item = {"type": "input_image", "image_url": url, "detail": "low"}
+                    body = {"input": [{"role": "user", "content": [item]}], "max_output_tokens": 1}
+                case = {"protocol": protocol, "body": {"model": SERVED, **body}}
+                prep = self.prepare(case, self.strict)
+                self.assertEqual(prep.prompt_tokens - len(prep.greq["token_ids"]) + 1, count)
+                blob = self.G.data_url_bytes(prep.greq["content_parts"][0]["url"])
+                # The token endpoint gets bytes without a detail flag.
+                actual = self.gw.resolver.resolve([d.BytesImageSource(blob)], d.ImageQuota())
+                self.assertEqual(actual.image_token_adjustment() + 1, count)
+                # The processor needs a possible pad in addition to the API count.
+                with patch.object(self.strict, "max_model_len", prep.prompt_tokens + 1):
+                    self.assertEqual(self.prepare(case, self.strict).context_error.status, 400)
+                with patch.object(self.strict, "max_model_len", prep.prompt_tokens + 2):
+                    self.assertIsNone(self.prepare(case, self.strict).context_error)
+
+    def test_1214_image_prompt_fits_context_exactly(self):
+        gw = self.G.Gateway(str(TOKENIZER), SERVED, strict=True, vision_no_pad=True)
+        wide = fx.png(3024, 588, (30, 100, 198))  # 14 rows of 72 patches plus newlines and two delimiters
+        for images, lengths in (((wide,), (1024,)), ((fx.RED, wide, fx.RED), (194, 1024, 194))):
+            with self.subTest(lengths=lengths):
+                parts = [{"type": "image_url", "image_url": {"url": u}} for u in images]
+                case = {"protocol": "chat", "body": {"model": SERVED, "max_tokens": 1,
+                        "messages": [{"role": "user", "content": parts}]}}
+                prep = self.prepare(case, gw)
+                ids = prep.greq["token_ids"]
+                self.assertEqual(ids.count(129264), len(images))
+                expected = len(ids) + sum(lengths) - len(images)
+                self.assertEqual(prep.prompt_tokens, expected)
+                with patch.object(gw, "max_model_len", expected + 1):
+                    exact = self.prepare(case, gw)
+                    self.assertIsNone(exact.context_error)
+                    self.assertEqual(exact.greq["sampling_params"]["max_tokens"], 1)
+                with patch.object(gw, "max_model_len", expected):
+                    self.assertEqual(self.prepare(case, gw).context_error.status, 400)
+
+    def test_1214_context_uses_the_forwarded_image_grid(self):
+        gw = self.G.Gateway(str(TOKENIZER), SERVED, strict=True, vision_no_pad=True)
+        # High detail keeps the raw 42 x 1722 PNG. The resolver's copy uses
+        # 254 positions, but the pinned processor assigns the original 251.
+        for width, height, detail, expected in ((42, 1722, "auto", 251), (1722, 42, "high", 170),
+                                                 (42, 2478, "high", 302), (42, 1722, "low", 257)):
+            with self.subTest(width=width, height=height, detail=detail):
+                url = fx.png(width, height, (120, 80, 40))
+                item = {"type": "image_url", "image_url": {"url": url, "detail": detail}}
+                case = {"protocol": "chat", "body": {"model": SERVED, "max_tokens": 1,
+                        "messages": [{"role": "user", "content": [item]}]}}
+                prep = self.prepare(case, gw)
+                cost = len(prep.greq["token_ids"]) + expected - 1
+                self.assertEqual(prep.prompt_tokens, cost)
+                forwarded = self.G.data_url_bytes(prep.greq["content_parts"][0]["url"])
+                self.assertEqual(forwarded == self.G.data_url_bytes(url), detail != "low")
+                with patch.object(gw, "max_model_len", cost + 1):
+                    self.assertIsNone(self.prepare(case, gw).context_error)
+                with patch.object(gw, "max_model_len", cost):
+                    self.assertEqual(self.prepare(case, gw).context_error.status, 400)
+
+    def test_1214_grid_rounding(self):
+        for size, count in (((32, 24), 194), ((588, 3024), 940), ((3024, 588), 1024),
+                            ((3025, 589), 1010), ((4096, 1400), 974), ((5120, 1920), 990),
+                            ((1, 50000), 1024), ((50000, 1), 1024)):
+            self.assertEqual(self.G._grid_tokens_1214(*size), count, size)
+
+    def test_1214_orientation_matches_vllm_without_rewriting_pixels(self):
+        import struct
+        import zlib
+
+        from PIL import Image
+
+        raw = self.G.data_url_bytes(fx.png(42, 1722, (41, 107, 23)))
+        self.assertEqual(self.G._image_tokens_1214(raw), 251)
+        orientation = Image.Exif()
+        orientation[274] = 6
+        tag = b"eXIf" + orientation.tobytes().removeprefix(b"Exif\x00\x00")
+        chunk = struct.pack(">I", len(tag) - 4) + tag + struct.pack(">I", zlib.crc32(tag))
+        for marker in (b"IDAT", b"IEND"):
+            offset = raw.index(marker) - 4
+            data = raw[:offset] + chunk + raw[offset:]
+            self.assertEqual(self.G._image_tokens_1214(data), 170)
+
+    def test_only_explicit_low_detail_changes_original_image_bytes(self):
+        d = self.G.d
+        original = self.G.data_url_bytes(fx.BLUE)
+        sources = [d.BytesImageSource(original, mode) for mode in ("auto", "low", "original", "high")]
+        sources.append(d.DataUrlImageSource(fx.RED))
+        _, parts = self.gw.images(sources)
+        blobs = [self.G.data_url_bytes(part["url"]) for part in parts]
+        self.assertEqual(blobs[0], original)
+        self.assertNotEqual(blobs[1], original)
+        self.assertEqual(blobs[2:], [original, original, self.G.data_url_bytes(fx.RED)])
+
     def test_fallbacks_and_strict_errors(self) -> None:
         for c in load("fallbacks.json")["cases"]:
             with self.subTest(c["name"]):
@@ -287,7 +390,7 @@ class CoreTests(unittest.TestCase):
                          {"json": "{}"})  # the API's json_object: any JSON value
         real = G.structured_outputs_for
         try:
-            G.structured_outputs_for = lambda converted, *, thinking: G.FALLBACK
+            G.structured_outputs_for = lambda converted, *, thinking, parallel: G.FALLBACK
             with self.assertRaises(G.Fallback):
                 asyncio.run(self.gw.prepare("chat", dict(body)))
         finally:
@@ -380,6 +483,270 @@ class CoreTests(unittest.TestCase):
 
     async def _frames(self, prep, events):
         return [f async for f in self.gw.sse_frames(prep, events)]
+
+    @staticmethod
+    def _tool_body(protocol, parallel=True):
+        body = {"model": SERVED, "messages": [{"role": "user", "content": fx.W}], "tools": [fx.CHAT_TOOL]}
+        if protocol == "messages":
+            body.update(tools=[fx.MSG_TOOL], max_tokens=256,
+                        tool_choice={"type": "auto", "disable_parallel_tool_use": not parallel})
+        else:
+            body["parallel_tool_calls"] = parallel
+            if protocol == "responses":
+                body.pop("messages")
+                body.update(input=fx.W, tools=[fx.RESP_TOOL])
+        return body
+
+    @staticmethod
+    def _calls(*cities):
+        calls = "".join('<｜DSML｜ invoke name="get_weather">\n'
+                        f'<｜DSML｜ parameter name="city" string="true">{city}</｜DSML｜ parameter>\n'
+                        '</｜DSML｜ invoke>\n' for city in cities)
+        return "\n\n<｜DSML｜ calls>\n" + calls + "</｜DSML｜ calls>"
+
+    def _replay(self, output, *, protocol="chat", body=None, stream=False, chunk=1, finish="stop"):
+        ids = self.gw.tokenizer.encode(output) if isinstance(output, str) else output
+        if finish == "stop":
+            ids = ids + [self.gw.eos]
+        p = self.prepare({"protocol": protocol, "body": {**(body or self._tool_body(protocol)), "stream": stream}})
+        case = {"chunks": [ids[i:i + chunk] for i in range(0, len(ids), chunk)], "finish": finish,
+                "prompt_tokens": p.prompt_tokens, "cached": 6}
+        events = vllm_events(case, p.greq, [])
+        if not stream:
+            return json.loads(asyncio.run(self.gw.full_body(p, events)))
+        with contextlib.redirect_stderr(io.StringIO()):
+            frames = asyncio.run(self._frames(p, events))
+        return [json.loads(frame.split("data: ", 1)[1]) for frame in frames if frame != "data: [DONE]\n\n"]
+
+    def test_orphan_dsml_fails_before_leaking_tool_markup(self):
+        for protocol in ("chat", "messages", "responses"):
+            for chunk in (1, 7, 1000):
+                for output in ("Broken </｜DSML｜ calls>", "Broken:</｜DSML｜ invoke>",
+                               '<｜DSML｜ parameter name="city" string="true">Paris</｜DSML｜ parameter>',
+                               self._calls("Paris").replace("</｜DSML｜ calls>", '<｜DSML｜ parameter name="other"')):
+                    with self.subTest(protocol=protocol, chunk=chunk, output=output):
+                        with self.assertRaises(self.G.ApiError) as err:
+                            self._replay(output, protocol=protocol, chunk=chunk)
+                        self.assertEqual(err.exception.status, 503)
+                        frames = self._replay(output, protocol=protocol, chunk=chunk, stream=True)
+                        self.assertIn("retry", frames[-1]["error"]["message"])
+                        self.assertNotIn("｜DSML｜", json.dumps(frames, ensure_ascii=False))
+
+    def test_plain_bpe_dsml_survives_before_genuine_tool_call(self):
+        encode = self.gw.tokenizer.encode
+        ids = encode("Quoted </") + encode("｜DS") + encode("ML｜") + encode(" invoke>")
+        self.assertNotIn(encode("｜DSML｜")[0], ids)
+        ids += encode(self._calls("Paris"))
+        for chunk in (1, 7, len(ids)):
+            msg = self._replay(ids, chunk=chunk)["choices"][0]["message"]
+            self.assertEqual(msg["content"], "Quoted </｜DSML｜ invoke>")
+            self.assertEqual(json.loads(msg["tool_calls"][0]["function"]["arguments"]), {"city": "Paris"})
+        body = {**self._tool_body("chat"), "tool_choice": "none"}
+        raw = "Quoted </｜DSML｜ calls>"
+        self.assertEqual(self._replay(raw, body=body)["choices"][0]["message"]["content"], raw)
+
+    def test_tool_guard_honors_stop_before_orphan_in_same_delta(self):
+        body = {**self._tool_body("chat"), "stop": ["STOP"]}
+        for chunk in (1, 7, 1000):
+            result = self._replay("Hello STOP </｜DSML｜ calls>", body=body, chunk=chunk)
+            self.assertEqual(result["choices"][0]["message"]["content"], "Hello ")
+            raw = "Label: </｜DSML｜ callsheet>"
+            self.assertEqual(self._replay(raw, chunk=chunk)["choices"][0]["message"]["content"], raw)
+
+    def test_single_call_and_parallel_mode_across_protocols(self):
+        for protocol in ("chat", "messages", "responses"):
+            with self.subTest(protocol=protocol):
+                serial = self._tool_body(protocol, parallel=False)
+                p = self.prepare({"protocol": protocol, "body": serial})
+                tag = json.loads(p.greq["sampling_params"]["structured_outputs"]["structural_tag"])
+                self.assertTrue(tag["format"]["tags"][0]["content"]["stop_after_first"])
+                one, two = self._calls("Paris"), self._calls("Paris", "Rome")
+                full = self._replay(one, body=serial, protocol=protocol)
+                frames = self._replay(one, body=serial, protocol=protocol, stream=True)
+                self.assertNotIn("error", frames[-1])
+                if protocol == "responses":
+                    self.assertIs(full["parallel_tool_calls"], False)
+                    self.assertEqual(full["usage"]["input_tokens_details"]["cached_tokens"], 6)
+                    for frame in frames:
+                        if "response" in frame:
+                            self.assertIs(frame["response"]["parallel_tool_calls"], False)
+                # Even a malformed backend bypassing the grammar cannot emit a second call.
+                with self.assertRaises(self.G.ApiError) as err:
+                    self._replay(two, body=serial, protocol=protocol)
+                self.assertEqual(err.exception.status, 503)
+                events = self._replay(two, body=serial, protocol=protocol, stream=True)
+                self.assertIn("retry", events[-1]["error"]["message"])
+                self.assertNotIn("Rome", json.dumps(events))
+                both = self._replay(two, protocol=protocol)
+                if protocol == "chat":
+                    calls = both["choices"][0]["message"]["tool_calls"]
+                else:
+                    calls = both["output" if protocol == "responses" else "content"]
+                self.assertEqual(len(calls), 2)
+
+    def test_undeclared_names_and_invalid_arguments_never_finish_successfully(self):
+        invalid = ("broken", "NaN", "-Infinity", "1e999", "9" * 400, r'"\ud800"', '{"x":1,"x":2}')
+        bad_calls = [self._calls("Paris").replace("get_weather", "undeclared")]
+        bad_calls.extend(self._calls(value).replace('string="true"', 'string="false"') for value in invalid)
+        for protocol in ("chat", "messages", "responses"):
+            for chunk in (1, 7, 1000):
+                for raw in bad_calls:
+                    with self.subTest(protocol=protocol, chunk=chunk, raw=raw):
+                        with self.assertRaises(self.G.ApiError) as err:
+                            self._replay(raw, protocol=protocol, chunk=chunk)
+                        self.assertEqual(err.exception.status, 503)
+                        frames = self._replay(raw, protocol=protocol, chunk=chunk, stream=True)
+                        self.assertIn("retry", frames[-1]["error"]["message"])
+                        self.assertFalse(any(f.get("type") in ("response.completed", "message_stop")
+                                             or any(c.get("finish_reason") for c in f.get("choices", ()))
+                                             for f in frames))
+                        self.assertNotIn("undeclared", json.dumps(frames))
+
+    def test_named_choice_cannot_invoke_another_offered_tool(self):
+        body = self._tool_body("chat")
+        body["tools"].append({"type": "function", "function": {"name": "other"}})
+        body["tool_choice"] = {"type": "function", "function": {"name": "get_weather"}}
+        raw = self._calls("Paris").split(" calls>\n", 1)[1]  # the prompt already opens the block
+        self.assertEqual(self._replay(raw, body=body)["choices"][0]["finish_reason"], "tool_calls")
+        with self.assertRaises(self.G.ApiError):
+            self._replay(raw.replace("get_weather", "other"), body=body)
+
+    def test_required_tools_cannot_finish_with_only_prose_or_no_output(self):
+        for protocol in ("chat", "messages", "responses"):
+            body = self._tool_body(protocol)
+            body["tool_choice"] = {"type": "any"} if protocol == "messages" else "required"
+            for text in ("", "No call."):
+                with self.subTest(protocol=protocol, output=text):
+                    with self.assertRaises(self.G.ApiError) as err:
+                        self._replay(text, protocol=protocol, body=body)
+                    self.assertEqual(err.exception.status, 503)
+                    frames = self._replay(text, protocol=protocol, body=body, stream=True)
+                    self.assertIn("retry", frames[-1]["error"]["message"])
+            with self.assertRaises(self.G.ApiError) as err:
+                self.prepare({"protocol": protocol, "body": {**body, "tools": []}})
+            self.assertEqual(err.exception.status, 400)
+
+    def test_serial_argument_can_quote_an_invocation_and_length_can_truncate_it(self):
+        value = '<｜DSML｜ invoke name="X">'
+        for protocol in ("chat", "messages", "responses"):
+            for chunk in (1, 7, 1000):
+                with self.subTest(protocol=protocol, chunk=chunk):
+                    kwargs = {"protocol": protocol, "body": self._tool_body(protocol, False), "chunk": chunk}
+                    raw = self._calls(value)
+                    full = self._replay(raw, **kwargs)
+                    frames = self._replay(raw, stream=True, **kwargs)
+                    self.assertNotIn("error", frames[-1])
+                    partial = self._replay(raw.split("</｜DSML｜ parameter>")[0], finish="length", **kwargs)
+                    if protocol == "chat":
+                        args = json.loads(full["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
+                        self.assertEqual(partial["choices"][0]["finish_reason"], "length")
+                    elif protocol == "messages":
+                        args = full["content"][0]["input"]
+                        self.assertEqual(partial["stop_reason"], "max_tokens")
+                    else:
+                        args = json.loads(full["output"][0]["arguments"])
+                        self.assertEqual(partial["status"], "incomplete")
+                    self.assertEqual(args, {"city": value})
+
+    def test_cache_accounting_never_edits_messages_tool_input(self):
+        body = self._tool_body("messages")
+        names = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+        schema = {"type": "object", "properties": {k: {"type": "integer"} for k in names}}
+        body["tools"] = [{**body["tools"][0], "input_schema": schema}]
+        count = self.prepare({"protocol": "messages", "body": body}).prompt_tokens
+        expected = dict(zip(names, (count, 0, 0)))
+        fields = "".join(f'<｜DSML｜ parameter name="{k}" string="false">{v}</｜DSML｜ parameter>\n'
+                         for k, v in expected.items())
+        raw = '<｜DSML｜ calls>\n<｜DSML｜ invoke name="get_weather">\n' + fields + '</｜DSML｜ invoke>\n</｜DSML｜ calls>'
+        out = self._replay(raw, body=body, protocol="messages")
+        self.assertEqual(out["content"][0]["input"], expected)
+        self.assertEqual(out["usage"]["cache_read_input_tokens"], 6)
+        self.assertEqual(out["usage"]["input_tokens"], count - 6)
+
+    def test_tool_can_end_reasoning_implicitly_or_explicitly(self):
+        body = {**self._tool_body("chat", parallel=False), "thinking": {"type": "enabled"}}
+        for sep in ("", "</think>"):
+            text = "Think." + sep
+            result = self._replay(text + self._calls("Paris"), body=body)
+            self.assertEqual(result["choices"][0]["finish_reason"], "tool_calls")
+            with self.assertRaises(self.G.ApiError) as err:
+                self._replay(text + self._calls("Paris", "Rome"), body=body)
+            self.assertEqual(err.exception.status, 503)
+        with self.assertRaises(self.G.ApiError):
+            self._replay("Plan.</think></｜DSML｜ invoke>", body=body)
+        valid = self._replay("Plan.</｜DSML｜ invoke></think>Fine.", body=body)
+        self.assertEqual(valid["choices"][0]["message"]["content"], "Fine.")
+
+    def test_parallel_slots_resolve_identical_argument_wrappers_by_schema(self):
+        literal = {"type": "object", "properties": {"arguments": {"type": "object"}}}
+        second = {
+            "chat": {"type": "function", "function": {"name": "literal", "parameters": literal}},
+            "messages": {"name": "literal", "input_schema": literal},
+            "responses": {"type": "function", "name": "literal", "parameters": literal},
+        }
+        city = {"city": "東京"}
+        raw = self._calls("東京", "東京").replace('city" string="true">東京',
+                                               'arguments" string="false">{"city":"東京"}')
+        for protocol, extra in second.items():
+            body = self._tool_body(protocol)
+            body["tools"].append(extra)
+            for flip in (False, True):
+                output = raw.replace("get_weather", "literal", 1) if flip else "literal".join(raw.rsplit("get_weather", 1))
+                expected = [city, {"arguments": city}]
+                if flip:
+                    expected.reverse()
+                for chunk in (1, 7, 1000):
+                    with self.subTest(protocol=protocol, chunk=chunk, flip=flip):
+                        kwargs = {"body": body, "protocol": protocol, "chunk": chunk}
+                        full = self._replay(output, **kwargs)
+                        if protocol == "chat":
+                            calls = full["choices"][0]["message"]["tool_calls"]
+                            args = [json.loads(t["function"]["arguments"]) for t in calls]
+                        elif protocol == "messages":
+                            args = [t["input"] for t in full["content"]]
+                        else:
+                            args = [json.loads(t["arguments"]) for t in full["output"]]
+                        self.assertEqual(args, expected)
+                        frames = self._replay(output, stream=True, **kwargs)
+                        deltas = ["", ""]
+                        for i, frame in enumerate(frames):
+                            if protocol == "chat":
+                                for call in frame["choices"][0]["delta"].get("tool_calls", []):
+                                    deltas[call["index"]] += call["function"]["arguments"]
+                            elif protocol == "messages":
+                                if frame["type"] == "content_block_delta":
+                                    deltas[frame["index"]] += frame["delta"]["partial_json"]
+                            else:
+                                self.assertEqual(frame["sequence_number"], i)
+                                if frame["type"] == "response.function_call_arguments.delta":
+                                    deltas[frame["output_index"]] += frame["delta"]
+                                elif frame["type"] == "response.function_call_arguments.done":
+                                    self.assertEqual(json.loads(frame["arguments"]), expected[frame["output_index"]])
+                                elif frame["type"] == "response.output_item.done":
+                                    self.assertEqual(json.loads(frame["item"]["arguments"]), expected[frame["output_index"]])
+                                elif frame["type"] == "response.completed":
+                                    self.assertEqual([json.loads(t["arguments"]) for t in frame["response"]["output"]],
+                                                     expected)
+                        self.assertEqual([json.loads(x) for x in deltas], expected)
+
+    def test_ambiguous_and_partial_wrappers_are_unchanged(self):
+        conv = self.prepare({"protocol": "chat", "body": self._tool_body("chat")}).converted
+        args = self.G.ToolArguments(conv.conversation.tools)
+        for raw in ('{"arguments":{"city":"A"},"arguments":{"city":"B"}}',
+                    '{"arguments":{"city":"A"},"units":"C"}', '{"arguments":{"city":"A"}',
+                    '{"arguments":{"town":"A"}}', '{"arguments":"plain text"}', '{"arguments":{}}'):
+            self.assertIsNone(args.unwrap("get_weather", raw))
+        precise = '{"city": 1.234567890123456789}'
+        self.assertEqual(args.unwrap("get_weather", '{"arguments": ' + precise + '}'), precise)
+        for extra in ({"required": ["arguments"], "additionalProperties": {"type": "object"}},
+                      {"required": ["city", "optional"]}, {"required": []},
+                      {"patternProperties": {"^arguments$": {"type": "object"}}}):
+            schema = {"type": "object", "properties": {"city": {"type": "string"}}, **extra}
+            body = self._tool_body("chat")
+            body["tools"] = [{"type": "function", "function": {"name": "get_weather", "parameters": schema}}]
+            raw = self._calls("X").replace('city" string="true">X', 'arguments" string="false">{"city":"Paris"}')
+            calls = self._replay(raw, body=body)["choices"][0]["message"]["tool_calls"]
+            self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"arguments": {"city": "Paris"}})
 
     def test_images_stay_within_the_api_limits(self) -> None:  # review 3
         G, d = self.G, self.G.d
@@ -522,11 +889,12 @@ class ImageTests(unittest.TestCase):
 
     def test_gateway_over_http_inside_the_image(self) -> None:
         name = f"dsv41-api-gateway-check-{os.getpid()}"
-        subprocess.run(
-            ["docker", "run", "-d", "--name", name, "--network", "none", "--memory", "8g", "--cpus", "4",
+        mock = subprocess.run(
+            ["docker", "run", "--rm", "-d", "--name", name, "--network", "none", "--memory", "8g", "--cpus", "4",
              "-v", f"{ROOT}/docker/patch:/opt/dsv41-patch:ro",
              "-v", f"{ROOT}/docker/patch/sitecustomize.py:/usr/lib/python3.12/sitecustomize.py:ro",
              "-v", f"{ROOT}:/w:ro", "-v", f"{HUB}:/hub:ro", "-e", "HF_HUB_OFFLINE=1", "-e", "VLLM_PLUGINS=vllm_exl3",
+             "-e", "DSV41_VISION_NO_PAD=1",
              "-e", "VLLM_TARGET_DEVICE=cpu", "-e", "PYTHONDONTWRITEBYTECODE=1", "--entrypoint", "python3", IMAGE,
              "/w/tests/api_gateway_image_check.py", "upstream", "--port", "18001", "--model", self.PACK_IN],
             check=True, capture_output=True, timeout=120)
@@ -537,7 +905,8 @@ class ImageTests(unittest.TestCase):
                  "check", "--gateway", "/opt/dsv41-gateway/dsv41_gateway.py",
                  "--tokenizer", f"{self.PACK_IN}/tokenizer.json"], capture_output=True, text=True, timeout=1200)
         finally:
-            subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+            subprocess.run(["docker", "stop", "--time", "-1", mock.stdout.decode().strip()],
+                           check=True, capture_output=True)
         self.assertEqual(proc.returncode, 0, proc.stdout[-4000:] + proc.stderr[-2000:])
         self.assertNotIn("FAIL", proc.stdout)
         self.assertIn("PASS render: prompt token IDs", proc.stdout)

@@ -24,7 +24,7 @@ Safety:
 Attribution (AGENTS.md Sec 8):
   - Derived from FlashInfer sparse_mla_sm120/prefill_kernel.cuh (NVIDIA CORPORATION &
     AFFILIATES, BSD-3-Clause; flashinfer-ai/flashinfer v0.6.18 commit
-    39c024e2b5a17679ce442c7a31fd10e13e07df2b, Apache-2.0).
+    69ff11fc4954396d98326656dc85debd2223f637, Apache-2.0).
   - Inverse-RoPE + MXFP8 F8_128x4 swizzle math adapted from vLLM (Apache-2.0).
 
 Top-level imports are stdlib only.
@@ -73,20 +73,15 @@ def enabled(env=None) -> bool:
 
 
 def min_m(env=None) -> int:
+    """The FP8-only producer and the consuming projection must both accept M."""
     env = os.environ if env is None else env
-    raw = env.get(ENV_MIN_M, "")
-    if raw:
-        val = int(raw)
-        if val < 1:
-            raise ValueError(f"{ENV_MIN_M}={val} must be >= 1")
-        return val
-    # Default to prefill_mxfp8_cudnn's threshold so fused MLA and wo_a cuDNN align cleanly.
-    raw_cudnn = env.get("DSV41_PREFILL_MXFP8_CUDNN_MIN_M", "")
-    if raw_cudnn:
-        val = int(raw_cudnn)
-        if val >= 1:
-            return val
-    return DEFAULT_MIN_M
+    import prefill_mxfp8_cudnn
+
+    consumer_min = prefill_mxfp8_cudnn.min_m(env)
+    requested = int(env.get(ENV_MIN_M, "") or consumer_min)
+    if requested < 1:
+        raise ValueError(f"{ENV_MIN_M}={requested} must be >= 1")
+    return max(requested, consumer_min)
 
 
 def source_tag(root: Path = HERE) -> str:
@@ -162,6 +157,16 @@ def _load_prebuilt(tag: str, root: Path = PREBUILT_ROOT):
     return None
 
 
+def _load_matching_prebuilt(tag: str):
+    mod = _load_prebuilt(tag)
+    # The sole source change between these two tags is the FlashInfer
+    # revision in two attribution comments. Reuse e23's ABI-1 build only
+    # for this exact revision. Any CUDA or header edit changes the tag.
+    if mod is None and tag == "b5df39a8a854":
+        mod = _load_prebuilt("d148c5bfb2c1")
+    return mod
+
+
 def ext():
     """Return compiled SM120 fused MLA module (prebuilt if available, else JIT once per process)."""
     global _ext_mod
@@ -170,7 +175,7 @@ def ext():
             import torch  # noqa: F401 (links against libtorch)
 
             tag = source_tag()
-            mod = _load_prebuilt(tag)
+            mod = _load_matching_prebuilt(tag)
             if mod is None:
                 print(f"dsv41: mla prefill fused f8: no prebuilt kernel for {tag}, compiling", flush=True)
                 jit_root = os.environ.get("DSV41_JIT_CACHE_DIR", "").strip()
@@ -241,6 +246,42 @@ def is_shape_eligible(
     return True
 
 
+def _check_fused_bytes(torch, out_f8, ref_f8, scale_u8, ref_sf):
+    """Scan every value, scale and padding byte with bounded temporary storage.
+
+    A full FP32 expansion of a 4096-token result needs 256 MiB before
+    isfinite's own buffers. E4M3FN has exactly two non-finite encodings,
+    0x7f and 0xff. Compare after masking the sign bit for finiteness only.
+    Reduce 128 rows across four output groups at a time, without host
+    synchronization between tiles. Accumulate the tile counts in int64.
+    """
+    if (out_f8.dtype != torch.float8_e4m3fn or ref_f8.dtype != torch.float8_e4m3fn
+            or scale_u8.dtype != torch.uint8 or ref_sf.dtype != torch.uint8
+            or out_f8.shape != ref_f8.shape or scale_u8.shape != ref_sf.shape):
+        raise ValueError("unexpected fused MLA result or reference layout")
+    values = out_f8.view(torch.uint8).reshape(-1)
+    reference = ref_f8.view(torch.uint8).reshape(-1)
+    scales = scale_u8.reshape(-1)
+    ref_scales = ref_sf.reshape(-1)
+    tile = 4 * 128 * 4096
+    counts = []
+    bad = []
+    for i in range(0, len(values), tile):
+        part = values[i : i + tile]
+        counts.append((part == reference[i : i + tile]).sum(dtype=torch.int32))
+        bad.append(((part & 0x7f) == 0x7f).any())
+    scale_counts = [
+        (scales[i : i + tile] == ref_scales[i : i + tile]).sum(dtype=torch.int32)
+        for i in range(0, len(scales), tile)
+    ]
+    same, same_scale, nonfinite = torch.stack((
+        torch.stack(counts).sum(dtype=torch.int64),
+        torch.stack(scale_counts).sum(dtype=torch.int64),
+        torch.stack(bad).sum(dtype=torch.int64),
+    )).tolist()
+    return same / len(values), same_scale / len(scales), not nonfinite
+
+
 def install() -> str:
     """Wrap DeepseekV4FlashInferSM120Attention.forward_mqa for fused SM120 inv-RoPE + F8_128x4."""
     import torch
@@ -299,7 +340,7 @@ def install() -> str:
             return orig_forward_mqa(self, q, kv, positions, output)
 
         if not prefill_mxfp8_cudnn.woa_cudnn_ready(
-            self.wo_a, self.n_local_groups, self.o_lora_rank, self._einsum_recipe
+            self.wo_a, self.n_local_groups, self.o_lora_rank, self._einsum_recipe, m=m
         ):
             return orig_forward_mqa(self, q, kv, positions, output)
 
@@ -473,13 +514,8 @@ def install() -> str:
                     quant_group_size=32,
                     m_bucket=m_bucket,
                 )
-                f8_eq = float((out_f8.view(torch.uint8) == ref_f8.view(torch.uint8)).float().mean().item())
-                sf_eq = float((scale_u8 == ref_sf).float().mean().item())
-                ok = bool(
-                    torch.isfinite(out_f8.float()).all().item()
-                    and f8_eq >= 0.999
-                    and sf_eq >= 0.9999
-                )
+                f8_eq, sf_eq, finite = _check_fused_bytes(torch, out_f8, ref_f8, scale_u8, ref_sf)
+                ok = finite and f8_eq >= 0.999 and sf_eq >= 0.9999
                 if not ok:
                     _disarm(
                         f"self-check mismatch mode={'swa' if swa_only else 'dual'} M={m} M_b={m_bucket} "
@@ -502,6 +538,7 @@ def install() -> str:
                 8,
                 out_f8,
                 scale_u8,
+                wo_a=self.wo_a,
             )
         except Exception as exc:  # noqa: BLE001
             prefill_mxfp8_cudnn.clear_fused_woa()

@@ -113,7 +113,8 @@ DSV41_PREFILL_EMPTY_CACHE_FLOOR_GIB="${DSV41_PREFILL_EMPTY_CACHE_FLOOR_GIB:-3}"
 DSV41_PREFILL_EMPTY_CACHE_GROWTH_MIB="${DSV41_PREFILL_EMPTY_CACHE_GROWTH_MIB:-150}"
 DSV41_PREFILL_EMPTY_CACHE_COUNT_PCP="${DSV41_PREFILL_EMPTY_CACHE_COUNT_PCP:-1}"
 if [[ -n "${MAX_NUM_BATCHED_TOKENS:-}" && -n "${DSV41_PREFILL_EMPTY_CACHE_TOKENS:-}" ]] && (( MAX_NUM_BATCHED_TOKENS <= 4096 )) && (( DSV41_PREFILL_EMPTY_CACHE_TOKENS > 0 )); then
-  echo "WARNING: MAX_NUM_BATCHED_TOKENS=$MAX_NUM_BATCHED_TOKENS with DSV41_PREFILL_EMPTY_CACHE_TOKENS=$DSV41_PREFILL_EMPTY_CACHE_TOKENS: the mid-prefill empty-cache release crashed 64K prefill on the 1214 pack; set DSV41_PREFILL_EMPTY_CACHE_TOKENS=0 for 4096/2048." >&2
+  echo "WARNING: MAX_NUM_BATCHED_TOKENS=$MAX_NUM_BATCHED_TOKENS with DSV41_PREFILL_EMPTY_CACHE_TOKENS=$DSV41_PREFILL_EMPTY_CACHE_TOKENS: the mid-prefill empty-cache release crashed 64K prefill on the 1214 pack; setting DSV41_PREFILL_EMPTY_CACHE_TOKENS=0 for 4096/2048." >&2
+  DSV41_PREFILL_EMPTY_CACHE_TOKENS=0
 fi
 DSV41_FAT_SCRATCH_SHARED="${DSV41_FAT_SCRATCH_SHARED:-1}"
 DSV41_MODEL_LOOP_RELEASE="${DSV41_MODEL_LOOP_RELEASE:-1}"
@@ -135,6 +136,16 @@ DSV41_HEADLESS_INPROC="${DSV41_HEADLESS_INPROC:-1}"
 DSV41_POST_CAPTURE_TRIM="${DSV41_POST_CAPTURE_TRIM:-1}"
 DSV41_VISION_RANK0_ONLY="${DSV41_VISION_RANK0_ONLY:-0}"
 DSV41_VISION_LAZY_LOAD="${DSV41_VISION_LAZY_LOAD:-1}"
+# Resolve once from the checkpoint. A client-facing SERVED_NAME can be any alias.
+case "${DSV41_VISION_NO_PAD:-auto}" in
+  auto)
+    case "$MODEL" in
+      sfxnz/DeepSeek-V4.1-Flash-1214-EXL3|deepseek-ai/DeepSeek-V4.1-Flash-1214) DSV41_VISION_NO_PAD=1 ;;
+      *) DSV41_VISION_NO_PAD=0 ;;
+    esac ;;
+  0|1) ;;
+  *) echo "DSV41_VISION_NO_PAD must be auto, 0 or 1" >&2; exit 2 ;;
+esac
 DSV41_STARTUP_ZYGOTE="${DSV41_STARTUP_ZYGOTE:-1}"
 DSV41_DIRECT_LOADER="${DSV41_DIRECT_LOADER:-1}"
 DSV41_KV_PREALLOC_BYTES="${DSV41_KV_PREALLOC_BYTES:-0}"
@@ -179,14 +190,12 @@ HF_HOME_IN_CONTAINER="/cache/huggingface"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PATCH_DIR="${DSV41_PATCH_DIR:-$SCRIPT_DIR/docker/patch}"
 RUN_STATE="$SCRIPT_DIR/.run-state"
-# Worker copy of PATCH_DIR, relative to the worker's $HOME: per-user, not a shared /tmp name.
-WORKER_PATCH_DIR=".cache/dsv41-patch"
 # API gateway (API_GATEWAY=1, head only): its source, and where the deepseek-recipe wheel is unpacked.
 GATEWAY_DIR="$SCRIPT_DIR/gateway"
 GATEWAY_CACHE="$HOME/.cache/dsv41-gateway"
-# Persistent per-image JIT cache (both ranks) and pre-boot host page-cache drop toggle (1 = honest cold start).
+# Keep the per-image JIT cache. Host-wide cache eviction is opt-in on dedicated machines.
 JIT_CACHE_DIR="${JIT_CACHE_DIR:-$HOME/.cache/dsv41-jit}"
-DROP_HOST_CACHES="${DROP_HOST_CACHES:-1}"
+DROP_HOST_CACHES="${DROP_HOST_CACHES:-0}"
 
 # Container env for BOTH ranks: `docker run -e` below and the worker ssh line.
 # NAME=default; an empty value is not passed (unset in the container). Names
@@ -349,9 +358,25 @@ FORWARD_ENVS=(
   DSV41_IMAGE_ID=
   DSV41_SERVE_MODEL=
   DSV41_HEADLESS_INPROC=
+  DSV41_STARTUP_TP_GUARD=0
   DSV41_POST_CAPTURE_TRIM=
   DSV41_VISION_RANK0_ONLY=
   DSV41_VISION_LAZY_LOAD=
+  DSV41_VISION_NO_PAD=
+  DSV41_VISION_STREAM_BLOCKS=0
+  DSV41_UMA_POOL_PACING=0
+  DSV41_ROUTE_TRAFFIC=0
+  DSV41_DSPARK_ROUTE_AUDIT=0
+  DSV41_ENGRAM_DECODE_DIRECT=0
+  DSV41_POST_LOAD_PINNED_TRIM=0
+  DSV41_DSPARK_ANCHOR_ONLY_TAU=0
+  DSV41_HEAD_INPROC=0
+  DSV41_DSPARK_DEFER_VOCAB=0
+  DSV41_ROPE_RUNTIME=0
+  DSV41_PRIORITY_GRAPHS=0
+  DSV41_GRAPH_CONCURRENCY=
+  DSV41_CED_WAVEFRONT=0
+  DSV41_DSPARK_TIER_FAST=0
   DSV41_STARTUP_ZYGOTE=
   DSV41_DIRECT_LOADER=
   DSV41_NVME_KV_OFFLOAD=
@@ -449,13 +474,23 @@ if [[ "${RESOLVE_SNAPSHOT_ONLY:-0}" == "1" ]]; then
   exit 1
 fi
 
-# DSpark depth per batch size: "lo-hi:k" (or "n:k") tiers joined by commas, e.g. 1-2:5,3-4:3,5-8:2,9-16:1,
-# starting at batch size 1 with no gaps or overlaps. A tier may stop before MAX_NUM_SEQS: its last k
-# carries forward to MAX_NUM_SEQS, the same lookup fill vLLM's dynamic SD schedule applies. vLLM's
-# num_speculative_tokens_per_batch_size picks the verify width from the running batch size; DSpark
-# still drafts its full block, so NUM_SPECULATIVE_TOKENS becomes the largest k. The head turns this
-# into SPEC_CONFIG and COMPILATION_CONFIG for both ranks.
-# 0 = one k (NUM_SPECULATIVE_TOKENS): for SPEC=none or a SPEC_CONFIG of your own.
+# Validate before using the scheduler slot count in shell arithmetic.
+if [[ ! "$MAX_NUM_SEQS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "MAX_NUM_SEQS must be a positive integer." >&2
+  exit 1
+fi
+for knob in DSV41_SCHED_PREFILL_CAP DSV41_SCHED_DECODE_STEPS; do
+  if [[ ! "${!knob}" =~ ^[0-9]+$ ]]; then
+    echo "$knob must be a nonnegative integer (0 disables it)." >&2
+    exit 1
+  fi
+done
+
+# DSpark depth per batch size uses "lo-hi:k" (or "n:k") tiers joined by commas,
+# e.g. 1-2:5,3-4:3,5-8:2,9-16:1. Start at 1 with no gaps or overlaps.
+# vLLM carries the last k through MAX_NUM_SEQS. Reserve the largest k for
+# drafting and share SPEC_CONFIG and COMPILATION_CONFIG between ranks.
+# 0 selects one k and allows SPEC=none or a custom SPEC_CONFIG.
 if [[ "$NUM_SPECULATIVE_TOKENS_PER_BATCH" == 0 ]]; then NUM_SPECULATIVE_TOKENS_PER_BATCH=""; fi
 spec_tier_k=()
 if [[ -n "$NUM_SPECULATIVE_TOKENS_PER_BATCH" ]]; then
@@ -518,10 +553,6 @@ if [[ "$DSV41_ENGRAM_DISK" != 1 && "$FORCE_UNSAFE_ENGRAM" != 1 ]]; then
 fi
 if [[ "$MAX_MODEL_LEN" -gt 1048576 && "$FORCE_UNSAFE_CTX" != 1 ]]; then
   echo "fp8 KV pin cannot hold --max-model-len $MAX_MODEL_LEN. Native window is 1048576. FORCE_UNSAFE_CTX=1 overrides." >&2
-  exit 1
-fi
-if [[ ! "$MAX_NUM_SEQS" =~ ^[1-9][0-9]*$ ]]; then
-  echo "MAX_NUM_SEQS=$MAX_NUM_SEQS must be a positive integer." >&2
   exit 1
 fi
 # Physical UMA KV guard: total usable RAM minus ~100 GiB (97.7 GiB weights + OS/runtime floor).
@@ -607,10 +638,13 @@ if [[ -z "${COMPILATION_CONFIG:-}" ]]; then
     done
   done
   if (( ${#graph_concs[@]} == 0 )); then
-    echo "DSV41_GRAPH_CONCURRENCY=$DSV41_GRAPH_CONCURRENCY targets no concurrency at or below MAX_NUM_SEQS=$MAX_NUM_SEQS." >&2
-    exit 1
+    echo "DSV41_GRAPH_CONCURRENCY=$DSV41_GRAPH_CONCURRENCY targets no concurrency at or below MAX_NUM_SEQS=$MAX_NUM_SEQS. Using eager execution." >&2
+    ENFORCE_EAGER=1
+    # shellcheck disable=SC2034  # Read indirectly through FORWARD_ENVS on both ranks.
+    DSV41_PRIORITY_GRAPHS=0
+  else
+    mapfile -t graph_concs < <(printf '%s\n' "${graph_concs[@]}" | sort -nu)
   fi
-  mapfile -t graph_concs < <(printf '%s\n' "${graph_concs[@]}" | sort -nu)
   spec_k=0
   if [[ "$SPEC" == dspark ]]; then
     spec_k="$NUM_SPECULATIVE_TOKENS"
@@ -638,6 +672,20 @@ if [[ -z "${COMPILATION_CONFIG:-}" ]]; then
   done
   if [[ "${DSV41_SHORT_PROMPT_GRAPH_SIZE:-0}" -gt 0 ]]; then
     capture_sizes+=("$DSV41_SHORT_PROMPT_GRAPH_SIZE")
+  fi
+  # e23 EXL3 allocates a lock buffer in the eager fallback above the
+  # compiled P2B_WIDE_ROWS. Leave those rows to eager dispatch.
+  if [[ "$QUANTIZATION" == exl3 ]]; then
+    safe_sizes=()
+    for width in "${capture_sizes[@]}"; do
+      if ((width <= 32)); then
+        safe_sizes+=("$width")
+      fi
+    done
+    if ((${#safe_sizes[@]} != ${#capture_sizes[@]})); then
+      echo "EXL3 verify widths above 32 run eager. For C8/C16 graphs use NUM_SPECULATIVE_TOKENS_PER_BATCH=1-2:5,3-4:3,5-8:2,9-16:1." >&2
+      capture_sizes=("${safe_sizes[@]}")
+    fi
   fi
   capture_list="$(printf '%s\n' "${capture_sizes[@]}" | awk '$1 > 0' | sort -nu | paste -sd, -)"
   COMPILATION_CONFIG='{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":['"$capture_list"'],"custom_ops":["all"]}'
@@ -679,7 +727,7 @@ resolve_model() {
 }
 
 maybe_drop_caches() {
-  [[ "${DROP_HOST_CACHES:-1}" == "1" ]] || return 0
+  [[ "$DROP_HOST_CACHES" == "1" ]] || return 0
   if sudo -n true >/dev/null 2>&1; then
     sync
     echo 3 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null
@@ -765,19 +813,25 @@ ensure_weights() {
 # checked, not fetched; SKIP_DOWNLOAD=1 never fetches. .sha256 in the dir records the wheel it came from.
 ensure_gateway() {
   [[ "$API_GATEWAY" == 1 ]] || return 0
-  local whl="${GATEWAY_WHEEL_URL##*/}" got
+  local whl="${GATEWAY_WHEEL_URL##*/}"
   GATEWAY_SITE="$GATEWAY_CACHE/$(cut -d- -f1-2 <<<"$whl")"
   if [[ ! -f "$GATEWAY_DIR/dsv41_gateway.py" ]]; then
     echo "API_GATEWAY=1 needs $GATEWAY_DIR/dsv41_gateway.py. API_GATEWAY=0 serves vLLM on port $PORT without it." >&2
     exit 1
   fi
+  mkdir -p "$GATEWAY_CACHE"
+  # Checkouts share this per-user wheel cache. Serialize writers by directory.
+  (flock 7; install_gateway_wheel "$whl") 7<"$GATEWAY_CACHE"
+}
+
+install_gateway_wheel() {
+  local whl="$1" got unpack
   if [[ -d "$GATEWAY_SITE" ]]; then
     got="$(cat "$GATEWAY_SITE/.sha256" 2>/dev/null || true)"
     [[ "$got" == "$GATEWAY_WHEEL_SHA256" ]] && return 0
     echo "$GATEWAY_SITE was unpacked from a wheel with sha256 ${got:-unknown}, not the pinned $GATEWAY_WHEEL_SHA256. Remove it and run again." >&2
     exit 1
   fi
-  mkdir -p "$GATEWAY_CACHE"
   if [[ ! -f "$GATEWAY_CACHE/$whl" ]]; then
     if [[ "$SKIP_DOWNLOAD" == 1 ]]; then
       echo "SKIP_DOWNLOAD=1 and the gateway wheel $GATEWAY_CACHE/$whl is missing. Put it there ($GATEWAY_WHEEL_URL, sha256 $GATEWAY_WHEEL_SHA256), run once without SKIP_DOWNLOAD, or set API_GATEWAY=0." >&2
@@ -792,24 +846,26 @@ ensure_gateway() {
     echo "$GATEWAY_CACHE/$whl has sha256 $got, not the pinned $GATEWAY_WHEEL_SHA256. Not unpacking it; delete it to download again." >&2
     exit 1
   fi
-  rm -rf "$GATEWAY_SITE.tmp"
-  python3 -m zipfile -e "$GATEWAY_CACHE/$whl" "$GATEWAY_SITE.tmp"
-  printf '%s\n' "$got" >"$GATEWAY_SITE.tmp/.sha256"
-  mv -T "$GATEWAY_SITE.tmp" "$GATEWAY_SITE"
+  unpack="$(mktemp -d "$GATEWAY_CACHE/.unpack.XXXXXXXX")"
+  python3 -m zipfile -e "$GATEWAY_CACHE/$whl" "$unpack"
+  printf '%s\n' "$got" >"$unpack/.sha256"
+  mv -T "$unpack" "$GATEWAY_SITE"
   log "Unpacked $whl into $GATEWAY_SITE"
 }
 
 refuse_foreign_serve() {
-  local name devices
+  local name devices names
+  names="$(docker ps --format '{{.Names}}')"
   while IFS= read -r name; do
-    # The gateway runs from the serve image, whose env names NVIDIA: skip it like the head container.
-    [[ -z "$name" || "$name" == "$CONTAINER_NAME" || "$name" == "$GATEWAY_CONTAINER_NAME" ]] && continue
-    devices="$(docker inspect -f '{{json .HostConfig.DeviceRequests}} {{json .HostConfig.Devices}} {{json .Config.Env}}' "$name" 2>/dev/null || true)"
+    # Separate ownership checks below reject conflicting local names.
+    [[ -z "$name" || "$name" == "$CONTAINER_NAME" ]] && continue
+    [[ "$ROLE" != worker && "$name" == "$GATEWAY_CONTAINER_NAME" ]] && continue
+    devices="$(docker inspect -f '{{json .HostConfig.DeviceRequests}} {{json .HostConfig.Devices}} {{.HostConfig.Runtime}}' "$name")"
     if printf '%s' "$devices" | grep -Eqi 'gpu|nvidia|infiniband'; then
       echo "$name is using GPUs or InfiniBand. This recipe needs exclusive GPUs on both Sparks. Do not start. Do not docker rm that container from this script." >&2
       exit 1
     fi
-  done < <(docker ps --format '{{.Names}}')
+  done <<<"$names"
 }
 
 refuse_busy_port() {
@@ -822,22 +878,19 @@ refuse_busy_port() {
   done
 }
 
-# A gateway left from an earlier boot serves nothing once that boot's head container is gone, yet it
-# holds PORT (Docker restarts it after a crash or an OOM kill): remove it before the port check. With the
-# head running the serve is up, and refuse_busy_port refuses as before.
-remove_orphan_gateway() {
-  docker ps -a --format '{{.Names}}' | grep -qx -- "$GATEWAY_CONTAINER_NAME" || return 0
-  if docker ps --format '{{.Names}}' | grep -qx -- "$CONTAINER_NAME"; then
-    return 0
+# Never claim an existing rank by name, even if it appears to have exited.
+# Only an orphan gateway from this same checkout may be drained automatically.
+check_container_names() {
+  local names
+  names="$(docker ps -a --format '{{.Names}}')"
+  if grep -Fxq -- "$CONTAINER_NAME" <<<"$names"; then
+    echo "Container $CONTAINER_NAME already exists. Use ./stop.sh in its original checkout first." >&2
+    exit 1
   fi
-  log "Removing $GATEWAY_CONTAINER_NAME left from an earlier boot ($CONTAINER_NAME is not running)"
-  docker rm -f "$GATEWAY_CONTAINER_NAME" >/dev/null
-}
-
-stop_local() {
-  if docker ps -a --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
-    log "Removing existing container $CONTAINER_NAME"
-    docker rm -f "$CONTAINER_NAME" >/dev/null
+  if [[ "$ROLE" != worker ]] && grep -Fxq -- "$GATEWAY_CONTAINER_NAME" <<<"$names"; then
+    log "Checking orphan gateway $GATEWAY_CONTAINER_NAME before starting"
+    GATEWAY_CONTAINER_NAME="$GATEWAY_CONTAINER_NAME" SERVED_NAME="$SERVED_NAME" \
+      "$SCRIPT_DIR/stop.sh" --gateway-only
   fi
 }
 
@@ -848,9 +901,7 @@ start_local() {
     echo "docker not found" >&2
     exit 1
   fi
-  refuse_foreign_serve
   maybe_drop_caches
-  stop_local
   if [[ "${SKIP_LOCAL_PREFLIGHT:-0}" != "1" ]]; then
     ensure_image
     ensure_weights
@@ -890,6 +941,7 @@ start_local() {
     -e "VLLM_ENGINE_READY_TIMEOUT_S=3600"
     -e "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
     -e "VLLM_PLUGINS=vllm_exl3"
+    -e VLLM_NO_USAGE_STATS=1
     -e "NCCL_SOCKET_IFNAME=$IFACE"
     -e "GLOO_SOCKET_IFNAME=$IFACE"
     -e "TP_SOCKET_IFNAME=$IFACE"
@@ -900,10 +952,11 @@ start_local() {
     -e "NCCL_CUMEM_ENABLE=0"
     -e "NCCL_DEBUG=WARN"
   )
-  local fwd_name
+  local fwd_name verify_args=()
   for fwd_name in "${FORWARD_ENVS[@]%%=*}"; do
     if [[ -n "${!fwd_name:-}" ]]; then
       env_args+=(-e "$fwd_name=${!fwd_name}")
+      if [[ "$fwd_name" == *_VERIFY ]]; then verify_args+=("$fwd_name=${!fwd_name}"); fi
     fi
   done
   # API gateway: vLLM's token-in/token-out route (/inference/v1/generate). Both ranks, so their env stays
@@ -923,7 +976,8 @@ start_local() {
 
   local rank_args=()
   if [[ "$rank" == "0" ]]; then
-    rank_args+=(--host "$VLLM_API_HOST" --port "$VLLM_API_PORT")
+    rank_args+=(--host "$VLLM_API_HOST" --port "$VLLM_API_PORT"
+                --enable-server-load-tracking --middleware launch_drain.DrainGate)
   else
     rank_args+=(--headless)
   fi
@@ -954,6 +1008,13 @@ start_local() {
     -v "${HF_CACHE}:${HF_HOME_IN_CONTAINER}"
     -v "${jit_host}:/cache/jit"
   )
+  if [[ "$rank" == 0 ]]; then
+    # Never mount all of .run-state into the model server.
+    local admission="$RUN_STATE/admission-$DSV41_LAUNCH_ID"
+    (umask 077; set -o noclobber; : >"$admission")
+    vol_args+=(-v "$admission:/run/dsv41-admission:ro"
+               --label "dsv41.recipe.admission=$(stat -c '%d:%i' "$admission")")
+  fi
   if [[ -d "$PATCH_DIR" ]]; then
     vol_args+=(
       -v "${PATCH_DIR}:/opt/dsv41-patch:ro"
@@ -1017,9 +1078,22 @@ start_local() {
     cmd_args=(profile --trace=cuda,nvtx,osrt --cuda-graph-trace=node --delay=95 --duration=45 --force-overwrite=true -o "/traces/${DSV41_NSYS_NAME:-dsv41_day1}" vllm serve)
   fi
 
+  # Hash the requested verification counts before a self-test cache hit
+  # can lower them in child processes. Do not key on launch IDs or paths.
+  # Only the digest of the extra CLI options reaches the cache key.
+  local runtime_id
+  runtime_id="$(printf '%s\0' "$TP" "$NNODES" "$rank" "$MAX_MODEL_LEN" "$MAX_NUM_SEQS" \
+    "$MAX_NUM_BATCHED_TOKENS" "$KV_CACHE_DTYPE" "$BLOCK_SIZE" "$ENFORCE_EAGER" \
+    "$COMPILATION_CONFIG" "$SPEC_CONFIG" "$QUANTIZATION" "$KV_CACHE_MEMORY" \
+    "$LANGUAGE_MODEL_ONLY" "$MM_ENCODER_TP_MODE" "$MM_PROCESSOR_CACHE_GB" \
+    "${SKIP_MM_PROFILING:-1}" "${ASYNC_SCHEDULING:-1}" "$LOAD_FORMAT" \
+    "$PREFIX_CACHE_RETENTION_INTERVAL" "$UTIL" "${verify_args[@]}" \
+    -- "${extra_args[@]}" | sha256sum | cut -d' ' -f1)"
+  env_args+=(-e "DSV41_BOOT_RUNTIME_ID=$runtime_id")
   log "Starting $CONTAINER_NAME rank=$rank model=$serve_model ctx=$MAX_MODEL_LEN quant=$QUANTIZATION engram_disk=$DSV41_ENGRAM_DISK"
   docker run -d \
     --name "$CONTAINER_NAME" \
+    --label "dsv41.recipe.launch=$DSV41_LAUNCH_ID" \
     --restart no \
     --gpus all \
     --oom-score-adj 500 \
@@ -1104,26 +1178,91 @@ close_ssh_mux() {
 
 worker_ssh() { ssh "${SSH_MUX_OPTS[@]}" "$WORKER_HOST" "$@"; }
 
-local_patch_sha() {
-  if [[ ! -d "$PATCH_DIR" ]]; then
-    echo "none"
-    return 0
+# Hash exactly the regular files transferred by tar. NUL delimiters keep
+# whitespace and unusual names unambiguous on both hosts.
+patch_files() {
+  find . -mindepth 1 \( -name '.*' -o -name __pycache__ -o -name '*.pyc' \) \
+    -prune -o -type f -print0 | LC_ALL=C sort -z
+}
+
+patch_digest() (
+  set -eo pipefail
+  cd "$1" || exit 1
+  if [[ -n "$(find . -type l -print -quit)" ]]; then
+    echo "Worker patch trees must not contain symlinks." >&2
+    exit 1
   fi
-  (cd "$PATCH_DIR" && find . -type f ! -path '*/__pycache__/*' ! -name '*.pyc' ! -name '.*' | LC_ALL=C sort | xargs -r sha256sum | sha256sum | awk '{print $1}')
+  patch_files | xargs -0 -r sha256sum -z | sha256sum | cut -d' ' -f1
+)
+
+# This function runs on the worker. A completed bundle is immutable. An
+# interrupted upload leaves only its own unpublished staging directory.
+publish_worker_patch() {
+  local digest="$1" launch="$2" stage=".incoming-$2"
+  umask 077
+  mkdir -p "$HOME/.cache/dsv41-1214/patches"
+  cd "$HOME/.cache/dsv41-1214/patches" || return 1
+  exec 7<.
+  flock 7
+  if [[ -d "$digest" ]]; then
+    # A concurrent writer won the race. The worker verifies it before use.
+    cat >/dev/null
+    return
+  fi
+  mkdir "$stage"
+  tar -xf - -C "$stage"
+  if [[ "$(patch_digest "$stage")" != "$digest" ]]; then
+    echo "Worker patch transfer failed its content check for $launch." >&2
+    return 1
+  fi
+  mv -T "$stage" "$digest"
+}
+
+stage_worker_patch() {
+  local script
+  if worker_ssh "test -d \"\$HOME/$WORKER_PATCH_DIR\""; then
+    log "Reusing worker patch tree (${patch_sha:0:12}), pending content check"
+    return
+  fi
+  script="$(declare -f patch_files patch_digest publish_worker_patch)
+publish_worker_patch $patch_sha $DSV41_LAUNCH_ID"
+  (cd "$PATCH_DIR" && patch_files | tar --null -T - -cf -) |
+    worker_ssh "bash -euo pipefail -c $(printf '%q' "$script")"
+}
+
+# Never read logs from a replacement container with the same name.
+launch_container() {
+  local where="$1" name="$2" state="$3" names
+  local cmd=(docker ps --no-trunc --filter "label=dsv41.recipe.launch=$DSV41_LAUNCH_ID" --format '{{.ID}} {{.Names}}')
+  if [[ "$state" == all ]]; then cmd+=(-a); fi
+  if [[ "$where" == worker ]]; then
+    names="$(worker_ssh "$(printf '%q ' "${cmd[@]}")")" || return 2
+  else
+    names="$("${cmd[@]}")" || return 2
+  fi
+  awk -v name="$name" '$2 == name {print $1; found=1} END {exit !found}' <<<"$names"
+}
+
+launch_logs() {
+  local id
+  id="$(launch_container "$1" "$2" all)" || return 1
+  if [[ "$1" == worker ]]; then
+    worker_ssh "docker logs $(printf '%q' "$id")"
+  else
+    docker logs "$id"
+  fi
 }
 
 # 0 = running, 1 = not running, 2 = unknown (ssh or docker failed).
 worker_state() {
-  local names
-  names="$(worker_ssh "docker ps --format '{{.Names}}'" 2>/dev/null)" || return 2
-  grep -qx -- "$CONTAINER_NAME" <<<"$names"
+  launch_container worker "$CONTAINER_NAME" running >/dev/null
 }
 
 save_worker_logs() {
   [[ -n "$WORKER_LOG" ]] && return 0
   mkdir -p "$RUN_STATE"
   WORKER_LOG="$RUN_STATE/worker-$(date +%Y%m%d-%H%M%S).log"
-  if worker_ssh "docker logs $(printf '%q' "$CONTAINER_NAME")" >"$WORKER_LOG" 2>&1; then
+  if launch_logs worker "$CONTAINER_NAME" >"$WORKER_LOG" 2>&1; then
     echo "Worker logs saved to $WORKER_LOG" >&2
   else
     echo "Could not read worker logs from $WORKER_HOST (partial output in $WORKER_LOG)" >&2
@@ -1137,98 +1276,122 @@ fail_worker_exited() {
   exit 1
 }
 
-# Save a local container's logs to .run-state/<label>-<ts>.log, then remove it.
-remove_local_with_logs() {
+save_local_logs() {
   local name="$1" label="$2" saved
-  docker ps -a --format '{{.Names}}' | grep -qx -- "$name" || return 0
   saved="$RUN_STATE/$label-$(date +%Y%m%d-%H%M%S).log"
-  mkdir -p "$RUN_STATE"
-  docker logs "$name" >"$saved" 2>&1 || true
-  echo "${label^} logs saved to $saved. Removing $name here." >&2
-  docker rm -f "$name" >/dev/null 2>&1 \
-    || echo "Could not remove $name here. Run ./stop.sh." >&2
+  if launch_logs local "$name" >"$saved" 2>&1; then
+    echo "${label^} logs saved to $saved." >&2
+  fi
 }
 
-# EXIT trap while the head is starting: keep both ranks' logs, then remove
-# both containers so a failed boot does not leave a 97.73 GiB rank loaded on
-# either node (a started head keeps waiting on the rendezvous otherwise).
-# The gateway, if it started, goes the same way.
+# Keep the original failure status. Only the checkout owning this launch
+# handles cleanup, including a failed SSH return after a successful start.
 HEAD_STARTED=0
 GATEWAY_STARTED=0
 cleanup_worker_on_failure() {
-  local rc=$?
+  local rc=$? scope=0
   trap - EXIT
-  if [[ "$rc" != 0 && "$WORKER_STARTED" == 1 ]]; then
-    echo "Head start failed (exit $rc). Removing $CONTAINER_NAME on $WORKER_HOST." >&2
-    save_worker_logs
-    worker_ssh "docker rm -f $(printf '%q' "$CONTAINER_NAME")" >/dev/null 2>&1 \
-      || echo "Could not remove $CONTAINER_NAME on $WORKER_HOST. Run ./stop.sh." >&2
-    if [[ "$HEAD_STARTED" == 1 ]]; then
-      remove_local_with_logs "$CONTAINER_NAME" head
+  if (( rc != 0 )); then
+    echo "Launch failed (exit $rc). Draining this launch with ./stop.sh." >&2
+    if [[ "$WORKER_STARTED" == 1 ]]; then
+      scope=auto
+      save_worker_logs || true
     fi
-    if [[ "$GATEWAY_STARTED" == 1 ]]; then
-      remove_local_with_logs "$GATEWAY_CONTAINER_NAME" gateway
-    fi
+    if [[ "$HEAD_STARTED" == 1 ]]; then save_local_logs "$CONTAINER_NAME" head || true; fi
+    if [[ "$GATEWAY_STARTED" == 1 ]]; then save_local_logs "$GATEWAY_CONTAINER_NAME" gateway || true; fi
+    DSV41_LAUNCH_ID="$DSV41_LAUNCH_ID" ORCHESTRATE="$scope" WORKER_HOST="$WORKER_HOST" \
+      CONTAINER_NAME="$CONTAINER_NAME" GATEWAY_CONTAINER_NAME="$GATEWAY_CONTAINER_NAME" \
+      SERVED_NAME="$SERVED_NAME" "$SCRIPT_DIR/stop.sh" --failed-launch \
+      || echo "Graceful cleanup incomplete. Check both nodes and retry ./stop.sh." >&2
   fi
   close_ssh_mux
   exit "$rc"
 }
 
+begin_launch() {
+  local scope=0
+  if [[ "$ROLE" == head && "$ORCHESTRATE" == auto && "$NNODES" -gt 1 ]]; then scope=auto; fi
+  # Read as plain lines, never source state as shell code.
+  printf '%s\n' "$DSV41_LAUNCH_ID" "$CONTAINER_NAME" "$GATEWAY_CONTAINER_NAME" \
+    "$SERVED_NAME" "$scope" "$WORKER_HOST" >"$RUN_STATE/launch_config.tmp"
+  mv -T "$RUN_STATE/launch_config.tmp" "$RUN_STATE/launch_config"
+  printf '%s\n' "$DSV41_LAUNCH_ID" >"$RUN_STATE/launch_id"
+  trap cleanup_worker_on_failure EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}
+
+# A failed SSH or Docker probe proves neither that the worker exited nor
+# that it is safe to allocate the other half of the model on the head.
+require_worker_running() {
+  local st=0
+  worker_state || st=$?
+  if [[ "$st" == 2 ]]; then
+    echo "Worker status unknown on $WORKER_HOST. Retrying." >&2
+    sleep 1
+    st=0
+    worker_state || st=$?
+  fi
+  if [[ "$st" == 1 ]]; then
+    fail_worker_exited
+  elif [[ "$st" != 0 ]]; then
+    echo "Could not verify the worker on $WORKER_HOST for this launch." >&2
+    exit 1
+  fi
+}
+
 # Start the head in parallel once the worker container is confirmed running (overlapping both ranks'
 # ~17 s Python/vLLM imports before TCP rendezvous). Set WAIT_WORKER_MARK=1 to restore serial wait.
 wait_worker_launch() {
-  local i st logs
-  st=0
-  worker_state || st=$?
-  if [[ "$st" == 1 ]]; then
-    fail_worker_exited
-  fi
+  local i logs
+  require_worker_running
   if [[ "${WAIT_WORKER_MARK:-0}" != "1" ]]; then
     log "Worker container running on $WORKER_HOST (connecting to $HEAD_IP:$MASTER_PORT in parallel). Starting head."
     return 0
   fi
   for i in $(seq 1 60); do
-    st=0
-    worker_state || st=$?
-    if [[ "$st" == 1 ]]; then
-      fail_worker_exited
-    fi
-    logs="$(worker_ssh "docker logs $(printf '%q' "$CONTAINER_NAME") 2>&1" 2>/dev/null || true)"
+    require_worker_running
+    logs="$(launch_logs worker "$CONTAINER_NAME" 2>&1 || true)"
     if grep -qF -- "$WORKER_LAUNCH_MARK" <<<"$logs"; then
       log "Worker is connecting to $HEAD_IP:$MASTER_PORT. Starting head."
       return 0
     fi
     sleep 2
   done
-  log "No '$WORKER_LAUNCH_MARK' in the worker log after 120s. Starting head anyway."
+  require_worker_running
+  log "No '$WORKER_LAUNCH_MARK' in the worker log after 120s. Worker is running. Starting head."
 }
 
 # Wait for 127.0.0.1:$1/health and /v1/models (listing SERVED_NAME) while container $2 runs: $3 s timeout (0.25 s polls).
 wait_ready() {
-  local port="$1" name="$2" polls="$3" i body st max_ticks
+  local port="$1" name="$2" polls="$3" i body max_ticks
   max_ticks=$((polls * 4))
   log "Waiting for http://127.0.0.1:${port}/health and /v1/models"
   for i in $(seq 1 "$max_ticks"); do
-    if curl -sf "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
-      body="$(curl -sf "http://127.0.0.1:${port}/v1/models" || true)"
+    if curl -sf --max-time 5 "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
+      body="$(curl -sf --max-time 5 "http://127.0.0.1:${port}/v1/models" || true)"
       if [[ -n "$body" && "$body" == *"$SERVED_NAME"* ]]; then
+        if ! launch_container local "$name" running >/dev/null; then
+          echo "Could not verify $name is running for this launch." >&2
+          exit 1
+        fi
+        if [[ "$WORKER_STARTED" == 1 ]] && ! worker_state; then
+          echo "Could not verify the worker on $WORKER_HOST for this launch." >&2
+          exit 1
+        fi
         log "Ready -> http://127.0.0.1:${port}/v1  (context=$MAX_MODEL_LEN)"
         printf '%s\n' "$body"
         echo
         return 0
       fi
     fi
-    if (( i % 4 == 0 )) && ! docker ps --format '{{.Names}}' | grep -qx "$name"; then
+    if (( i % 4 == 0 )) && ! launch_container local "$name" running >/dev/null; then
       echo "Container exited early: $name. Logs:" >&2
-      docker logs "$name" 2>&1 | tail -120 >&2
+      launch_logs local "$name" 2>&1 | tail -120 >&2 || true
       exit 1
     fi
     if [[ "$WORKER_STARTED" == 1 ]] && (( i % 48 == 0 )); then
-      st=0
-      worker_state || st=$?
-      if [[ "$st" == 1 ]]; then
-        fail_worker_exited
-      fi
+      require_worker_running
     fi
     sleep 0.25
     if (( i % 240 == 0 )); then
@@ -1236,7 +1399,7 @@ wait_ready() {
     fi
   done
   echo "Timed out waiting for API. Recent logs:" >&2
-  docker logs "$name" 2>&1 | tail -120 >&2
+  launch_logs local "$name" 2>&1 | tail -120 >&2 || true
   exit 1
 }
 
@@ -1251,14 +1414,11 @@ start_gateway_bg() {
   for name in "${GATEWAY_ENVS[@]}"; do
     env_args+=(-e "$name=${!name}")
   done
-  if docker ps -a --format '{{.Names}}' | grep -qx "$GATEWAY_CONTAINER_NAME"; then
-    log "Removing existing container $GATEWAY_CONTAINER_NAME"
-    docker rm -f "$GATEWAY_CONTAINER_NAME" >/dev/null
-  fi
   GATEWAY_STARTED=1
   log "Starting $GATEWAY_CONTAINER_NAME in parallel: the DeepSeek API on port $PORT in front of $DSV41_GATEWAY_UPSTREAM"
   docker run -d \
     --name "$GATEWAY_CONTAINER_NAME" \
+    --label "dsv41.recipe.launch=$DSV41_LAUNCH_ID" \
     --restart on-failure:3 \
     --network host \
     --memory "$GATEWAY_MEMORY" \
@@ -1274,6 +1434,7 @@ start_gateway_bg() {
     --host 0.0.0.0 \
     --port "$PORT" \
     --tokenizer "$SNAPSHOT_IN_CONTAINER/tokenizer.json" \
+    --vision-no-pad "$DSV41_VISION_NO_PAD" \
     --served-model-name "$SERVED_NAME"
 }
 
@@ -1291,14 +1452,14 @@ audit_engagement() {
   local ts name logs=() envs=(ENFORCE_EAGER="$ENFORCE_EAGER" API_GATEWAY="$API_GATEWAY")
   ts="$(date +%Y%m%d-%H%M%S)"
   mkdir -p "$RUN_STATE"
-  docker logs "$CONTAINER_NAME" >"$RUN_STATE/audit-head-$ts.log" 2>&1 || true
+  launch_logs local "$CONTAINER_NAME" >"$RUN_STATE/audit-head-$ts.log" 2>&1 || true
   logs+=("head=$RUN_STATE/audit-head-$ts.log")
   if [[ "$WORKER_STARTED" == 1 ]]; then
-    worker_ssh "docker logs $(printf '%q' "$CONTAINER_NAME")" >"$RUN_STATE/audit-worker-$ts.log" 2>&1 || true
+    launch_logs worker "$CONTAINER_NAME" >"$RUN_STATE/audit-worker-$ts.log" 2>&1 || true
     logs+=("worker=$RUN_STATE/audit-worker-$ts.log")
   fi
   if [[ "$API_GATEWAY" == 1 ]]; then
-    docker logs "$GATEWAY_CONTAINER_NAME" >"$RUN_STATE/audit-gateway-$ts.log" 2>&1 || true
+    launch_logs local "$GATEWAY_CONTAINER_NAME" >"$RUN_STATE/audit-gateway-$ts.log" 2>&1 || true
     logs+=("gateway=$RUN_STATE/audit-gateway-$ts.log")
   fi
   for name in "${FORWARD_ENVS[@]%%=*}"; do
@@ -1325,6 +1486,11 @@ warmup() {
 }
 
 if [[ "${PREFLIGHT_ONLY:-0}" == "1" ]]; then
+  if [[ "${ROLE:-}" == worker ]]; then
+    # Check both nodes before staging any worker files.
+    refuse_foreign_serve
+    check_container_names
+  fi
   ensure_image
   ensure_weights
   exit 0
@@ -1333,9 +1499,29 @@ fi
 ROLE="$(detect_role)"
 log "role=$ROLE host=$(host_short)"
 
+# The SSH worker inherits the launch ID but never writes state under /tmp.
+# Serialize launches from one checkout to avoid overwriting a live ID.
+remote_worker=0
+if [[ "$ROLE" == worker && "${SKIP_LOCAL_PREFLIGHT:-0}" == 1 && -n "${DSV41_LAUNCH_ID:-}" ]]; then
+  remote_worker=1
+  if [[ ! "${DSV41_PATCH_SHA:-}" =~ ^[a-f0-9]{64}$ || -L "$PATCH_DIR" ]] ||
+     [[ "$(patch_digest "$PATCH_DIR")" != "$DSV41_PATCH_SHA" ]]; then
+    echo "Worker patch tree failed content verification. Existing files left intact." >&2
+    exit 1
+  fi
+else
+  mkdir -p "$RUN_STATE"
+  exec 8>"$RUN_STATE/launch.lock"
+  flock -n 8 || { echo "Another launch is in progress." >&2; exit 1; }
+  DSV41_LAUNCH_ID="$(< /proc/sys/kernel/random/uuid)"
+  if [[ "$ROLE" == head && (! -f "$PATCH_DIR/launch_drain.py" || ! -f "$PATCH_DIR/sitecustomize.py") ]]; then
+    echo "DSV41_PATCH_DIR must include launch_drain.py and sitecustomize.py." >&2
+    exit 1
+  fi
+fi
 if [[ "$ORCHESTRATE" == "auto" && "$ROLE" == "head" ]]; then
   refuse_foreign_serve
-  remove_orphan_gateway
+  check_container_names
   refuse_busy_port
   HEAD_PREFLIGHT_DONE=0
   if [[ "$NNODES" -gt 1 ]]; then
@@ -1347,15 +1533,20 @@ if [[ "$ORCHESTRATE" == "auto" && "$ROLE" == "head" ]]; then
     fi
     # run.sh knobs the worker needs, plus FORWARD_ENVS. %q keeps quotes and JSON intact.
     worker_config=(
-      IMAGE CONTAINER_NAME PORT MASTER_PORT HEAD_IP IFACE HCA
+      IMAGE CONTAINER_NAME PORT MASTER_PORT HEAD_IP IFACE HCA DSV41_LAUNCH_ID
       MAX_MODEL_LEN MAX_NUM_SEQS UTIL KV_CACHE_MEMORY KV_CACHE_DTYPE BLOCK_SIZE TP NNODES
       SERVED_NAME SKIP_DOWNLOAD SPEC SPEC_CONFIG NUM_SPECULATIVE_TOKENS ENFORCE_EAGER
       COMPILATION_CONFIG MAX_NUM_BATCHED_TOKENS FORCE_UNSAFE_CTX FORCE_UNSAFE_ENGRAM
       FORCE_UNSAFE_QUANT LOAD_FORMAT QUANTIZATION SNAPSHOT_SHA HF_CACHE MODEL EXTRA_ARGS
       MM_PROCESSOR_CACHE_GB PREFIX_CACHE_RETENTION_INTERVAL API_GATEWAY VLLM_PORT DROP_HOST_CACHES
-      DSV41_SHORT_PROMPT_GRAPH_SIZE DSV41_GRAPH_CONCURRENCY SKIP_MM_PROFILING WORKER_CPUSET
+      DSV41_SHORT_PROMPT_GRAPH_SIZE SKIP_MM_PROFILING WORKER_CPUSET ASYNC_SCHEDULING
     )
-    worker_env="ROLE=worker ORCHESTRATE=0 DSV41_PATCH_DIR=\$HOME/$WORKER_PATCH_DIR"
+    # Keep the script in memory and stream the same bytes for preflight and
+    # launch. No shared executable on the worker can be replaced mid-boot.
+    worker_script="$(<"$0")"
+    patch_sha="$(patch_digest "$PATCH_DIR")"
+    WORKER_PATCH_DIR=".cache/dsv41-1214/patches/$patch_sha"
+    worker_env="ROLE=worker ORCHESTRATE=0 DSV41_PATCH_DIR=\$HOME/$WORKER_PATCH_DIR DSV41_PATCH_SHA=$patch_sha"
     for name in "${worker_config[@]}" "${FORWARD_ENVS[@]%%=*}"; do
       worker_env+=" $name=$(printf '%q' "${!name:-}")"
     done
@@ -1367,57 +1558,62 @@ if [[ "$ORCHESTRATE" == "auto" && "$ROLE" == "head" ]]; then
     ensure_weights
     ensure_gateway
     HEAD_PREFLIGHT_DONE=1
-    local_run_sha="$(sha256sum "$0" | awk '{print $1}')"
-    patch_sha="$(local_patch_sha)"
-    remote_probe="$(worker_ssh "img=0; docker image inspect $(printf '%q' "$IMAGE") >/dev/null 2>&1 && img=1; r=\$(sha256sum /tmp/dsv41-exl3-run.sh 2>/dev/null | awk '{print \$1}'); p=\$(cat ~/$WORKER_PATCH_DIR/.patch_sha 2>/dev/null || true); printf '%s %s %s\n' \"\$img\" \"\${r:-none}\" \"\${p:-none}\"" 2>/dev/null || echo "0 none none")"
-    read -r remote_has_img remote_run_sha remote_patch_sha <<<"$remote_probe"
+    remote_has_img="$(worker_ssh "if docker image inspect $(printf '%q' "$IMAGE") >/dev/null 2>&1; then echo 1; else echo 0; fi")"
     if [[ "${AUTO_BUILD_IMAGE:-1}" == "1" && "$remote_has_img" != "1" ]]; then
       log "Syncing $IMAGE to $WORKER_HOST (first run only)"
       docker save "$IMAGE" | worker_ssh docker load
     fi
-    if [[ "$remote_run_sha" != "$local_run_sha" ]]; then
-      scp "${SSH_MUX_OPTS[@]}" -q "$0" "${WORKER_HOST}:/tmp/dsv41-exl3-run.sh"
-    fi
     log "Preflight $WORKER_HOST"
-    if ! worker_ssh "$worker_env PREFLIGHT_ONLY=1 bash /tmp/dsv41-exl3-run.sh"; then
+    if ! worker_ssh "$worker_env PREFLIGHT_ONLY=1 bash -s" <<<"$worker_script"; then
       close_ssh_mux
       echo "Preflight failed on $WORKER_HOST. No container was started." >&2
       exit 1
     fi
     mkdir -p "$RUN_STATE"
     printf '%s\n' "$WORKER_HOST" >"$RUN_STATE/worker_host"
-    if [[ "$remote_patch_sha" != "$patch_sha" || "$patch_sha" == "none" ]]; then
-      worker_ssh "rm -rf ~/$WORKER_PATCH_DIR && mkdir -p ~/.cache"
-      scp "${SSH_MUX_OPTS[@]}" -q -r "$PATCH_DIR" "${WORKER_HOST}:$WORKER_PATCH_DIR"
-      worker_ssh "printf '%s\n' $(printf '%q' "$patch_sha") > ~/$WORKER_PATCH_DIR/.patch_sha"
-    else
-      log "Worker patches unchanged (sha=${patch_sha:0:12}); skipping scp"
+    stage_worker_patch
+    if [[ "$(patch_digest "$PATCH_DIR")" != "$patch_sha" ]]; then
+      echo "Head patch tree changed during staging. Retry with a stable checkout." >&2
+      exit 1
     fi
-    trap cleanup_worker_on_failure EXIT
-    trap 'trap - EXIT; close_ssh_mux; echo "Interrupted. Containers keep loading; ./stop.sh stops both ranks." >&2; exit 130' INT
+    begin_launch
     WORKER_STARTED=1
     log "Starting worker on $WORKER_HOST first"
-    worker_ssh "$worker_env SKIP_LOCAL_PREFLIGHT=1 bash /tmp/dsv41-exl3-run.sh"
+    worker_ssh "$worker_env SKIP_LOCAL_PREFLIGHT=1 bash -s" <<<"$worker_script"
     wait_worker_launch
+  else
+    begin_launch
   fi
   HEAD_STARTED=1
   SKIP_LOCAL_PREFLIGHT="$HEAD_PREFLIGHT_DONE" start_local 0
   start_gateway_bg
   wait_ready "$VLLM_API_PORT" "$CONTAINER_NAME" 3600
   start_gateway
-  trap - EXIT INT
+  trap - INT TERM
+  trap close_ssh_mux EXIT
   audit_engagement
   close_ssh_mux
+  trap - EXIT
   warmup
   log "Stop with: ./stop.sh"
 elif [[ "$ROLE" == "worker" ]]; then
+  refuse_foreign_serve
+  check_container_names
+  if [[ "$remote_worker" == 0 ]]; then begin_launch; fi
   start_local 1
+  trap - EXIT INT TERM
   log "Worker rank 1 is up. Head should start next."
 else
+  refuse_foreign_serve
+  check_container_names
+  refuse_busy_port
+  begin_launch
+  HEAD_STARTED=1
   start_local 0
   start_gateway_bg
   wait_ready "$VLLM_API_PORT" "$CONTAINER_NAME" 3600
   start_gateway
+  trap - EXIT INT TERM
   audit_engagement
   warmup
   log "Stop with: ./stop.sh"

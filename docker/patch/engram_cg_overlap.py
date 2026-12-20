@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 """In-CUDA-graph Engram AIO overlap controller for DeepSeek-V4.1-1214.
 
-Adapted from sfxnz/Qwen4-35B-A3B-FP8-vLLM-1x-DGX-Spark (kernels/ple_aio_offload.py, MIT).
+Adapted from sfxnz/Qwen4-35B-A3B-FP8-vLLM-DGX-Spark
+(kernels/ple_aio_offload.py, 2243eea5069657af8cadf374a39fd8982c4da78d, MIT).
 DeepSeek-V4.1 has 2 Engram tables (Layer 1 and Layer 14) indexed by the same input tokens.
 
 How it engages (DSV41_ENGRAM_CG_OVERLAP=1, needs DSV41_ENGRAM_NATIVE_STAGE=1):
@@ -11,6 +12,8 @@ How it engages (DSV41_ENGRAM_CG_OVERLAP=1, needs DSV41_ENGRAM_NATIVE_STAGE=1):
   * After the native stage's hash and DtoH sync, stage() starts one background
     thread per table. Each thread runs the verified engram_native.c gather into
     the mapped rows and publishes the flag with a release store.
+    DSV41_ENGRAM_DECODE_DIRECT=1 reuses one Linux AIO queue per table, with
+    full buffered retries before publishing any slot on direct I/O failure.
   * The captured FULL CUDA graph runs engram_wait_copy_kernel inside each
     Engram.embed(), so the GPU waits on the flag with ld.acquire.sys and copies
     the mapped rows into staged_rows at Layer 1 and Layer 14. The host gather
@@ -537,6 +540,13 @@ class CgController:
             slot.ids_buf[:n].copy_(host[:n, slot.layer, :])
 
     def _gather_slot(self, slot: CgSlot, n: int) -> None:
+        # begin_step() joins the previous workers. The native synchronous
+        # path and CG path never submit to the same table queue concurrently.
+        if getattr(self.nat, "decode_direct", False) and self.nat._direct_gather(
+            slot.index, int(slot.ids_buf.data_ptr()), slot.heads_valid, int(n),
+            slot.data_host, int(slot.sw.data_ptr()), int(slot.ss.data_ptr()), slot.stats,
+        ):
+            return
         rc = self.nat.lib.eng_gather_bf16(
             slot.w_fd,
             slot.w_off,
@@ -670,6 +680,8 @@ class CgController:
                     self._gather_slot(slot, n)
                 self._check_slots(stager, n)
                 self.data_verified = True
+                if getattr(self.nat, "decode_direct", False):
+                    print(f"dsv41: engram decode direct CG self-check bit-exact (n={n})", flush=True)
                 for slot in self.slots:
                     slot.set_flag(1)
                     slot.pending = True

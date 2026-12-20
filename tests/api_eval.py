@@ -94,6 +94,10 @@ def parse_sse(text: str) -> list[tuple[str | None, str]]:
 def call(c, path: str, body: dict, *, timeout: float | None = None, drop_ok: bool = False) -> dict:
     """POST {model, **body}. HTTP errors are returned, not raised: a 4xx is a
     finding for the item. drop_ok closes a 2xx response unread."""
+    # A caller can supply an audited transport for the existing flow and stream checks.
+    request = getattr(c, "api_request", None)
+    if request is not None:
+        return request(path, body, timeout=timeout, drop_ok=drop_ok)
     req = urllib.request.Request(
         c.url + path, data=json.dumps({"model": c.model, **body}).encode(),
         headers={"Content-Type": "application/json"}, method="POST")

@@ -211,6 +211,10 @@ def _p_model_loop_release():
 
 _patch("model_loop_release", _p_model_loop_release)
 
+# A wide speculative step may roll back past a complete ring of raw rows.
+# Select the compressor layout before the scheduler computes KV page sizes.
+_patch("compression_ring", lambda: __import__("compression_ring").install(_VLLM, _rewrite), required=True)
+
 
 # vLLM PR #60996 packed KV group sizing (docker/patch/kv_packed_groups.py): one layer-pattern repeat
 # per KV-cache group, 50 groups on 46,080-byte blocks instead of 18 on 138,240 (3.875 GiB at
@@ -661,6 +665,8 @@ def _p_attn_out_defer():
     return detail
 
 
+_on_import("vllm.models.deepseek_v4_1.common.rope", "rope_runtime",
+           lambda: __import__("rope_runtime").install(), required=True)
 _on_import("vllm.models.deepseek_v4_1.attention", "attn_out_defer", _p_attn_out_defer)
 
 
@@ -768,6 +774,9 @@ _on_import("vllm.models.deepseek_v4_1.attention", "extra_page_bump", _p_extra_pa
 # Vision-on: keep hf_config.vision_max_n_token and vision_n_layers so VL
 # weights load. SM120 dual-cache prefill only instantiates SWA topk=128.
 # SWA index width stays window=128. Decode still uses window=128.
+_vision_no_pad = os.environ.get("DSV41_VISION_NO_PAD", "0") == "1"
+
+
 def _p_v41_config_vision():
     from sm120_page import (
         clamp_index_topk,
@@ -780,6 +789,10 @@ def _p_v41_config_vision():
 
     def _v41_cfg_init_vision(self, *args, **kwargs):
         _v41_cfg_init(self, *args, **kwargs)
+        if _vision_no_pad and getattr(self, "vision_n_layers", 0):
+            # Keep atomic image scheduling. The legacy runner must include
+            # the first embedded position even when the image starts at zero.
+            self.mm_prefix_span_leading_pad_modulus = 1
         lm_only = language_model_only_from_env(sys.argv, os.environ)
         self.vision_max_n_token = text_only_max_image_tokens(
             getattr(self, "vision_max_n_token", 0), lm_only
@@ -797,7 +810,12 @@ def _p_v41_config_vision():
     DeepseekV41Config.__init__ = _v41_cfg_init_vision
 
 
-_on_import("vllm.transformers_utils.configs.deepseek_v41", "v41_config_vision", _p_v41_config_vision)
+_on_import("vllm.transformers_utils.configs.deepseek_v41", "v41_config_vision", _p_v41_config_vision,
+           required=_vision_no_pad)
+
+if _vision_no_pad:
+    _on_import("vllm.models.deepseek_v4_1.common.mm_preprocess", "vision_1214",
+               lambda: __import__("vision_1214").install(), required=True)
 
 # Image-width rewrites only matter with vision on.
 _lm_only = "--language-model-only" in sys.argv or os.environ.get("LANGUAGE_MODEL_ONLY", "0") == "1"
@@ -1628,7 +1646,7 @@ def _p_engine_core_prewarm():
             "vllm.v1.core.sched.scheduler",
             "vllm.v1.core.sched.async_scheduler",
             "vllm.v1.structured_output",
-            "vllm.models.deepseek_v4_1.nvidia.model",
+            *(() if os.environ.get("DSV41_HEAD_INPROC") == "1" else ("vllm.models.deepseek_v4_1.nvidia.model",)),
         ):
             try:
                 importlib.import_module(mod)
@@ -1895,6 +1913,8 @@ def _p_startup_fast_load_model():
 
 
 def _p_startup_fast_load_exl3():
+    import uma_pool_pacing
+    uma_pool_pacing.install()
     import startup_fast_load
 
     state = startup_fast_load.install_exl3_fast_load()
@@ -1953,6 +1973,7 @@ def _p_uma_post_capture_trim():
 
 
 _on_import("vllm.v1.executor.multiproc_executor", "uma_headless_inproc", _p_uma_headless_inproc)
+_on_import("vllm.v1.executor.multiproc_executor", "head_inproc", lambda: __import__("head_inproc").install(), required=True)
 _on_import("vllm.v1.worker.gpu_worker", "uma_post_capture_trim", _p_uma_post_capture_trim)
 
 
@@ -2036,6 +2057,13 @@ def _p_dspark_fast_draft_wkv():
 
 
 _on_import("vllm.v1.worker.gpu.spec_decode.dspark.speculator", "dspark_fast_draft_topk", _p_dspark_fast_draft_topk)
+_on_import("vllm.v1.worker.gpu.spec_decode.dspark.speculator", "dspark_alias", lambda: __import__("dspark_alias").install(), required=True)
+def _p_uma_draft_pacing():
+    import uma_pool_pacing
+    return uma_pool_pacing.install_draft()
+
+
+_on_import("vllm.models.deepseek_v4_1.nvidia.dspark", "uma_draft_pacing", _p_uma_draft_pacing)
 _on_import("vllm.models.deepseek_v4_1.nvidia.dspark", "dspark_fast_draft_wkv", _p_dspark_fast_draft_wkv)
 
 
@@ -2181,6 +2209,24 @@ def _p_dspark_block2_worker():
 
 _on_import("vllm.v1.core.sched.scheduler", "dspark_block2_sched", _p_dspark_block2_sched)
 _on_import("vllm.v1.worker.gpu.model_runner", "dspark_block2_worker", _p_dspark_block2_worker)
+
+
+def _p_priority_graphs():
+    if os.environ.get("DSV41_PRIORITY_GRAPHS") != "1":
+        raise _PatchSkip("DSV41_PRIORITY_GRAPHS is not 1")
+    import priority_graphs
+
+    return priority_graphs.install()
+
+
+_on_import("vllm.v1.worker.gpu.model_runner", "priority_graphs", _p_priority_graphs, required=True)
+
+
+if os.environ.get("DSV41_STARTUP_TP_GUARD") == "1":
+    _on_import(
+        "vllm.v1.worker.gpu.model_runner", "startup_tp_guard",
+        lambda: __import__("startup_tp_guard").install(),
+    )
 
 
 # Startup timing probes for the EngineCore post-init window (EngineCore.__init__
