@@ -162,6 +162,33 @@ class ProtocolTests(unittest.TestCase):
         for ratio in (None, "None", "0", "nan", "inf", "4.15", "-1"):
             self.assertIsNone(r.full_window_plan({(87381, ratio, "2076347")}, 500000, 4))
 
+    def test_optional_planner_fields_and_drift(self):
+        # At fixed 384 MiB and 65,536 tokens, a 2,048-token sync
+        # scheduler and its two-batch async counterpart charge differently.
+        def info(per, tokens):
+            fields = ""
+            if per is not None:
+                fields += f'kv_cache_max_concurrency="{8738 / per}",'
+            if tokens is not None:
+                fields += f'kv_cache_size_tokens="{tokens}",'
+            return page().replace('block_size="64"', fields + 'block_size="64"')
+
+        def quote(*rows):
+            plans = set()
+            for row in rows:
+                self.assertEqual(r.metrics(row, plans=plans)["pool_pages"], 8738)
+            return r.full_window_plan(plans, 65536, 4)
+
+        sync = info(4068, 140770)
+        asynchronous = info(5444, 105189)
+        self.assertEqual(quote(sync)["pages_each"], 4068)
+        self.assertEqual(quote(asynchronous)["pages_each"], 5444)
+        self.assertIsNone(quote(sync, asynchronous, sync))
+        for incomplete in (page(), info(None, 140770), info(4068, None), info(4068, "None"),
+                           info(4068, 105189), info(5444, 140770)):
+            self.assertIsNone(quote(incomplete))
+            self.assertIsNone(quote(sync, incomplete))
+
     def test_metric_series_and_null_page(self):
         m = r.metrics(page(preemptions=3, finished=5, kv=1))
         self.assertEqual((m["preemptions"], m["finished"], m["waiting"]), (3, 7, 0))
