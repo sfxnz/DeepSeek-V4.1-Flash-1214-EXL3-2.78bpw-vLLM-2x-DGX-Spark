@@ -7,9 +7,22 @@ image `ghcr.io/miaai-lab/deepseek-v4.1-flash-exl3-2x-dgx-sparks:coop-e1`
 Built with **no GPU** and the live serve untouched; host MemAvailable never
 dropped below ~12 GiB (floor: abort below 10 GiB).
 
-All `file:line` citations below refer to Mia's kit at
-`/home/sfxnz/projects/experiments/mia-exl3-ref` (MIT) unless prefixed
-`ours:` (this repo).
+This is a historical build record. The current 1214 serve image uses
+`vllm-exl3` for its cooperative kernels.
+
+Unless prefixed `ours:`, file and line references use
+[MiaAI-Lab's EXL3 kit](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-EXL3-2x-DGX-Sparks/tree/6f7d1590ad49a2b8995188e45d7b9db31e677452)
+at `6f7d1590ad49a2b8995188e45d7b9db31e677452`. The copied build script,
+runtime, profile generator, tests and native sources in this directory come
+from [extensions/cooperative_moe](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-EXL3-2x-DGX-Sparks/tree/6f7d1590ad49a2b8995188e45d7b9db31e677452/extensions/cooperative_moe).
+MiaAI-Lab's contributions are covered by [AGPL-3.0](LICENSE.MiaAI-Lab).
+The kit's separate MIT grant covers only identified earlier contributions.
+
+Turboderp's [ExLlamaV3](https://github.com/turboderp-org/exllamav3) portions
+retain their [MIT notice](native/LICENSE.exllamav3). The kit credits
+`58d4d7322a1b3bd70aae8412487b21cc5e205cf4` for the original kernel and
+`02aef45cd681b960a00afcd0749a4ab99e6c1bfe` for the build headers.
+See [NOTICE](../../NOTICE) for the source and license details.
 
 ---
 
@@ -34,7 +47,7 @@ Inputs (her `extensions/cooperative_moe/build.sh`):
   compiled out via `GOAL50_COOP_NATIVE_ONLY` (exl3_moe_coop.cuh:6-8) →
   **no torch headers needed, standalone C ABI**.
 - Upstream tree: exllamav3 @ `02aef45cd681b960a00afcd0749a4ab99e6c1bfe`
-  (archive_upstream.sh:4), `exllamavav3/exllamav3_ext` subtree only.
+  (archive_upstream.sh:4), `exllamav3/exllamav3_ext` subtree only.
 - `runtime.py` - copied verbatim into the output dir (build.sh:28).
 
 Compile command (build.sh:33-38), reproduced exactly in our build:
@@ -221,8 +234,8 @@ verified).
 
 1. **Vendor sources** (byte-for-byte from her kit): ours:`docker/cooperative/`
    - `build.sh`, `runtime.py`, `prepare_profile.py` (reference; superseded
-   by `make_coop_overlay.py`), her CPU tests, `native/` (cu + cuh + MIT
-   license notice).
+   by `make_coop_overlay.py`), the four test scripts and `native/` with
+   the retained ExLlamaV3 MIT notice. See `LICENSE.MiaAI-Lab` for the kit.
 2. **Vendor upstream headers** - ours:`docker/cooperative/fetch-upstream.sh`:
    codeload tarball of exllamav3 @ `02aef45c…` (her archive_upstream.sh pin;
    codeload serves arbitrary SHAs, no git needed), normalized to

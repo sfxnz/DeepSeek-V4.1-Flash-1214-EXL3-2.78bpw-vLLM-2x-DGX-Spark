@@ -17,8 +17,10 @@ analyze splits the window into decode steps at the target-model graph launch
 (the CUDA graph with the most all-reduces), then reports per step: wall, device
 busy (union over streams) and idle, where the idle sits (previous/next kernel
 and the host call that launched the next kernel), per-category ms and launches,
-every GEMM/GEMV/MoE/lm_head kernel with its shape, bytes and GB/s (model shapes
-from MODEL below, TP=2), NCCL calls with bytes, and the small-kernel glue chains.
+every GEMM/GEMV/MoE/lm_head kernel with estimated weight traffic where known
+(model shapes from MODEL below, TP=2), NCCL calls and small-kernel glue chains.
+Cooperative P2B timing is measured. Its bytes depend on routing, per-expert
+precision and sharing within each group, which the kernel name cannot supply.
 """
 from __future__ import annotations
 
@@ -84,11 +86,13 @@ def extract(path: str, min_host_us: float = 20.0) -> dict:
 
 # ---------------------------------------------------------------- classify ---
 
+P2B_DATAFLOW = re.compile(r"p2b_coop_(dfw?)_kernel(_rmix)?")
+
 CATEGORIES = [
     ("nccl_allreduce", r"ncclDevKernel_AllReduce"),
     ("nccl_allgather", r"ncclDevKernel_AllGather"),
     ("nccl_other", r"ncclDevKernel|ncclKernel"),
-    ("p2b_moe", r"p2b_moe"),
+    ("p2b_moe", r"p2b_moe|" + P2B_DATAFLOW.pattern),
     ("exl3_moe", r"exl3_moe|exl3_gemm|exl3_"),
     ("dense_b12x", r"dense_blockscaled_gemm_sm120_b12x"),
     ("woa_einsum", r"sm120_fp8_fp4_gemm_1d1d_impl<0u, \d+u, 4096u"),  # template M = verify rows
@@ -156,10 +160,10 @@ def idle_gaps(intervals: list[tuple[float, float, int]], lo: float, hi: float, m
 MB = 1e6
 H = MODEL["hidden"]
 VOCAB_RANK = MODEL["vocab"] // MODEL["tp"]
-# EXL3 gate+up+down per rank at a uniform 2.0 bpw (Sept K=2 basis). The 1017 pack is mixed K, layer
-# bpw (2*K_gu + K_d)/3 from quantization_config.expert_bits, mean 2.70: on it these bytes and the
-# p2b GB/s derived from them are low by 2.70/2.0 = 1.35x on average, and per layer by layer bpw / 2.0.
+# Nominal gate+up+down per rank for the original 2.0 bpw kernel only. Mixed
+# layers carry (2*K_gu + K_d)/3 bpw and 1214 varies these by routed expert.
 EXPERT_BYTES = 3 * H * (MODEL["moe_inter"] // MODEL["tp"]) * 2 / 8
+P2B_NO_BYTES = "P2B bandwidth omitted. Routed bit widths and expert reuse require a routing trace."
 
 
 def _fp8(n: int, k: int) -> float:
@@ -215,7 +219,14 @@ def label_roles(seq: list[tuple], where: str) -> dict[int, str]:
             seen_woa = True
             continue
         if cat == "p2b_moe":
-            roles[idx] = "routed_moe_p2b"
+            df = P2B_DATAFLOW.search(name)
+            if df:
+                roles[idx] = f"routed_moe_p2b_{df[1]}{df[2] or ''}"
+            elif re.search(r"p2b_moe_batched_kernel<\s*2\s*,\s*\d+(?:\s*,\s*[01])?\s*>", name):
+                # Only K=2 with independent row/expert tiles (SORT=0 or 1).
+                roles[idx] = "routed_moe_p2b"
+            else:
+                roles[idx] = "routed_moe_p2b_other"
             continue
         if cat == "exl3_moe":
             roles[idx] = "routed_moe_exl3"
@@ -452,6 +463,9 @@ def analyze(d: dict, label: str = "") -> dict:
             elif r == "routed_moe_p2b" and m_t:
                 wb = m_t * MODEL["topk"] * EXPERT_BYTES  # p2b streams every (row, expert) pair
                 row["pairs"] = m_t * MODEL["topk"]
+                row["bandwidth_note"] = "K=2 P2B bandwidth estimates assume one expert read per pair."
+            elif r.startswith("routed_moe_p2b_"):
+                row["bandwidth_note"] = P2B_NO_BYTES
             if wb:
                 row["weight_MB"] = round(wb / MB, 2)
                 row["GBps_at_median"] = round(wb / (statistics.median(durs) * 1e-6) / 1e9, 1)
@@ -516,6 +530,7 @@ def render(res: dict) -> str:
             L.append(f"{r['role']:<28}{r['calls_per_step']:>7.1f}{r['us']['median']:>9.1f}{r['us']['p10']:>8.1f}{r['us']['p90']:>8.1f}"
                      f"{r['ms_per_step']:>9.3f}{r.get('weight_MB', ''):>9}{r.get('GBps_at_median', ''):>8}{r.get('pct_of_peak', ''):>7}"
                      f"{r.get('roofline_us', ''):>9}{r.get('recoverable_ms_per_step', ''):>9}")
+        L.extend(sorted({r["bandwidth_note"] for r in g["gemm_roles"] if "bandwidth_note" in r}))
         L.append("")
         L.append(f"{'NCCL op':<16}{'where':<8}{'grid':<12}{'n/step':>7}{'us med':>9}{'p10':>8}{'p90':>8}{'mean':>8}{'ms/step':>9}")
         for r in g["nccl"]:

@@ -60,6 +60,23 @@ class HelperTests(unittest.TestCase):
                          "deepgemm_fp8fp4_other")
         self.assertEqual(dt.classify(ADD), "torch_eltwise")
 
+    def test_cooperative_and_mixed_k_are_p2b_without_legacy_byte_model(self) -> None:
+        names = {
+            "p2b_coop_df_kernel<2, 1>": "df",
+            "p2b_coop_dfw_kernel<23, 1>": "dfw",
+            "void p2b_coop_df_kernel_rmix<1>(const half *)": "df_rmix",
+            "void p2b_coop_dfw_kernel_rmix<1>(const half *)": "dfw_rmix",
+            "p2b_moe_batched_kernel<2, 1, 2>": "other",  # Cooperative rows
+            "p2b_moe_batched_kernel<23, 1, 0>": "other",  # Mixed gate/down K
+            "p2b_moe_batched_kernel": "other",  # Missing template arguments
+        }
+        for name, suffix in names.items():
+            with self.subTest(name=name):
+                category = dt.classify(name)
+                self.assertEqual(category, "p2b_moe")
+                roles = dt.label_roles([(0, category, (), 540, name)], "target")
+                self.assertEqual(roles[0], f"routed_moe_p2b_{suffix}")
+
     def test_label_roles_target_layer_with_engram(self) -> None:
         ks = layer(engram=True) + layer()
         seq = [(i, dt.classify(n), g, d, n) for i, (n, g, d) in enumerate(ks)]
@@ -129,6 +146,37 @@ def _trace(steps: int = 3) -> dict:
 
 
 class AnalyzeTests(unittest.TestCase):
+    def test_mixed_k_timings_are_separate_from_uniform_weight_estimates(self) -> None:
+        # Each graph contains a legacy launch and the two 1214 dataflow widths.
+        # Include wo_a so a verify width is available to the legacy byte model.
+        names = {0: "cudaGraphLaunch", 1: AR, 2: WOA, 3: P2B,
+                 4: "p2b_coop_df_kernel_rmix<1>", 5: "p2b_coop_dfw_kernel_rmix<1>"}
+        rt, dev = [], []
+        for graph in range(3):
+            t = graph * 2000
+            rt.append((t, 50, 0, graph, 7))
+            for name, duration in ((1, 20), (1, 20), (2, 80), (3, 540), (4, 250), (5, 410)):
+                dev.append((t, duration, name, (1, 1, 1), (), 7, graph, 5, 1, 0, None, None, 0))
+                t += duration
+        res = dt.analyze({"names": names, "rt": rt, "dev": dev})
+        group = res["groups"]["5"]
+        buckets = {r["category"]: r for r in group["categories"]}
+        self.assertEqual(buckets["p2b_moe"]["launches_per_step"], 3)
+        self.assertAlmostEqual(buckets["p2b_moe"]["ms_per_step"], 1.2)
+        self.assertEqual(group["glue_total"]["kernel_ms_per_step"], 0)
+        roles = {r["role"]: r for r in group["gemm_roles"]}
+        self.assertEqual(roles["routed_moe_p2b"]["pairs"], 24)
+        self.assertEqual(roles["routed_moe_p2b"]["calls_per_step"], 1)
+        for width, ms in (("df", 0.25), ("dfw", 0.41)):
+            row = roles[f"routed_moe_p2b_{width}_rmix"]
+            self.assertEqual(row["calls_per_step"], 1)
+            self.assertEqual(row["ms_per_step"], ms)
+            self.assertEqual(row["bandwidth_note"], dt.P2B_NO_BYTES)
+            for key in ("pairs", "weight_MB", "GBps_at_median", "pct_of_peak",
+                        "roofline_us", "recoverable_ms_per_step"):
+                self.assertNotIn(key, row)
+        self.assertEqual(dt.render(res).count(dt.P2B_NO_BYTES), 1)
+
     @unittest.skipUnless(HAVE_IJSON, "ijson not installed")
     def test_extract_and_analyze_synthetic_trace(self) -> None:
         with tempfile.TemporaryDirectory() as d:

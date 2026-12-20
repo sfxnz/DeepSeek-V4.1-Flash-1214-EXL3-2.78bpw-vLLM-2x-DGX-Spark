@@ -1,4 +1,4 @@
-"""kernel_study/dense_gemm/bench_dense_gemm.py: shape table and promote gate (CPU)."""
+"""Shipped small-M projection geometry and offline A/B eligibility (CPU)."""
 
 from __future__ import annotations
 
@@ -17,13 +17,14 @@ def _load(rel: str, name: str):
     return mod
 
 
-BENCH = _load("kernel_study/dense_gemm/bench_dense_gemm.py", "bench_dense_gemm")
+BENCH = _load("tools/dense_gemm_gate.py", "dense_gemm_gate")
 PATCH = _load("docker/patch/dense_mxfp8_deepgemm.py", "dense_mxfp8_deepgemm_b")
 
 
 def _row(shape, backend, us, rel=0.02, M=None):
     m = M if M is not None else (3 if shape == "main_proj" else 4)
-    return {"shape": shape, "M": m, "backend": backend, "us_e2e": us, "rel_fro": rel}
+    return {"shape": shape, "M": m, "backend": backend, "us_e2e": us, "rel_fro": rel,
+            "calls_per_step": 42.8 if shape.startswith("shared_") else 45.8}
 
 
 class BenchTests(unittest.TestCase):
@@ -70,6 +71,17 @@ class BenchTests(unittest.TestCase):
     def test_gate_ignores_failed_rows(self) -> None:
         rows = [_row("qkv_a", "b12x", 46.5), {"shape": "qkv_a", "M": 4, "backend": "dg", "error": "x"}]
         self.assertEqual(BENCH.summarize(rows)["DSV41_DENSE_DG_SHAPES"], "")
+        self.assertEqual(BENCH.summarize(rows)["DSV41_DENSE_DG_SMALLM"], "0")
+
+    def test_matched_width_error_and_speed_gate(self) -> None:
+        rows = [_row("qkv_a", "b12x", 46.5, M=6), _row("qkv_a", "dg", 40, M=6)]
+        self.assertEqual(BENCH.summarize(rows)[PATCH.ENV_FLAG], "0")
+        self.assertEqual(BENCH.summarize(rows, target_m=6)[PATCH.ENV_SHAPES], "5120x1792")
+        for bad in ({"us_e2e": 43}, {"rel_fro": float("nan")}, {"rel_fro": PATCH.SELFTEST_TOL}):
+            pair = [rows[0], {**rows[1], **bad}]
+            self.assertEqual(BENCH.summarize(pair, target_m=6)[PATCH.ENV_FLAG], "0")
+        with self.assertRaises(ValueError):
+            BENCH.summarize(rows, target_m=PATCH.MAX_M + 1)
 
 
 if __name__ == "__main__":

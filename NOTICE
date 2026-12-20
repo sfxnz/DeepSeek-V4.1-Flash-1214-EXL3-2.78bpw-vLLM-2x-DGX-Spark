@@ -1,83 +1,193 @@
-NOTICE: Third-Party Software, Weights, and Attribution
+Third-party software, model weights and attribution
 
-This repository (MIT License; see LICENSE) packages scripts, patches, and
-evaluation harnesses for serving DeepSeek-V4.1-Flash-1214 EXL3 on 2x NVIDIA
-DGX Spark (GB10, sm_121). It builds upon and adapts the following pinned
-third-party components and upstream contributions:
+The MIT license in LICENSE covers the original recipe contributions.
+Upstream code, patches, fixtures, weights and container components retain
+their respective terms. The paths below are relative to this repository.
 
-1. DeepSeek-V4.1-Flash-1214 (source model weights and encoding reference)
-   - Source: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214
-   - Pinned revision: 8108c1f477ea07125394e8be834696f6f9b13cfe
-   - License: MIT License (Copyright (c) DeepSeek)
+1. Model and API
 
-2. DeepSeek-V4.1-Flash-1214-EXL3 (quantized 2.780 bpw per-expert mixed-K pack)
-   - Source: https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3
-   - Pinned revision: 72eafca558ce82ae241ee81e9937a64e843ce26c (main)
-   - License: MIT License
+DeepSeek, DeepSeek-V4.1-Flash-1214, source weights and encoding reference
+https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214
+8108c1f477ea07125394e8be834696f6f9b13cfe, MIT
 
-3. vLLM base container and upstream vLLM backports
-   - Base image: vllm/vllm-openai:deepseekv41-flash-0909
-     (sha256:d84a123255b822fc22508635218000187221794f59c0694c33b0650d1e377d58,
-     vLLM v0.1.dev20904+g179dd0fa9)
-   - Upstream repo: https://github.com/vllm-project/vllm
-   - Adapted backports: PR #60996 (packed KV cache groups and batched SWA
-     metadata), v0.32rc1 ragged indexer decode guard, CED decoder replay
-     (#58132 / #59532 / #59894), PR #74276 (commit 3c1f1a8afc, DeepSeek-V4.1-Flash
-     1214 opt-in variant notes and encoding alignment), and fused_inv_rope_fp8_quant.py
-     math adapted in docker/patch/prefill_mxfp8_cudnn.py and mla_prefill_fused_f8.
-   - Tool-parser backports in docker/patch/parser_toolcalls.py (2026-12-19):
-     PR #75792 (base 1d65a268ae975eaa583ec3c38eeb482ffff75247, head
-     5ca00bf9cf53239bb95a3568bef2c8badf017df7), slot-aware argument conversion
-     for parallel calls with identical raw arguments; PR #73873 / issue #73872
-     (base 324d14dd3d6292bfeffeb6e955b38fc1a4cc5389, head
-     5cce60f84f11e296cc4c435eddca97a7338c63e7), genuine-token orphan DSML guard
-     with retryable HTTP 503. Both are Apache-2.0.
-   - License: Apache License 2.0 (vLLM) + NVIDIA CUDA EULA (container CUDA
-     runtime components).
+sfxnz, DeepSeek-V4.1-Flash-1214-EXL3, mixed-K 2.780 bpw expert pack
+https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3
+72eafca558ce82ae241ee81e9937a64e843ce26c, MIT
 
-4. vllm-exl3 (vLLM EXL3 quantization plugin and p2b CUDA MoE kernels)
-   - Source: https://github.com/vcruz305/vllm-exl3
-   - Pinned commit: d3cfd394920360d69f820d2dc96f8292a9e10283
-   - License: GNU Affero General Public License v3.0 only (AGPL-3.0-only).
-   - Note: Patches applied to vllm-exl3 during container build live under
-     docker/patch/widen_p2b_*.py in this repository; AGPL-3.0 source
-     disclosure obligations apply when serving patched vllm-exl3 over a
-     network.
+DeepSeek, deepseek-recipe 0.2.0, API front end for gateway/dsv41_gateway.py
+https://github.com/deepseek-ai/deepseek-recipe
+93b0fd229cc9ffa6b1a8c63d42b0bf741bbec170, MIT
+deepseek_recipe-0.2.0-cp310-abi3-manylinux_2_28_aarch64.whl
+SHA-256 7c31fa6ed6ff8319670fa6efdf682e724f4e78f76218f6d08dfc4c0d6f47a071
 
-5. ExLlamaV3 (trellis quantization, exl3_moe kernels, and headers)
-   - Source: https://github.com/turboderp-org/exllamav3
-   - Pinned commits: 5be886578ec80324c2c715269387be2058724b6e (serve image),
-     813d9d3f13 (v1.7.4 quant174 image), 958ec933 (v1.5.1 quant151 image)
-   - License: MIT License (Copyright (c) 2025 Turboderp)
+2. vLLM base image, interfaces and backports
 
-6. deepseek-recipe (DeepSeek API front-end library for gateway/dsv41_gateway.py)
-   - Source: https://github.com/deepseek-ai/deepseek-recipe (PyPI wheel
-     deepseek_recipe-0.2.0-cp310-abi3-manylinux_2_28_aarch64.whl,
-     sha256:7c31fa6ed6ff8319670fa6efdf682e724f4e78f76218f6d08dfc4c0d6f47a071)
-   - License: MIT License
+Copyright contributors to the vLLM project
+https://github.com/vllm-project/vllm
+Apache-2.0, see LICENSES/Apache-2.0.txt. CUDA runtime components are
+subject to the NVIDIA CUDA EULA. The pinned image reports vLLM
+0.1.dev20904+g179dd0fa9.
+vllm/vllm-openai:deepseekv41-flash-0909@sha256:d84a123255b822fc22508635218000187221794f59c0694c33b0650d1e377d58
 
-7. FlashInfer (cuDNN MXFP8 GEMM backend and SM120 sparse MLA headers)
-   - Source: https://github.com/flashinfer-ai/flashinfer
-   - Pinned version: v0.6.18 (commit 39c024e2b5a17679ce442c7a31fd10e13e07df2b)
-   - Usage: mm_mxfp8 cuDNN backend dispatch (prefill_mxfp8_cudnn.py) and
-     sparse_mla_sm120/prefill_kernel.cuh derived in
-     docker/patch/mla_prefill_fused_f8.{cuh,cu,py}.
-   - License: Apache License 2.0 (FlashInfer) and BSD-3-Clause (NVIDIA
-     CUTLASS/SM120 headers).
+The following docker/patch adapters and their test fixtures reference the
+pinned image's implementation and interfaces.
 
-8. Vendored evaluation datasets (see tests/quality/README.md)
-   - GSM8K (OpenAI): MIT License
-   - MMLU (Dan Hendrycks et al.): MIT License
-   - Project Gutenberg excerpts: Public Domain
+- head_inproc.py implements the MultiprocExecutor / WorkerProc READY and
+  EOF protocol in vllm/v1/executor/multiproc_executor.py. Its local wakeup
+  adapter follows the MessageQueue and SpinCondition shared-memory protocol
+  in vllm/distributed/device_communicators/shm_broadcast.py.
+- priority_graphs.py filters the target and DSpark FULL graph descriptors
+  at GPUModelRunner.capture_model and preserves vLLM's dispatch fallback.
+  dspark_alias.py uses load_dspark_model's shared embedding and LM head.
+- compression_ring.py adapts the ratio-2 state allocation and fused kernel
+  from vllm/models/deepseek_v4_1/compressor.py and
+  vllm/models/deepseek_v4_1/common/ops/fused_compress_quant_cache.py in
+  the pinned 179dd0fa9 image. It retains even predecessor rows across
+  speculative rollbacks and sizes the ring for Block-2 and SAM tails.
+- prefill_mxfp8_cudnn.py and mla_prefill_fused_f8 adapt inverse-RoPE and
+  quantization math from fused_inv_rope_fp8_quant.py.
 
-9. Community inspirations and algorithmic references
-   - Snowflake ArcticInference (https://github.com/snowflakedb/ArcticInference,
-     commit aca5d9a8a62474035c15d114d40a01abc8c94b51, Apache License 2.0):
-     inspiration for Suffix Automaton speculative draft extension
-     (docker/patch/sam_draft_ext.py).
-   - Blumer, A., Blumer, J., Haussler, D., Ehrenfeucht, A., Chen, M. T., and
-     Seiferas, J. (1985): online linear-time Suffix Automaton construction
-     algorithm (Theoretical Computer Science 40, pp. 31-55).
-   - MiaAI-Lab (https://github.com/MiaAI-Lab): post-load shard page-cache drop
-     hygiene and prefix-cache retention interval observations on GB10 UMA.
-   - Tech2Wild / Kai: disk-backed Engram safetensors read pattern.
+Additional upstream vLLM changes, all Apache-2.0
+
+- Packed KV groups and batched sliding-window metadata, aabbccddwasd,
+  PR #60996. kv_packed_groups.py includes the allocator accounting change.
+  swa_meta_batched.py ports the metadata change.
+  7cfa7a775ff73cf52a69885d255ca1fa40fbc579
+  8e17826dc98af2f667e9be5f38f48ca05c96ff15
+  e11bad7be5d67bcf4b3f6612e7ade4c2a304ed7d
+- Ragged indexer guard, vLLM 0.32.0rc1.dev190
+  3f1bcfd82bb2e93fcd364fc7a5491718453a77e2
+- decoder_replay.py adapts CED decoder-side bounded sliding-window replay
+  to the 0909 image. The exact replay window, DSpark tap handling and
+  optional layer-wise trimming are local changes.
+  ivanium, PR #58132, 4b2e1cfa7b8094f1a9547aee41c39e05d2ce5c97
+  Juntian777, PR #59532, eb2901b7356dd6782b7418ac071d3cf56ce018f7
+  gcanlin, PR #59894, ad73a4740dd780c5620099261738a30b979b262c
+- Checkpoint variant guidance, esmeetu, PR #74276
+  3c1f1a8afc11d9c6029734740b7a623ad78208dd
+  The 1214 encoding reference comes from the DeepSeek model above.
+- parser_toolcalls.py ports slot-aware argument conversion for parallel
+  calls with identical arguments, Ritish017, PR #75792
+  base 1d65a268ae975eaa583ec3c38eeb482ffff75247
+  head 5ca00bf9cf53239bb95a3568bef2c8badf017df7
+  It also adapts the orphan DSML token guard with retryable HTTP 503,
+  RedHeartSecretMan, PR #73873, issue #73872
+  base 324d14dd3d6292bfeffeb6e955b38fc1a4cc5389
+  head 5cce60f84f11e296cc4c435eddca97a7338c63e7
+
+3. EXL3 plugin, kernels and quantization
+
+Victor Cruz, vllm-exl3 0.4.2
+https://github.com/vcruz305/vllm-exl3
+d3cfd394920360d69f820d2dc96f8292a9e10283, AGPL-3.0-only
+The serve build patches the plugin's p2b MoE kernels using
+docker/patch/widen_p2b_*.py. Preserve the plugin's LICENSE,
+LICENSE.APACHE-2.0, NOTICE and THIRD_PARTY_NOTICES.md with redistribution.
+When serving the modified software over a network, offer remote users its
+Corresponding Source under section 13 of the AGPL.
+
+Turboderp, ExLlamaV3, trellis quantization, MoE kernels and headers
+https://github.com/turboderp-org/exllamav3
+MIT, Copyright (c) 2025 Turboderp, see docker/cooperative/native/LICENSE.exllamav3
+5be886578ec80324c2c715269387be2058724b6e, serve
+813d9d3f13379770e260b9178a465fcb75ddf6fc, v1.7.4 quant174
+958ec933361b24eb8426ec7222e5b0062a679dcd, v1.5.1 quant151
+
+FlashInfer team, FlashInfer v0.6.18
+https://github.com/flashinfer-ai/flashinfer
+69ff11fc4954396d98326656dc85debd2223f637, Apache-2.0
+flashinfer_python-0.6.18-py3-none-any.whl
+SHA-256 d5d26edb48f8def0bf28b2c94415aef7f0754e2cd9e3cb3d6e7081262d068aad
+prefill_mxfp8_cudnn.py calls mm_mxfp8 with the cuDNN backend. The fused
+MLA extension adapts the sparse_mla_sm120/prefill_kernel.cuh epilogue.
+The NVIDIA BSD-3-Clause notice is retained in
+docker/patch/mla_prefill_fused_f8.cuh.
+
+4. Recipe sources and historical experiments
+
+Tech2Wild / Tony and Kai, disk-backed Engram
+https://github.com/tonyd2wild/DeepSeek-V4.1-Flash-TP2-and-TP4-DGX-Sparks
+ca662ac35193c69ace9cee37f13a94abf2eff0fc, MIT
+Copyright (c) 2026 Tech2wild, see docker/patch/attic/LICENSE.Tech2wild
+docker/patch/attic/engram_helper.py and upstream_apply_engram_patch.py
+are copies of patch/engram_helper.py and patch/apply_engram_patch.py.
+The active Engram implementation draws on their safetensors row reads
+and pre-staging technique.
+
+MiaAI-Lab, DeepSeek-v4.1-Flash EXL3 kit
+https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-EXL3-2x-DGX-Sparks
+6f7d1590ad49a2b8995188e45d7b9db31e677452, AGPL-3.0
+The kit's patch_memory_log.py and patch_sm120_block64.py informed shard
+page-cache release, allocator trimming and indexer workspace sizing.
+mrexodia's PR #21 informed the prefix-cache retention interval.
+
+The historical coop-e1 experiment includes copies from the same kit's
+extensions/cooperative_moe in docker/cooperative. These include build.sh,
+prepare_profile.py, runtime.py, four test scripts and the native sources.
+See docker/cooperative/LICENSE.MiaAI-Lab and docker/cooperative/BUILD.md.
+The current 1214 serve image uses the separate vllm-exl3 plugin above.
+The kit credits the following MIT ExLlamaV3 revisions, with the notice
+retained in docker/cooperative/native/LICENSE.exllamav3.
+58d4d7322a1b3bd70aae8412487b21cc5e205cf4, original cooperative kernel
+02aef45cd681b960a00afcd0749a4ab99e6c1bfe, build headers
+
+sfxnz, earlier DeepSeek EXL3 recipe, NCCL eager twin and prefill kernels
+https://github.com/sfxnz/DeepSeek-V4.1-Flash-1017-EXL3-2.7bpw-vLLM-2x-DGX-Spark
+98341aa40deb8fc67e7b9179d4e0f7977f9e91bd, MIT for original recipe code
+
+sfxnz, Qwen4 Spark recipe, MIT, Copyright (c) 2026 sfxnz
+https://github.com/sfxnz/Qwen4-35B-A3B-FP8-vLLM-DGX-Spark
+2243eea5069657af8cadf374a39fd8982c4da78d, public kernels/ple_aio_offload.py
+The public revision implements asynchronous I/O. The CUDA graph extensions
+come from separate development sources, pinned here by file content.
+- engram_cg_overlap.py adapts kernels/ple_aio_offload.py at development
+  revision 26073c8e2065f25e4d179f61a9e8bc5051c0111e
+  SHA-256 b8118ed6755fee585844aeb35cbb632dc0904365e96d65864372d16373177ff4
+- engram_cg_wait.cu adapts the wait-and-copy kernel in
+  kernels/mxfp8_fusion_sm121.cu
+  SHA-256 02a9ca05d584185a1bf303c83c43004c1b68ae45398cc276749f062f9878fc4d
+
+5. Evaluation data
+
+See tests/quality/README.md for sampling, source books and MIT notices.
+
+OpenAI, GSM8K test split
+https://github.com/openai/grade-school-math
+3101c7d5072418e28b9008a6636bde82a006892c, MIT
+
+Dan Hendrycks et al., MMLU
+https://github.com/hendrycks/test
+4450500f923c49f1fb1dd3d99108a0bd9717b660, MIT
+https://people.eecs.berkeley.edu/~hendrycks/data.tar
+SHA-256 bec563ba4bac1d6aaf04141cd7d1605d7a5ca833e38f994051e818489592989b
+
+Project Gutenberg, public-domain prose excerpts, https://www.gutenberg.org/
+eBooks 1342, 84, 2701, 1661, 98, 74, 345, 3300, 2009 and 1232
+nll_passages.jsonl SHA-256 f42064cdaa778ff3e5ee71eaf85ded2a8417ed6437daf62cd1a8e93f764d9281
+
+6. Design references and external benchmarks
+
+Snowflake, ArcticInference, suffix drafting inspiration for sam_draft_ext.py
+https://github.com/snowflakedb/ArcticInference
+aca5d9a8a62474035c15d114d40a01abc8c94b51, Apache-2.0
+Blumer, A., Blumer, J., Haussler, D., Ehrenfeucht, A., Chen, M. T., and
+Seiferas, J. (1985), online suffix automaton construction, Theoretical
+Computer Science 40, pp. 31-55. https://doi.org/10.1016/0304-3975(85)90157-4
+
+bertholomus, TensorFold
+https://github.com/bertholomus/TensorFold
+fe6f9f7b373db76422ddfa121577238474c0a1b7, Apache-2.0
+The external comparison uses tools/dsv41/kit_bench.py
+SHA-256 83a4fbeb987032f906cf00d3f6c9dd2fad47dd675e75dd498c4c4188d63a6c0d.
+The benchmark is not bundled with this recipe.
+
+sudoingX, DGX Spark DeepSeek V4.1 v2.1 benchmark reference
+https://github.com/sudoingX/dgx-spark-deepseek-v41
+a66a7f291097df7f44828911c67dd4d8d3c4c5ae, Apache-2.0
+
+MiaAI-Lab, separate 1214 TensorFold benchmark reference
+https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
+f8a363081c04248f061b7432c17afa0036156c00, Apache-2.0
+
+These comparison projects are external and are not required to serve the
+EXL3 recipe.
