@@ -42,6 +42,8 @@ Use the same checkout on the head node to stop both ranks and the gateway. The s
 ./stop.sh
 ```
 
+The [GB10 measurements and 1214 checks](docs/GB10_1214.md) cover distinct clients through C16, measured hardware limits, image order, tools, retrieval and open quality issues.
+
 ## Historical performance on two DGX Sparks
 
 The e23-1214 receipts predate this branch. The two GPUs ran at 2,177 to 2,184 MHz with `KV_CACHE_MEMORY=6442450944`, `DSV41_LMHEAD_MXFP8=1` and `DSV41_VISION_RANK0_ONLY=0`. [The original logs](docs/BASELINE_1214.md) cover three runs per decode cell. The short prose test forced generation past EOS at token 80. Treat `prose_long` as the more representative 200-token workload.
