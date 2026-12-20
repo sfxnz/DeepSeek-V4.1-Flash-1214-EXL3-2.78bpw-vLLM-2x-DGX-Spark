@@ -114,12 +114,6 @@ The default 1214 launch uses the checkpoint's causal image layout. Each image oc
 
 ## Memory & KV Cache
 
-With `DSV41_DIRECT_LOADER=1`, the existing C++ scatter also copies the
-four-byte `mcg` and `mul1` flags when the destination has a trailing
-singleton. It checks the checkpoint dtype, size and shape, including the
-gate/up pair axis. Ineligible entries stay on the original loader path.
-This changes the loading path only. It adds no model options or parameters.
-
 The [small TP2 validation run](docs/TP2_DIAGNOSTICS.md) combines the experimental switches below and checks direct and gateway cancellation. Use `API_LOCAL_ONLY=1` to bind the HTTP listener to `127.0.0.1` in either topology.
 
 `DSV41_API_INPROC=1 ./run.sh` is an experimental way to reduce duplicate Python memory on the head. It runs EngineCore and rank zero in dedicated threads in vLLM's API process. The optional gateway remains separate. The default is off. Opting in sets `DSV41_HEAD_INPROC=1` and `DSV41_STARTUP_ZYGOTE=0` when unset. Explicit conflicts stop the launch.
@@ -145,6 +139,14 @@ The [KV capacity audit](docs/KV_CAPACITY_AUDIT.md) gives the planner inputs. Wit
 The [campaign history](docs/BASELINE_1214.md#campaign-variants) includes gateway, draft, vision and memory trade-offs. Several older C8 and C16 results were collected with four scheduler slots. Use `--distinct` and check observed running requests for full-concurrency comparisons.
 
 `PREFIX_CACHE_RETENTION_INTERVAL` has no effect on these planner counts. Optional NVMe offload is excluded from the resident capacity figures.
+
+### Expert flags at startup
+
+With `DSV41_DIRECT_LOADER=1`, the existing C++ scatter also copies the
+four-byte `mcg` and `mul1` flags when the destination has a trailing
+singleton. It checks the checkpoint dtype, size and shape, including the
+gate/up pair axis. Ineligible entries stay on the original loader path.
+This changes the loading path only. It adds no model options or parameters.
 
 ### Test optional DSpark expert residency
 
