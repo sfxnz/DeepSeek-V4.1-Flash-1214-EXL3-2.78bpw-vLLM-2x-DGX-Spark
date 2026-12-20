@@ -5,9 +5,10 @@ Serve DOWN, both GPUs exclusive. One process per rank per arm (NCCL reads
 NCCL_GRAPH_MIXING_SUPPORT at communicator init), arms alternated by
 tools/nccl_twin_check.sh:
 
-  keep       one PyNcclCommunicator for everything, mixing on (the serve today)
+  keep       one PyNcclCommunicator for everything, mixing on (control)
   twin       stock comm + eager twin behind nccl_eager_twin.GraphEagerRouter,
              NCCL_GRAPH_MIXING_SUPPORT=0 (the lever)
+  twin_serve twin_qos + 4-CTA graph communicator (e23 launch settings)
   twin_so0   twin + NCCL_GRAPH_STREAM_ORDERING=0 (diagnostic)
   keep_qos / twin_qos  keep / twin with docker/patch/pm_qos.py holding a 20 us
              /dev/cpu_dma_latency request (the graph-startup wake-up, iteration #7);
@@ -16,8 +17,10 @@ tools/nccl_twin_check.sh:
              the case NCCL does not support. Diagnostic only, never in the default
              arm list; a hang here is the reason the twin exists.
 
-Decode step (sizes from the model config, counts from the r3 c=1 profile, m=4/3 at
-c=1, --m 8 --md 6 for c=2):
+Synthetic step using the r3 collective pattern and e23 unpruned row counts.
+Default C1 --m 6 --md 5, C2 12/10, C4 24/20, C8 48/40, C16 96/80.
+The tiered schedule uses C4 16/12, C8 24/16 and C16 32/16. These are fixed
+widths and exclude extra chained draft passes and adaptive pruning.
   target graph  40 x [work A ; AR m ; work C ; work D ; AR m], engram AG at layers 1, 14
   eager         logits AG (m x vocab/TP) right after the target launch (graph outstanding)
   draft graph   embed AR md + 3 x [work ; AR md ; work ; AR md] + logits AG (md)
@@ -72,6 +75,7 @@ ARMS = {
     "mix0_single": {"NCCL_GRAPH_MIXING_SUPPORT": "0"},
     "keep_qos": {"DSV41_PM_QOS_US": "20"},
     "twin_qos": {"NCCL_GRAPH_MIXING_SUPPORT": "0", "DSV41_PM_QOS_US": "20"},
+    "twin_serve": {"NCCL_GRAPH_MIXING_SUPPORT": "0", "DSV41_PM_QOS_US": "20", "DSV41_NCCL_GRAPH_MAX_CTAS": "4"},
 }
 DEFAULT_ARMS = ("keep", "twin")
 BASE_ENV = {  # serve NCCL env (run.sh docker args + recipe KEEP set)
@@ -190,8 +194,16 @@ def run(args) -> int:
         new_comm = lambda: PyNcclCommunicator(group=dist.group.WORLD, device=dev)  # noqa: E731
         barrier = dist.barrier
     graph_comm = new_comm()
+    graph_ctas = 0
     if args.arm.startswith("twin"):
+        ver = graph_comm.nccl.ncclGetVersion()
+        nt.check_nccl_version(ver)
         twin = new_comm()
+        if args.arm == "twin_serve":
+            if args.selftest_1rank:
+                raise ValueError("The e23 graph communicator needs a two-rank process group")
+            graph_ctas = int(arm_env(args.arm)[nt.ENV_GRAPH_CTAS])
+            nt._reinit_comm_ctas(graph_comm, dist.group.WORLD, graph_ctas, ver)
         comm = nt.GraphEagerRouter(graph_comm, twin, nt.stream_is_capturing, "tp:check",
                                    nt.stream_positions(PyNcclCommunicator), lambda m: print(m, flush=True))
     else:
@@ -346,6 +358,7 @@ def run(args) -> int:
         "rank": args.rank,
         "world": world,
         "pm_qos": qos_state,
+        "graph_max_ctas": graph_ctas,
         "host": socket.gethostname(),
         "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "nccl_version": graph_comm.nccl.ncclGetVersion(),
@@ -419,8 +432,8 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--master", required=True)
     r.add_argument("--arm", required=True, choices=sorted(ARMS))
     r.add_argument("--json")
-    r.add_argument("--m", type=int, default=4, help="target verify rows (4 at c=1, 8 at c=2)")
-    r.add_argument("--md", type=int, default=3, help="draft rows (3 at c=1, 6 at c=2)")
+    r.add_argument("--m", type=int, default=6, help="target verify rows (6 at C1 with k=5)")
+    r.add_argument("--md", type=int, default=5, help="draft rows (5 at C1 with k=5)")
     r.add_argument("--steps", type=int, default=300)
     r.add_argument("--warmup", type=int, default=30)
     r.add_argument("--check-every", type=int, default=10)

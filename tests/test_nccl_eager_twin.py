@@ -264,6 +264,7 @@ class RouterTests(unittest.TestCase):
         r.all_reduce("x")
         r.all_reduce("x")
         self.assertEqual(len(logs), 1)
+        self.assertTrue(logs[0].startswith("dsv41: nccl eager twin routing on tp:0"))
         self.assertIn("2 captured calls on the graph comm", logs[0])
 
 
@@ -379,6 +380,22 @@ class InstallTests(unittest.TestCase):
         self.assertNotIn(nt.MIXING_ENV, env)
         self.assertTrue(logs[0].startswith(nt.LOG_DISARMED[0]))
 
+    def test_optional_bind_stream_cannot_bypass_routing(self):
+        cc, mods = self._modules(FAKE_CC)
+
+        class WithBind(FakePyNccl):
+            def bind_stream(self, stream):
+                self._rec("bind_stream", stream)
+
+        mods["vllm.distributed.device_communicators.pynccl"].PyNcclCommunicator = WithBind
+        env, logs = {nt.ENV: "1"}, []
+        with mock.patch.dict(sys.modules, mods):
+            self.assertEqual(nt.install(env, logs.append, VALID), "armed")
+            tp = cc.CudaCommunicator("cpu", device="cuda:0", unique_name="tp:0")
+            with self.assertRaisesRegex(RuntimeError, "dsv41: nccl eager twin REFUSED: bind_stream"):
+                tp.pynccl_comm.bind_stream("cap")
+            self.assertEqual(tp.pynccl_comm._eager.calls, [])
+
     def test_new_pynccl_method_disarms(self):
         cc, mods = self._modules(FAKE_CC)
 
@@ -455,7 +472,7 @@ class WiringTests(unittest.TestCase):
         self.assertIn('_on_import("vllm.distributed.device_communicators.cuda_communicator", "nccl_eager_twin", _p_nccl_eager_twin)', site)
         self.assertIn("nccl_eager_twin.install()", site)
 
-    def test_default_off_in_run_sh(self):
+    def test_default_on_in_run_sh(self):
         run = (ROOT / "run.sh").read_text()
         self.assertIn('DSV41_NCCL_EAGER_TWIN="${DSV41_NCCL_EAGER_TWIN:-1}"', run)
         self.assertIn("  DSV41_NCCL_EAGER_TWIN=\n", run)

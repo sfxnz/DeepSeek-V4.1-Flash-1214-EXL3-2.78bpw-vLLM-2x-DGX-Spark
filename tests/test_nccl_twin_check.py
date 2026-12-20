@@ -82,6 +82,16 @@ class ArmTests(unittest.TestCase):
         for k in ("NCCL_NET", "NCCL_IB_DISABLE", "NCCL_NVLS_ENABLE", "NCCL_CUMEM_ENABLE"):
             self.assertIn(f'"{k}={tc.BASE_ENV[k]}"', sh, k)
 
+    def test_serve_twin_uses_e23_qos_and_graph_width(self) -> None:
+        env = yaml.load((ROOT / "recipe.yaml").read_text(), Loader=yaml.BaseLoader)["serve"]["env"]
+        expected = tc.arm_env("twin_qos")
+        expected["DSV41_NCCL_GRAPH_MAX_CTAS"] = env["DSV41_NCCL_GRAPH_MAX_CTAS"]
+        self.assertEqual(tc.arm_env("twin_serve"), expected)
+        self.assertEqual(expected["DSV41_PM_QOS_US"], env["DSV41_PM_QOS_US"])
+        k = int(env["NUM_SPECULATIVE_TOKENS"])
+        sh = (ROOT / "tools/nccl_twin_check.sh").read_text()
+        self.assertIn(f'ROWS="${{ROWS:---m {k + 1} --md {k}}}"', sh)
+
     def test_arms(self) -> None:
         self.assertEqual(tc.DEFAULT_ARMS, ("keep", "twin"))
         self.assertNotIn("NCCL_GRAPH_MIXING_SUPPORT", tc.arm_env("keep"))
@@ -105,7 +115,7 @@ class ArmTests(unittest.TestCase):
         self.assertIn('"$ROOT/docker/patch/pm_qos.py"', sh)
         # PM QoS arms need root and the device; every other arm runs as the caller
         self.assertIn("then who=(--device /dev/cpu_dma_latency); fi", sh)
-        # hard stop on a hang: SIGKILL 10 s after the timeout, tini forwards the TERM to python
+        # The synthetic hang deadline travels inside both rank containers.
         self.assertEqual(sh.count('timeout -k 10 "$TIMEOUT_S"'), 2)
         self.assertIn("local a=(--rm --init ", sh)
 

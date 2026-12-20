@@ -20,11 +20,22 @@ import nccl_decode_sweep as sw  # noqa: E402
 class DecodeSizeTests(unittest.TestCase):
     def test_sizes_follow_model_config(self) -> None:
         cfg = {(s["op"], s["rows"]): s["bytes"] for s in sw.decode_specs()}
-        self.assertEqual(cfg[("all_reduce", 4)], 4 * 5120 * 2)  # c=1 verify step
-        self.assertEqual(cfg[("all_reduce", 8)], 81920)  # c=2 verify step
-        self.assertEqual(cfg[("all_reduce", 3)], 30720)  # c=1 draft
+        self.assertEqual(cfg[("all_reduce", 4)], 4 * 5120 * 2)  # legacy k=3, c=1 verify step
+        self.assertEqual(cfg[("all_reduce", 8)], 81920)  # legacy k=3, c=2 verify step
+        self.assertEqual(cfg[("all_reduce", 3)], 30720)  # legacy k=3, c=1 draft
         self.assertEqual(cfg[("all_gather", 4)], 4 * 64640 * 2)  # logits per rank
         self.assertEqual(sorted({m for op, m in cfg if op == "all_reduce"}), [1, 3, 4, 6, 8])
+
+
+    def test_e23_uniform_and_tiered_collectives(self) -> None:
+        specs = sw.decode_specs(extra_rows=sw.E23_ROWS)
+        cfg = {(s["op"], s["rows"]): s["bytes"] for s in specs}
+        self.assertEqual(len(specs), len(cfg), "duplicate sweep cells")
+        for batch, tier_k in ((1, 5), (2, 5), (4, 3), (8, 2), (16, 1)):
+            for k in (tier_k, 5):
+                for rows in (batch * k, batch * (k + 1)):
+                    self.assertEqual(cfg["all_reduce", rows], rows * 5120 * 2)
+                    self.assertEqual(cfg["all_gather", rows], rows * 64640 * 2)
 
 
 class ArmTests(unittest.TestCase):
