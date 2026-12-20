@@ -1158,7 +1158,27 @@ def install_exl3_fast_load() -> str:
                 fused_err = repr(exc)
                 layer._exl3_ptrs = None
 
-        if (fused_ok and has_native and getattr(layer, "_exl3_is_rmix", False)
+        # The plugin can bypass apply_exl3_fused_moe altogether for a single
+        # layer. Its Python loop cannot implement the requested split arithmetic.
+        if getattr(layer, "_exl3_is_rmix", False) and "1" in (
+                os.environ.get("DSV41_MOE_RMIX_FIXED"), os.environ.get("DSV41_MOE_RMIX_FP16_DN")):
+            if not (fused_ok and has_exllamav3 and exl3_mod.fused_moe_enabled()
+                    and getattr(layer, "_exl3_ptrs", None) and getattr(layer, "_dsv41_temps_key", None)):
+                raise RuntimeError(f"requested mixed-K prefill requires fused EXL3 dispatch and lazy scratch: "
+                                   f"{fused_err or 'missing pointers, scratch or exl3_moe'}")
+
+        if (fused_ok and getattr(layer, "_exl3_is_rmix", False)
+                and os.environ.get("DSV41_RMIX_REQUIRED") == "1"
+                and (os.environ.get("VLLM_EXL3_MOE_KERNEL", "").strip().lower() == "exllamav3"
+                     or os.environ.get("DSV41_P2B_COOP", "2") != "2")):
+            try:
+                import moe_prefill_tc
+                import rmix_audit
+
+                rmix_audit.observe(moe_prefill_tc, layer, tc=True)
+            except Exception as exc:
+                print(f"dsv41: tc rmix audit DISABLED ({exc!r})", flush=True)
+        elif (fused_ok and has_native and getattr(layer, "_exl3_is_rmix", False)
                 and os.environ.get("DSV41_P2B_COOP") == "2"):
             try:
                 import rmix_audit

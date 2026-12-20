@@ -56,7 +56,7 @@ RUN apt-get update \
 # use (~1-2 min per rank).
 RUN TORCH_CUDA_ARCH_LIST=12.1a MAX_JOBS=4 python3 /opt/dsv41-patch/moe_prefill_tc.py \
       --prebuild /opt/dsv41-moe-prefill-tc --arch 121a \
- && python3 -c "import sys, torch; sys.path.insert(0, '/opt/dsv41-patch'); import moe_prefill_tc as m; tag = m.source_tag(); mod = m._load_prebuilt(tag); assert mod is not None and int(mod.ABI) == 1 and hasattr(mod, 'moe_prefill_tc') and hasattr(mod, 'moe_prefill_tc_fp8') and hasattr(mod, 'moe_prefill_tc_fp8_rmix'), tag; print('moe_prefill_tc prebuilt ok', tag)" \
+ && python3 -c "import sys, torch; sys.path.insert(0, '/opt/dsv41-patch'); import moe_prefill_tc as m; tag = m.source_tag(); mod = m._load_prebuilt(tag); assert mod is not None and int(mod.ABI) == 1 and hasattr(mod, 'moe_prefill_tc') and hasattr(mod, 'moe_prefill_tc_fp8') and hasattr(mod, 'moe_prefill_tc_fp8_rmix') and hasattr(mod, 'moe_prefill_tc_rmix_split') and hasattr(mod, 'moe_prefill_tc_rmix_stripes'), tag; print('moe_prefill_tc prebuilt ok', tag)" \
  && find /opt/dsv41-moe-prefill-tc -name '*.o' -delete
 
 # Prebuild dense_gemv, dspark_mxfp4_moe, engram_native (O_DIRECT + Linux AIO), direct_loader C++17,

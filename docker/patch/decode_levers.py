@@ -331,6 +331,8 @@ def _install_engram_cg_overlap(env) -> None:
 
 def _install_moe_prefill_tc(env) -> None:
     if (env.get("DSV41_MOE_PREFILL_TC", "0") or "0") != "1":
+        if env.get("DSV41_RMIX_REQUIRED") == "1":
+            raise RuntimeError("per-expert mixed-K requires DSV41_MOE_PREFILL_TC=1")
         return
     import moe_prefill_tc
 
@@ -406,5 +408,10 @@ def install(env=None) -> None:
     ):
         try:
             step(env)
-        except Exception as exc:  # noqa: BLE001 - one lever never blocks the others
+        except Exception as exc:  # noqa: BLE001 - optional levers can fail independently
+            if name == "moe-prefill-tc" and "1" in (
+                    env.get("DSV41_RMIX_REQUIRED"), env.get("DSV41_MOE_RMIX_FIXED"),
+                    env.get("DSV41_MOE_RMIX_FP16_DN")):
+                # The requested route arithmetic is part of the numerical contract.
+                raise
             print(f"dsv41: decode lever {name} FAILED, lever is OFF: {exc!r}", flush=True)

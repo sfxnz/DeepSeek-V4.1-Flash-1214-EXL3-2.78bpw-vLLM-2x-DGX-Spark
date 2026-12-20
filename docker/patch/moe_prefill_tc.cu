@@ -4,6 +4,7 @@
 #include <torch/extension.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/ops/sum.h>
 
 #include <mutex>
 #include <unordered_map>
@@ -78,14 +79,14 @@ void launch_gu(int device, cudaStream_t stream, const void* x, int hidden, int i
                "gu_kernel cooperative launch");
 }
 
-template <int KD, bool BF16_OUT>
+template <int KD, bool BF16_OUT, bool SLOT = false>
 void launch_dn(int device, cudaStream_t stream, int hidden, int inter, const Tables& tb, const int* tok,
-               const half* w, const int4* items, int* ctrl, const half* a2, void* out)
+               const half* w, const int4* items, int* ctrl, const half* a2, void* out, int first = 0, int columns = 0)
 {
-    auto kernel = dn_kernel<KD, BF16_OUT>;
+    auto kernel = dn_kernel<KD, BF16_OUT, SLOT>;
     const int smem = dn_smem_bytes(KD);
     const int grid = persistent_grid(kernel, smem, device);
-    kernel<<<grid, kThreads, smem, stream>>>(hidden, inter, tb, tok, w, items, ctrl, a2, out);
+    kernel<<<grid, kThreads, smem, stream>>>(hidden, inter, tb, tok, w, items, ctrl, a2, out, first, columns);
 }
 
 // Per-device L2-resident FP8 slab buffers for gu_kernel_fp8: 20 MiB x_rot + 16 KiB per-row scales.
@@ -132,16 +133,16 @@ void launch_gu_fp8(int device, cudaStream_t stream, const void* x, int hidden, i
                "gu_kernel_fp8 cooperative launch");
 }
 
-template <int KD, bool BF16_OUT>
+template <int KD, bool BF16_OUT, bool SLOT = false>
 void launch_dn_fp8(int device, cudaStream_t stream, int hidden, int inter, int slots, const Tables& tb,
                    const int* tok, const half* w, const int4* items, int* ctrl, const uint8_t* a2,
-                   const float* a2_scale, void* out)
+                   const float* a2_scale, void* out, int first = 0, int columns = 0)
 {
-    auto kernel = dn_kernel_fp8<KD, BF16_OUT>;
+    auto kernel = dn_kernel_fp8<KD, BF16_OUT, SLOT>;
     const int smem = dn_fp8_smem_bytes(KD, inter / kKb);
     TORCH_CHECK(smem <= 50176, "moe_prefill_tc: dn_kernel_fp8 smem (", smem, " B) exceeds 2-CTA/SM budget for inter=", inter);
     const int grid = persistent_grid(kernel, smem, device);
-    kernel<<<grid, kThreads, smem, stream>>>(hidden, inter, slots, tb, tok, w, items, ctrl, a2, a2_scale, out);
+    kernel<<<grid, kThreads, smem, stream>>>(hidden, inter, slots, tb, tok, w, items, ctrl, a2, a2_scale, out, first, columns);
 }
 
 template <typename T>
@@ -404,7 +405,7 @@ void moe_prefill_tc_fp8_rmix(
     int4* it1 = reinterpret_cast<int4*>(items1.data_ptr());
     int4* it2 = reinterpret_cast<int4*>(items2.data_ptr());
     int* cptr = ctrl.data_ptr<int>();
-    dsv41_tc_rmix::worklist_kernel_rmix<<<1, 1024, 0, stream>>>(
+    dsv41_tc_rmix::worklist_kernel_rmix<kMt2Fp8><<<1, 1024, 0, stream>>>(
         counts.data_ptr<int64_t>(), k_gu_arr.data_ptr<uint8_t>(), k_d_arr.data_ptr<uint8_t>(), n_exp,
         it1, it1 + (stride1 / 4), it1 + 2 * (stride1 / 4),
         it2, it2 + (stride2 / 4), it2 + 2 * (stride2 / 4), cptr);
@@ -447,6 +448,210 @@ void moe_prefill_tc_fp8_rmix(
     check_cuda(cudaPeekAtLastError(), "dn_fp8_rmix launch");
 }
 
+// Stable sorting puts invalid IDs at the end. No readback, mask allocation
+// or full-size memset. Each skipped route gets its own zero output row.
+namespace {
+__global__ void clear_skipped_slots(float4* __restrict__ out, int vectors, int slots,
+                                    const int* __restrict__ slot_sorted, const int64_t* dropped)
+{
+    const int n = static_cast<int>(*dropped);
+    for (int i = blockIdx.x; i < n; i += gridDim.x) {
+        const int dest = slot_sorted[slots - n + i];
+        float4* row = out + (size_t) dest * vectors;
+        for (int j = threadIdx.x; j < vectors; j += blockDim.x)
+            row[j] = make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+}
+
+// Reset only the three DN dispatch tickets. Sorted row spans, K buckets,
+// per-bucket counts and projected activations stay live across both halves.
+__global__ void restart_dn(int* ctrl)
+{
+    ctrl[4 * threadIdx.x + kCtrlTicket2] = 0;
+}
+}  // namespace
+
+// Split-index ABI. The Python caller derives counts, the row table and
+// the destination permutation from one stable device sort. As in the
+// original interface, all pointers, K tables and indices are trusted
+// model metadata. No token values or routes are transferred to the host.
+void moe_prefill_tc_rmix_stripes(
+    at::Tensor x, at::Tensor out, at::Tensor token_sorted, at::Tensor slot_sorted,
+    at::Tensor weight_sorted, at::Tensor counts, at::Tensor gate_t, at::Tensor gate_suh, at::Tensor gate_svh,
+    at::Tensor up_t, at::Tensor up_suh, at::Tensor up_svh, at::Tensor down_t,
+    at::Tensor down_suh, at::Tensor down_svh, at::Tensor k_gu_arr, at::Tensor k_d_arr,
+    at::Tensor a2, at::Tensor a2_scale, at::Tensor items1, at::Tensor items2, at::Tensor ctrl,
+    double limit, int64_t fp8_mode, bool fixed, at::Tensor reduced)
+{
+    const at::cuda::OptionalCUDAGuard guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    for (const at::Tensor* t : {&x, &out, &token_sorted, &slot_sorted, &weight_sorted, &counts,
+                                &gate_t, &gate_suh, &gate_svh, &up_t, &up_suh, &up_svh,
+                                &down_t, &down_suh, &down_svh, &k_gu_arr, &k_d_arr,
+                                &a2, &a2_scale, &items1, &items2, &ctrl}) {
+        TC_CHECK_CUDA(*t);
+        TORCH_CHECK(t->device() == x.device(), "mixed-K operand device mismatch");
+    }
+    TORCH_CHECK(fp8_mode == 1 || fp8_mode == 2, "expected FP8 GU and FP8 or FP16 DN");
+    TORCH_CHECK(x.dim() == 2 && x.size(0) > 0 &&
+                (x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16), "invalid mixed-K input");
+    TORCH_CHECK(counts.dim() == 1 && counts.size(0) >= 2 && counts.size(0) <= 1025 &&
+                counts.scalar_type() == at::kLong, "expected int64 counts[n_exp+1]");
+    const int n_exp = static_cast<int>(counts.size(0)) - 1;
+    const int64_t n = token_sorted.numel();
+    TORCH_CHECK(n > 0 && n < (int64_t(1) << 31) && n % x.size(0) == 0, "invalid mixed-K route count");
+    const int slots = static_cast<int>(n);
+    TORCH_CHECK(token_sorted.scalar_type() == at::kInt && slot_sorted.scalar_type() == at::kInt &&
+                slot_sorted.numel() == n && weight_sorted.scalar_type() == at::kHalf &&
+                weight_sorted.numel() == n, "mixed-K row, slot or weight table mismatch");
+    const bool half_dn = fp8_mode == 2;
+    TORCH_CHECK(a2.dim() == 2 && a2.size(0) == n && a2.scalar_type() == (half_dn ? at::kHalf : at::kByte),
+                "expected one intermediate row per route");
+    TORCH_CHECK(x.size(1) > 0 && x.size(1) % kKb == 0 &&
+                a2.size(1) > 0 && a2.size(1) % kKb == 0, "invalid mixed-K dimensions");
+    const int hidden = static_cast<int>(x.size(1));
+    const int inter = static_cast<int>(a2.size(1));
+    const bool stripes = reduced.defined();
+    const int columns = stripes ? hidden / 2 : hidden;
+    if (stripes) {
+        TC_CHECK_CUDA(reduced);
+        TORCH_CHECK(fixed && columns % kKb == 0 && reduced.device() == x.device() &&
+                    reduced.scalar_type() == at::kFloat && reduced.sizes() == x.sizes() &&
+                    !reduced.is_alias_of(out), "invalid mixed-K stripe destination");
+    }
+    TORCH_CHECK(out.dim() == 2 && out.size(0) == (fixed ? n : x.size(0)) &&
+                out.size(1) == columns && out.scalar_type() == at::kFloat, "invalid mixed-K FP32 output");
+    TORCH_CHECK(a2_scale.scalar_type() == at::kFloat &&
+                a2_scale.numel() == (half_dn ? 0 : (inter / kKb) * n), "invalid mixed-K A2 scales");
+    for (const at::Tensor* t : {&gate_t, &gate_suh, &gate_svh, &up_t, &up_suh, &up_svh, &down_t, &down_suh, &down_svh})
+        TORCH_CHECK(t->scalar_type() == at::kLong && t->numel() == n_exp, "invalid pointer table");
+    for (const at::Tensor* t : {&k_gu_arr, &k_d_arr})
+        TORCH_CHECK(t->scalar_type() == at::kByte && t->numel() == n_exp, "invalid expert bit table");
+    const int dn_rows = half_dn ? kMt2 : kMt2Fp8;
+    const int64_t stride1 = (n + kMt1Fp8 - 1) / kMt1Fp8 + n_exp;
+    const int64_t stride2 = (n + dn_rows - 1) / dn_rows + n_exp;
+    TORCH_CHECK(items1.scalar_type() == at::kInt && items2.scalar_type() == at::kInt &&
+                ctrl.scalar_type() == at::kInt && items1.numel() >= 12 * stride1 &&
+                items2.numel() >= 12 * stride2 && ctrl.numel() >= 12, "invalid mixed-K worklists");
+    TORCH_CHECK(!(reinterpret_cast<uintptr_t>(x.data_ptr()) % 8) &&
+                !(reinterpret_cast<uintptr_t>(out.data_ptr()) % 16) &&
+                !(reinterpret_cast<uintptr_t>(a2.data_ptr()) % 16) &&
+                !(reinterpret_cast<uintptr_t>(items1.data_ptr()) % 16) &&
+                !(reinterpret_cast<uintptr_t>(items2.data_ptr()) % 16), "unaligned mixed-K storage");
+
+    Tables tb;
+    tb.gate_trellis = ptr_table<uint16_t>(gate_t);
+    tb.gate_suh = ptr_table<half>(gate_suh);
+    tb.gate_svh = ptr_table<half>(gate_svh);
+    tb.up_trellis = ptr_table<uint16_t>(up_t);
+    tb.up_suh = ptr_table<half>(up_suh);
+    tb.up_svh = ptr_table<half>(up_svh);
+    tb.down_trellis = ptr_table<uint16_t>(down_t);
+    tb.down_suh = ptr_table<half>(down_suh);
+    tb.down_svh = ptr_table<half>(down_svh);
+    const int device = x.get_device();
+    const int* tok = token_sorted.data_ptr<int>();
+    const int* dest = slot_sorted.data_ptr<int>();
+    const half* wp = reinterpret_cast<const half*>(weight_sorted.data_ptr());
+    const void* xp = x.data_ptr();
+    void* op = out.data_ptr();
+    void* a2p = a2.data_ptr();
+    float* a2s = half_dn ? nullptr : a2_scale.data_ptr<float>();
+    int4* it1 = reinterpret_cast<int4*>(items1.data_ptr());
+    int4* it2 = reinterpret_cast<int4*>(items2.data_ptr());
+    int* cptr = ctrl.data_ptr<int>();
+    const int64_t* cnt = counts.data_ptr<int64_t>();
+    const float lim = limit > 0.0 ? static_cast<float>(limit) : 0.0f;
+    const bool bf16 = x.scalar_type() == at::kBFloat16;
+
+    if (fixed) {
+        const int blocks = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+        clear_skipped_slots<<<blocks, kThreads, 0, stream>>>(
+            reinterpret_cast<float4*>(op), columns / 4, slots, dest, cnt + n_exp);
+        check_cuda(cudaPeekAtLastError(), "clear_skipped_slots launch");
+    }
+    auto schedule = [&](auto rows_tag) {
+        constexpr int DN = decltype(rows_tag)::value;
+        dsv41_tc_rmix::worklist_kernel_rmix<DN><<<1, 1024, 0, stream>>>(
+            cnt, k_gu_arr.data_ptr<uint8_t>(), k_d_arr.data_ptr<uint8_t>(), n_exp,
+            it1, it1 + stride1, it1 + 2 * stride1, it2, it2 + stride2, it2 + 2 * stride2, cptr);
+    };
+    if (half_dn) schedule(std::integral_constant<int, kMt2>{});
+    else schedule(std::integral_constant<int, kMt2Fp8>{});
+    check_cuda(cudaPeekAtLastError(), "worklist_rmix split launch");
+
+    auto run_gu = [&](auto k_tag) {
+        constexpr int K = decltype(k_tag)::value;
+        int4* ib = it1 + (K - 2) * stride1;
+        int* cb = cptr + (K - 2) * 4;
+        if (half_dn) {
+            if (bf16) launch_gu_fp8<K, true, false>(device, stream, xp, hidden, inter, slots, tb, tok, ib, cb, a2p, a2s, lim);
+            else launch_gu_fp8<K, false, false>(device, stream, xp, hidden, inter, slots, tb, tok, ib, cb, a2p, a2s, lim);
+        } else {
+            if (bf16) launch_gu_fp8<K, true, true>(device, stream, xp, hidden, inter, slots, tb, tok, ib, cb, a2p, a2s, lim);
+            else launch_gu_fp8<K, false, true>(device, stream, xp, hidden, inter, slots, tb, tok, ib, cb, a2p, a2s, lim);
+        }
+    };
+    run_gu(std::integral_constant<int, 2>{});
+    run_gu(std::integral_constant<int, 3>{});
+    run_gu(std::integral_constant<int, 4>{});
+    check_cuda(cudaPeekAtLastError(), "gu_fp8_rmix split launch");
+
+    auto run_dn = [&](auto k_tag, auto slot_tag, int first) {
+        constexpr int K = decltype(k_tag)::value;
+        constexpr bool SLOT = decltype(slot_tag)::value;
+        int4* ib = it2 + (K - 2) * stride2;
+        int* cb = cptr + (K - 2) * 4;
+        if (half_dn)
+            launch_dn<K, false, SLOT>(device, stream, hidden, inter, tb, dest, wp, ib, cb,
+                                      reinterpret_cast<const half*>(a2p), op, first, columns);
+        else
+            launch_dn_fp8<K, false, SLOT>(device, stream, hidden, inter, slots, tb, dest, wp, ib, cb,
+                                          reinterpret_cast<const uint8_t*>(a2p), a2s, op, first, columns);
+    };
+    auto down = [&](auto slot_tag, int first) {
+        run_dn(std::integral_constant<int, 2>{}, slot_tag, first);
+        run_dn(std::integral_constant<int, 3>{}, slot_tag, first);
+        run_dn(std::integral_constant<int, 4>{}, slot_tag, first);
+        check_cuda(cudaPeekAtLastError(), "dn_rmix split launch");
+    };
+    if (!stripes) {
+        if (fixed) down(std::true_type{}, 0);
+        else down(std::false_type{}, 0);
+        return;
+    }
+
+    // Every skipped slot was zeroed once. The permutation is unchanged,
+    // so the same slots remain zero in the second half. Use the identical
+    // ATen FP32 router reduction in the launch stream before slot reuse.
+    auto view = out.view({x.size(0), n / x.size(0), columns});
+    for (int first : {0, columns}) {
+        if (first) {
+            restart_dn<<<1, 3, 0, stream>>>(cptr);
+            check_cuda(cudaPeekAtLastError(), "restart_dn launch");
+        }
+        down(std::true_type{}, first);
+        auto target = reduced.narrow(1, first, columns);
+        at::sum_out(target, view, at::IntArrayRef{1}, false, at::kFloat);
+    }
+}
+
+void moe_prefill_tc_rmix_split(
+    at::Tensor x, at::Tensor out, at::Tensor token_sorted, at::Tensor slot_sorted,
+    at::Tensor weight_sorted, at::Tensor counts, at::Tensor gate_t, at::Tensor gate_suh, at::Tensor gate_svh,
+    at::Tensor up_t, at::Tensor up_suh, at::Tensor up_svh, at::Tensor down_t,
+    at::Tensor down_suh, at::Tensor down_svh, at::Tensor k_gu_arr, at::Tensor k_d_arr,
+    at::Tensor a2, at::Tensor a2_scale, at::Tensor items1, at::Tensor items2, at::Tensor ctrl,
+    double limit, int64_t fp8_mode, bool fixed)
+{
+    moe_prefill_tc_rmix_stripes(
+        x, out, token_sorted, slot_sorted, weight_sorted, counts,
+        gate_t, gate_suh, gate_svh, up_t, up_suh, up_svh,
+        down_t, down_suh, down_svh, k_gu_arr, k_d_arr,
+        a2, a2_scale, items1, items2, ctrl, limit, fp8_mode, fixed,
+        at::Tensor());
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
     m.def("moe_prefill_tc", &moe_prefill_tc,
@@ -455,6 +660,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           "routed-expert MoE prefill on sm_121a FP8 E4M3 m16n8k32 tensor cores (fp8_mode=1 gu+dn, 2 gu-only)");
     m.def("moe_prefill_tc_fp8_rmix", &moe_prefill_tc_fp8_rmix,
           "per-expert mixed-K routed-expert MoE prefill on sm_121a FP8 E4M3 tensor cores");
+    m.def("moe_prefill_tc_rmix_split", &moe_prefill_tc_rmix_split,
+          "three-bucket mixed-K prefill with separate GU input and DN output row indices");
+    m.def("moe_prefill_tc_rmix_stripes", &moe_prefill_tc_rmix_stripes,
+          "one mixed-K GU pass and two DN output stripes into an FP32 result");
     m.attr("ABI") = 1;
     m.attr("MT1") = kMt1;
     m.attr("MT2") = kMt2;

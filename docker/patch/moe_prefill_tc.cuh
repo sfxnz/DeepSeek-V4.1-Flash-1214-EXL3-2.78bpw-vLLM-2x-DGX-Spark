@@ -180,6 +180,22 @@ __device__ __forceinline__ float silu_mul(float g, float u, float limit)
     return a * u;
 }
 
+// A route has a unique destination in split mode. Match one FP32
+// global atomic addition to +0, including signed-zero and denormal inputs.
+// The explicit add also preserves the rounding after weighting.
+__device__ __forceinline__ float slot_value(float x)
+{
+    float result;
+    asm("add.rn.ftz.f32 %0, %1, 0f00000000;" : "=f"(result) : "f"(x));
+    return result;
+}
+
+__device__ __forceinline__ void store_slot4(float* p, float4 v)
+{
+    *reinterpret_cast<float4*>(p) = make_float4(slot_value(v.x), slot_value(v.y),
+                                               slot_value(v.z), slot_value(v.w));
+}
+
 __device__ __forceinline__ void atomic_add4(float* p, float4 v)
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -541,11 +557,11 @@ gu_kernel(const void* __restrict__ x, int hidden, int inter, Tables tb, const in
 }
 
 // ----------------------------------------------------------------------------------------------- down
-template <int KD, bool BF16_OUT = false>
+template <int KD, bool BF16_OUT = false, bool SLOT = false>
 __global__ void __launch_bounds__(kThreads, 2)
 dn_kernel(int hidden, int inter, Tables tb, const int* __restrict__ token_sorted,
           const half* __restrict__ weight_sorted, const int4* __restrict__ items, int* __restrict__ ctrl,
-          const half* __restrict__ a2, void* __restrict__ out)
+          const half* __restrict__ a2, void* __restrict__ out, int first, int columns)
 {
     constexpr int kTileB = 32 * KD;
     constexpr int kRowB = 8 * kTileB;              // 8 tiles = 128 hidden columns
@@ -562,7 +578,7 @@ dn_kernel(int hidden, int inter, Tables tb, const int* __restrict__ token_sorted
 
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
-    const int nt = hidden >> 7;
+    const int nt = (SLOT ? columns : hidden) >> 7;
     const int kblocks = inter / kKb;
     const int n16 = hidden >> 4;
     const int units = ctrl[kCtrlItems2] * nt;
@@ -573,7 +589,8 @@ dn_kernel(int hidden, int inter, Tables tb, const int* __restrict__ token_sorted
         const int u = *s_unit;
         if (u >= units) break;
         const int item = u / nt;
-        const int col0 = (u - item * nt) * 128;
+        const int local_col = (u - item * nt) * 128;
+        const int col0 = local_col + (SLOT ? first : 0);
         const int4 it = items[item];
         const int e = it.x;
         const int row0 = it.y;
@@ -669,6 +686,8 @@ dn_kernel(int hidden, int inter, Tables tb, const int* __restrict__ token_sorted
             if (r < nrows) {
                 if constexpr (BF16_OUT) {
                     atomic_add4_bf16(reinterpret_cast<__nv_bfloat16*>(out) + (size_t) s_tok[r] * hidden + col0 + 4 * lane, v);
+                } else if constexpr (SLOT) {
+                    store_slot4(reinterpret_cast<float*>(out) + (size_t) s_tok[r] * columns + local_col + 4 * lane, v);
                 } else {
                     atomic_add4(reinterpret_cast<float*>(out) + (size_t) s_tok[r] * hidden + col0 + 4 * lane, v);
                 }
@@ -1112,11 +1131,11 @@ gu_kernel_fp8(const void* __restrict__ x, int hidden, int inter, int slots, Tabl
     }
 }
 
-template <int KD, bool BF16_OUT = false>
+template <int KD, bool BF16_OUT = false, bool SLOT = false>
 __global__ void __launch_bounds__(kThreads, 2)
 dn_kernel_fp8(int hidden, int inter, int slots, Tables tb, const int* __restrict__ token_sorted,
               const half* __restrict__ weight_sorted, const int4* __restrict__ items, int* __restrict__ ctrl,
-              const uint8_t* __restrict__ a2_fp8, const float* __restrict__ a2_scale, void* __restrict__ out)
+              const uint8_t* __restrict__ a2_fp8, const float* __restrict__ a2_scale, void* __restrict__ out, int first, int columns)
 {
     constexpr int kTileB = 32 * KD;
     constexpr int kRowB = 8 * kTileB;
@@ -1136,7 +1155,7 @@ dn_kernel_fp8(int hidden, int inter, int slots, Tables tb, const int* __restrict
 
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
-    const int nt = hidden >> 7;
+    const int nt = (SLOT ? columns : hidden) >> 7;
     const int kblocks = inter / kKb;
     const int hkblocks = inter >> 6;
     const int n16 = hidden >> 4;
@@ -1148,7 +1167,8 @@ dn_kernel_fp8(int hidden, int inter, int slots, Tables tb, const int* __restrict
         const int u = *s_unit;
         if (u >= units) break;
         const int item = u / nt;
-        const int col0 = (u - item * nt) * 128;
+        const int local_col = (u - item * nt) * 128;
+        const int col0 = local_col + (SLOT ? first : 0);
         const int4 it = items[item];
         const int e = it.x;
         const int row0 = it.y;
@@ -1298,6 +1318,8 @@ dn_kernel_fp8(int hidden, int inter, int slots, Tables tb, const int* __restrict
                 if (r < nrows) {
                     if constexpr (BF16_OUT) {
                         atomic_add4_bf16(reinterpret_cast<__nv_bfloat16*>(out) + (size_t) s_tok[r] * hidden + col0 + 4 * lane, v);
+                    } else if constexpr (SLOT) {
+                        store_slot4(reinterpret_cast<float*>(out) + (size_t) s_tok[r] * columns + local_col + 4 * lane, v);
                     } else {
                         atomic_add4(reinterpret_cast<float*>(out) + (size_t) s_tok[r] * hidden + col0 + 4 * lane, v);
                     }

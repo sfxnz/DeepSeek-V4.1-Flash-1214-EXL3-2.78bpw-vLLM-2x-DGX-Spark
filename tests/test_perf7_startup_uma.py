@@ -326,6 +326,27 @@ class TrackA1FastLoadTests(unittest.TestCase):
             _FakeExl3MoEMethod(2, None).process_weights_after_loading(uniform_layer)
             self.assertEqual(uniform_layer._exl3_k, 2)
             self.assertEqual(uniform_layer._exl3_k_d, 2)
+
+            def load_mixed():
+                layer = _make_layer(3, 2)
+                layer._exl3_is_rmix = True
+                layer._exl3_k_gu_list = [2, 3, 4, 3]
+                _FakeExl3MoEMethod(3, 2).process_weights_after_loading(layer)
+
+            with patch.dict(os.environ, DSV41_MOE_RMIX_FIXED="0", DSV41_MOE_RMIX_FP16_DN="0", DSV41_P2B_COOP="0"):
+                load_mixed()  # The default policy still permits a native-only plugin.
+                for key in ("DSV41_MOE_RMIX_FIXED", "DSV41_MOE_RMIX_FP16_DN"):
+                    with self.subTest(key=key), patch.dict(os.environ, {key: "1"}):
+                        with self.assertRaisesRegex(RuntimeError, "requires fused EXL3"):
+                            load_mixed()  # Missing exllamav3_ext.exl3_moe.
+                        with patch.object(fake_exl3, "_exllamav3_moe_available", return_value=True):
+                            load_mixed()
+                            with patch.object(fake_exl3, "fused_moe_enabled", return_value=False):
+                                with self.assertRaisesRegex(RuntimeError, "requires fused EXL3"):
+                                    load_mixed()
+                            with patch.object(sfl, "build_strided_exl3_ptrs", return_value=None):
+                                with self.assertRaisesRegex(RuntimeError, "requires fused EXL3"):
+                                    load_mixed()
         finally:
             sfl.vectorized_codebook_flags = orig_vec
             sfl.build_strided_exl3_ptrs = orig_ptrs

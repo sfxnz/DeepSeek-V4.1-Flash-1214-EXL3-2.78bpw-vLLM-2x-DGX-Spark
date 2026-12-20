@@ -200,6 +200,8 @@ retained in docker/cooperative/native/LICENSE.exllamav3.
 sfxnz, earlier DeepSeek EXL3 recipe, NCCL eager twin and prefill kernels
 https://github.com/sfxnz/DeepSeek-V4.1-Flash-1017-EXL3-2.7bpw-vLLM-2x-DGX-Spark
 98341aa40deb8fc67e7b9179d4e0f7977f9e91bd, MIT for original recipe code
+moe_rmix_reduce.py and its tests extend these kernels with independent
+FP32 output slots and a mixed-K FP8 gate/up, FP16 down option.
 
 sfxnz, Qwen4 Spark recipe, MIT, Copyright (c) 2026 sfxnz
 https://github.com/sfxnz/Qwen4-35B-A3B-FP8-vLLM-DGX-Spark

@@ -1613,7 +1613,9 @@ _on_import("vllm.v1.core.sched.async_scheduler", "sched_prefill_cap", _p_sched_p
 
 
 # Env-gated decode levers (docker/patch/decode_levers.py; each is off by default).
-_on_import("vllm.v1.worker.gpu_worker", "decode_levers", lambda: __import__("decode_levers").install())
+_on_import("vllm.v1.worker.gpu_worker", "decode_levers", lambda: __import__("decode_levers").install(),
+           required="1" in (os.environ.get("DSV41_RMIX_REQUIRED"), os.environ.get("DSV41_MOE_RMIX_FIXED"),
+                            os.environ.get("DSV41_MOE_RMIX_FP16_DN")))
 
 
 # Pre-reserve the KV backing buffer at Worker.load_model entry, then let
@@ -1919,6 +1921,8 @@ def _p_startup_fast_load_exl3():
 
     state = startup_fast_load.install_exl3_fast_load()
     if state == "off":
+        if os.environ.get("DSV41_RMIX_REQUIRED") == "1":
+            raise RuntimeError("per-expert mixed-K requires DSV41_FAST_LOAD=1")
         raise _PatchSkip(f"{startup_fast_load.ENV_FLAG}=0")
     return state
 
@@ -1928,7 +1932,8 @@ _on_import("vllm.models.deepseek_v4_1.nvidia.model", "asymmetric_embedding",
 _on_import("vllm.v1.worker.gpu.model_runner", "asymmetric_embedding_verify",
            lambda: __import__("asymmetric_embedding").install_verifier(), required=True)
 _on_import("vllm.models.deepseek_v4_1.nvidia.model", "startup_fast_load_model", _p_startup_fast_load_model)
-_on_import("vllm_exl3.exl3", "startup_fast_load_exl3", _p_startup_fast_load_exl3)
+_on_import("vllm_exl3.exl3", "startup_fast_load_exl3", _p_startup_fast_load_exl3,
+           required=os.environ.get("DSV41_RMIX_REQUIRED") == "1")
 
 
 # Perf7 Track A2: Memoized KV packed-groups planner (kills 6.80s EngineCore stall).
