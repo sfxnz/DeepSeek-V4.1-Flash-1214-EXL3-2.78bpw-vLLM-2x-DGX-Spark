@@ -136,6 +136,16 @@ DSV41_HEADLESS_INPROC="${DSV41_HEADLESS_INPROC:-1}"
 DSV41_POST_CAPTURE_TRIM="${DSV41_POST_CAPTURE_TRIM:-1}"
 DSV41_VISION_RANK0_ONLY="${DSV41_VISION_RANK0_ONLY:-0}"
 DSV41_VISION_LAZY_LOAD="${DSV41_VISION_LAZY_LOAD:-1}"
+# Resolve once from the checkpoint. A client-facing SERVED_NAME can be any alias.
+case "${DSV41_VISION_NO_PAD:-auto}" in
+  auto)
+    case "$MODEL" in
+      sfxnz/DeepSeek-V4.1-Flash-1214-EXL3|deepseek-ai/DeepSeek-V4.1-Flash-1214) DSV41_VISION_NO_PAD=1 ;;
+      *) DSV41_VISION_NO_PAD=0 ;;
+    esac ;;
+  0|1) ;;
+  *) echo "DSV41_VISION_NO_PAD must be auto, 0 or 1" >&2; exit 2 ;;
+esac
 DSV41_STARTUP_ZYGOTE="${DSV41_STARTUP_ZYGOTE:-1}"
 DSV41_DIRECT_LOADER="${DSV41_DIRECT_LOADER:-1}"
 DSV41_KV_PREALLOC_BYTES="${DSV41_KV_PREALLOC_BYTES:-0}"
@@ -352,6 +362,7 @@ FORWARD_ENVS=(
   DSV41_POST_CAPTURE_TRIM=
   DSV41_VISION_RANK0_ONLY=
   DSV41_VISION_LAZY_LOAD=
+  DSV41_VISION_NO_PAD=
   DSV41_VISION_STREAM_BLOCKS=0
   DSV41_UMA_POOL_PACING=0
   DSV41_ROUTE_TRAFFIC=0
@@ -1423,6 +1434,7 @@ start_gateway_bg() {
     --host 0.0.0.0 \
     --port "$PORT" \
     --tokenizer "$SNAPSHOT_IN_CONTAINER/tokenizer.json" \
+    --vision-no-pad "$DSV41_VISION_NO_PAD" \
     --served-model-name "$SERVED_NAME"
 }
 

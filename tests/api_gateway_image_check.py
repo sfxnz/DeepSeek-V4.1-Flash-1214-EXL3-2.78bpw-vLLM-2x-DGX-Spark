@@ -7,7 +7,7 @@ Two containers of the serve image share one network namespace (no network access
   upstream  vLLM's token-in/token-out route (its router, ServingTokens and exception handlers, built
             from the pack's config on CPU) over a scripted engine, with docker/patch mounted as run.sh
             mounts it, plus /mock/* controls and a recorder that answers every other route:
-              python3 api_gateway_image_check.py upstream --port 18001 --model <pack snapshot>
+              DSV41_VISION_NO_PAD=1 python3 api_gateway_image_check.py upstream --port 18001 --model <pack snapshot>
   check     the gateway as run.sh runs it (image sitecustomize masked, deepseek_recipe on PYTHONPATH)
             and the checks:
               python3 api_gateway_image_check.py check --upstream http://127.0.0.1:18001 \\
@@ -47,6 +47,21 @@ IMAGE_TOKEN = 129264
 
 
 # ---------------------------------------------------------------- upstream (vLLM image, patches on)
+
+def exact_image_spans(prompt, sizes, expanded, spans):
+    """Check each start, extent and token, including adjacent image placeholders."""
+    if prompt.count(IMAGE_TOKEN) != len(sizes):
+        return False
+    want_ids, want_spans = [], []
+    for token in prompt:
+        if token == IMAGE_TOKEN:
+            size = sizes[len(want_spans)]
+            want_spans.append([len(want_ids), size])
+            want_ids.extend([IMAGE_TOKEN] * size)
+        else:
+            want_ids.append(token)
+    return expanded == want_ids and spans == want_spans
+
 
 class ScriptedEngine:
     """EngineClient stand-in: replays the posted script as V1 delta outputs. Logprobs are built as
@@ -324,7 +339,7 @@ class Checker:
         t0 = time.monotonic()
         proc = subprocess.Popen(
             [sys.executable, self.args.gateway, "--host", "127.0.0.1", "--port", str(port), "--tokenizer",
-             self.args.tokenizer, "--served-model-name", SERVED],
+             self.args.tokenizer, "--vision-no-pad", "1", "--served-model-name", SERVED],
             env={**os.environ, "DSV41_GATEWAY_UPSTREAM": self.up, **env}, stdout=log, stderr=subprocess.STDOUT)
         self.procs.append(proc)
         url = f"http://127.0.0.1:{port}"
@@ -425,14 +440,34 @@ class Checker:
             parts = [base64.b64decode(p["url"].split(",", 1)[1]) for p in body.get("content_parts", [])]
             spans = entry.get("mm_placeholders", [])
             ids = entry.get("prompt_token_ids", [])
-            spans_ok = len(spans) == c["n_images"] and all(ids[o:o + n].count(IMAGE_TOKEN) >= n - 1 for o, n in spans)
-            if c["name"].startswith("chat_") and len(spans) == 2:
-                spans_ok = spans_ok and spans[0][1] < spans[1][1]  # the 32x24 image binds first
+            lengths = [194 if blob == red else 206 for blob in order[c["name"]]]
+            spans_ok = exact_image_spans(c["ids"], lengths, ids, spans) and len(ids) == c["prompt_tokens"]
             vllm_tokens = sum(n for _, n in spans)
             api_tokens = c["n_images"] + c["image_adjust"]
             self.r.add(f"images {c['name']}: original bytes in placeholder order, vLLM spans {spans} "
                        f"(vLLM {vllm_tokens} vs API {api_tokens} image tokens)",
-                       status == 200 and parts == order[c["name"]] and spans_ok, f"status {status} spans {spans}")
+                       status == 200 and parts == order[c["name"]] and spans_ok and vllm_tokens == api_tokens,
+                       f"status {status} spans {spans}")
+
+        wide = fx.png(3024, 588, (30, 100, 198))
+        # First sighting, mixed cache hit/miss, then repeat after a reorder.
+        tall = fx.png(588, 3024, (200, 0, 120))
+        narrow = fx.png(42, 1722, (120, 80, 40))
+        for urls, sizes in (((wide,), (1024,)), ((tall, wide), (940, 1024)),
+                            ((wide, tall, wide), (1024, 940, 1024)), ((narrow, wide), (251, 1024))):
+            self.script(chunks=[[16], [1]], finish="stop")
+            content = [{"type": "image_url", "image_url": {"url": u}} for u in urls]
+            request = {"model": SERVED, "messages": [{"role": "user", "content": content}]}
+            status, _, raw = self.post(gw + "/v1/chat/completions", request, False)
+            log = self.mock_log()
+            body, entry = next(iter(log["bodies"].values()), {}), (log["engine"] or [{}])[-1]
+            spans = entry.get("mm_placeholders", [])
+            ids = entry.get("prompt_token_ids", [])
+            usage = json.loads(raw or b"{}").get("usage", {})
+            ok = exact_image_spans(body.get("token_ids", []), sizes, ids, spans)
+            self.r.add(f"images 1214: {sizes} exact spans and API usage",
+                       status == 200 and ok and usage.get("prompt_tokens") == len(ids),
+                       f"status {status} spans {spans} prompt tokens {len(ids)}")
 
     def upstream_errors(self, gw: str):
         url = gw + "/v1/chat/completions"

@@ -11,6 +11,13 @@ https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214
 8108c1f477ea07125394e8be834696f6f9b13cfe, MIT
 tools/prose_gate.py uses this checkpoint's tokenizer, reference configuration
 and inference/engram.py with the fixed prose corpus described in section 5.
+docker/patch/vision_1214.py and the gateway image tests follow the same
+revision's inference/image_processor.py and inference/model.py image layout.
+gateway/dsv41_gateway.py also uses the checkpoint's grid arithmetic and
+the EXIF orientation convention in vLLM 179dd0fa9, multimodal/image.py.
+Pillow, https://github.com/python-pillow/Pillow, release 12.3.0 (MIT-CMU)
+ships in the e23-1214 image. CPU tests also used 10.2.0 (HPND) and 13.0.0
+(MIT-CMU).
 
 sfxnz, DeepSeek-V4.1-Flash-1214-EXL3, mixed-K 2.780 bpw expert pack
 https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3
@@ -58,6 +65,8 @@ pinned image's implementation and interfaces.
   vl_model interfaces for deferred and streamed vision weights.
 - tests/api_gateway_constraints_image_check.py uses the image's vLLM
   StructuredOutputManager and XgrammarBackend to replay request constraints.
+- vision_1214.py uses the image grid and prompt splice interfaces in
+  vllm/models/deepseek_v4_1/common/mm_preprocess.py (179dd0fa9).
 - compression_ring.py adapts the ratio-2 state allocation and fused kernel
   from vllm/models/deepseek_v4_1/compressor.py and
   vllm/models/deepseek_v4_1/common/ops/fused_compress_quant_cache.py in

@@ -17,8 +17,8 @@ runs it on the head node in front of vLLM:
        Data URLs follow the order of the prompt's placeholders. URL images are fetched here
        within the API's count and byte limits (DSV41_GATEWAY_BLOCK_PRIVATE_URLS=1 refuses loopback,
        private, link-local, multicast and reserved addresses, redirects included, and refuses any request
-       bound for vLLM that names an http(s) media URL). The API's image token count, plus one token per
-       image for vLLM's alignment pad, resolves max_tokens (8192 / 65536 / 131072 at max effort, capped).
+       bound for vLLM that names an http(s) media URL). The 1214 layout computes the token count from
+       the forwarded bytes. The legacy layout preserves the API estimate and one extra token per image.
     4. The token IDs stream from vLLM's /inference/v1/generate (VLLM_ENABLE_SCALE_OUT_ENDPOINTS=1) with
        the API's temperature, top_p, max_tokens, seed and logprobs, the structured outputs of
        constraints.py, and the vLLM sampling extras of PASS_THROUGH. Each token-ID delta feeds the API's
@@ -42,12 +42,12 @@ DSV41_GATEWAY_STRICT=1 returns the API's error instead of falling back. GET /hea
 route is proxied to vLLM as is (raw path, query, headers, body), except vLLM's scale-out routes, which
 serve the gateway only (404).
 
-The protocol core needs deepseek_recipe only; the HTTP layer (make_app: starlette, httpx, uvicorn of the
-serve image) is imported when the server starts. Run it with the image's sitecustomize masked (that
-imports vLLM and torch at interpreter start):
+Text conversion needs deepseek_recipe only. The 1214 image path also uses the serve image's Pillow
+to read image dimensions. The HTTP layer imports starlette, httpx and uvicorn at server startup.
+Run with the image's sitecustomize masked to avoid importing vLLM and torch at interpreter start.
 
     python3 dsv41_gateway.py --host 0.0.0.0 --port 8000 --tokenizer <pack>/tokenizer.json \\
-        --served-model-name deepseek-ai/DeepSeek-V4.1-Flash-1214
+        --served-model-name deepseek-ai/DeepSeek-V4.1-Flash-1214 --vision-no-pad 1
 """
 from __future__ import annotations
 
@@ -58,6 +58,7 @@ import concurrent.futures
 import contextlib
 import ipaddress
 import json
+import math
 import os
 import re
 import sys
@@ -258,6 +259,56 @@ def data_url_bytes(url: str) -> bytes:
     return urllib.parse.unquote_to_bytes(data)
 
 
+def _grid_tokens_1214(width: int, height: int) -> int:
+    """DeepSeek 1214's patch grid, including the newline per row and both delimiters.
+
+    See DeepSeek's MIT reference inference/image_processor.py at 8108c1f4.
+    The decoder sees groups of 3x3 patches of 14x14 pixels. Exact rounding
+    matters both when lifting tiny inputs and when fitting oversized ones.
+    """
+    minimum, patch, downsample, budget = 295936, 14, 3, 1024
+    if width * height < minimum:
+        scale = (minimum / (width * height)) ** 0.5
+        width, height = int(width * scale), int(height * scale)
+    cell = patch * downsample
+    rows, cols = (height + cell - 1) // cell, (width + cell - 1) // cell
+    count = 2 + rows * (cols + 1)
+    if count <= budget:
+        return count
+
+    # Solve rows * (cols + 1) = budget - 2 at the source aspect ratio.
+    # On this path the checkpoint floors to full patches before grouping.
+    aspect = height / width
+    limit = math.sqrt((budget - 2) / aspect + 0.25) - 0.5
+    rows, cols = int(limit * aspect), int(limit)
+    if rows == 0 or cols == 0:
+        return budget  # single row (1 x 1021) or column (511 x 1)
+    scale = min(cols * cell / width, rows * cell / height)
+    rows = (int(height * scale / patch) + downsample - 1) // downsample
+    cols = (int(width * scale / patch) + downsample - 1) // downsample
+    return 2 + rows * (cols + 1)
+
+
+def _image_tokens_1214(blob: bytes) -> int:
+    """Inspect the image vLLM receives. Preserve its original encoded bytes."""
+    from io import BytesIO
+
+    from PIL import Image
+
+    try:
+        with Image.open(BytesIO(blob)) as image:
+            width, height = image.size
+            # vLLM normalizes EXIF orientation. A PNG's eXIf chunk can
+            # follow IDAT. Skip getexif() when absent to avoid a full decode.
+            if image.format != "PNG" or b"eXIf" in blob:
+                with contextlib.suppress(Exception):  # vLLM ignores malformed EXIF
+                    if image.getexif().get(274) in (5, 6, 7, 8):
+                        width, height = height, width
+    except (Image.DecompressionBombError, OSError, SyntaxError, ValueError) as exc:
+        raise ValueError("cannot read image dimensions") from exc
+    return _grid_tokens_1214(width, height)
+
+
 def api_logprobs(content: list, top_n: int) -> list:
     """vLLM's token-ID logprobs -> one (logprob, [(id, logprob)] best first) per token.
 
@@ -319,8 +370,9 @@ class Prepared:
 class Gateway:
     def __init__(self, tokenizer: str, served_name: str, *, upstream: str = DEFAULT_UPSTREAM,
                  max_model_len: int = DEFAULT_MAX_MODEL_LEN, strict: bool = False,
-                 block_private_urls: bool = False):
+                 block_private_urls: bool = False, vision_no_pad: bool = False):
         self.served_name, self.upstream = served_name, upstream.rstrip("/")
+        self.vision_no_pad = vision_no_pad
         self.max_model_len, self.strict, self.block_private_urls = max_model_len, strict, block_private_urls
         special = d.SpecialTokens(image=PACK_IMAGE_TOKEN)
         self.options = d.ConversionOptions(default_thinking_mode=False).with_special_tokens(
@@ -375,9 +427,11 @@ class Gateway:
         if n_images:
             adjust, parts = await asyncio.get_running_loop().run_in_executor(
                 IMAGE_EXECUTOR, self.images, rendered.image_sources)
+        prompt_tokens = len(ids) + adjust
+        alignment_budget = 0 if self.vision_no_pad else n_images
         context_error = None
         try:
-            max_tokens = cr.resolve_max_tokens(len(ids) + adjust + n_images, self.max_model_len)
+            max_tokens = cr.resolve_max_tokens(prompt_tokens + alignment_budget, self.max_model_len)
         except d.ConversionError as e:  # the API's context-limit 400 (vLLM would reject it too)
             max_tokens, context_error = None, ApiError(e.status_code, json.loads(e.body))
         # The pinned wheel accepts these fields but does not enforce either of them.
@@ -408,7 +462,7 @@ class Gateway:
                 "stream_options": {"include_usage": True}}
         if parts:
             greq["content_parts"] = parts
-        prep = Prepared(protocol, cr, model, len(ids) + adjust, greq, rendered.prompt, n_images, parallel, required)
+        prep = Prepared(protocol, cr, model, prompt_tokens, greq, rendered.prompt, n_images, parallel, required)
         prep.context_error = context_error  # /dsv41/render still answers (max_tokens null)
         return prep
 
@@ -460,7 +514,6 @@ class Gateway:
                     api_sources.append(s)
                 blobs.append(blob)
             resolved = self.resolver.resolve(api_sources, d.ImageQuota())
-            adjust = resolved.image_token_adjustment()
             # vLLM infers the image token count from the bytes it receives.
             # Use exactly the low-detail pixels that contributed to the budget.
             low = resolved.images if any(s.detail == "low" for s in sources) else None
@@ -469,6 +522,12 @@ class Gateway:
                     blobs[i] = low[i].data
                 elif blobs[i] is None:
                     blobs[i] = data_url_bytes(s.data_url)
+            # The resolver sizes its own copy. With high or automatic detail
+            # the engine sees the original, whose rounded grid can differ.
+            if self.vision_no_pad:
+                adjust = sum(_image_tokens_1214(blob) - 1 for blob in blobs)
+            else:
+                adjust = resolved.image_token_adjustment()
         except d.ImageError as e:
             if e.kind == "DestinationRejected":  # never hand the URL to vLLM, which would fetch it
                 raise ApiError(400, error_body(str(e))) from None
@@ -477,7 +536,7 @@ class Gateway:
             self.reject(400, error_body(str(e)), f"image {e.kind}")
         except d.CalcResizeError as e:
             self.reject(500, error_body(str(e), "internal_error"), "image token budget")
-        except ValueError as e:  # a data URL the API took that Python cannot decode
+        except ValueError as e:
             self.reject(400, error_body(f"image data URL: {e}"), "image data URL")
         return adjust, [{"type": "image_url", "url": "data:application/octet-stream;base64,"
                          + base64.b64encode(b).decode()} for b in blobs]
@@ -830,11 +889,14 @@ def main(argv=None) -> int:
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--tokenizer", required=True, help="the pack's tokenizer.json")
     ap.add_argument("--served-model-name", required=True, help="vLLM's --served-model-name")
+    ap.add_argument("--vision-no-pad", type=int, choices=(0, 1), default=0,
+                    help="use 1 only with the 1214 no-pad vLLM processor")
     args = ap.parse_args(argv)
     env = os.environ
     gw = Gateway(args.tokenizer, args.served_model_name, upstream=env.get(ENV_UPSTREAM) or DEFAULT_UPSTREAM,
                  max_model_len=int(env.get(ENV_MAX_MODEL_LEN) or DEFAULT_MAX_MODEL_LEN),
-                 strict=_flag(env, ENV_STRICT), block_private_urls=_flag(env, ENV_BLOCK_PRIVATE_URLS))
+                 strict=_flag(env, ENV_STRICT), block_private_urls=_flag(env, ENV_BLOCK_PRIVATE_URLS),
+                 vision_no_pad=bool(args.vision_no_pad))
     print(f"{LOG_ENGAGED} {d.__version__} upstream={gw.upstream} model={gw.served_name}", file=sys.stderr, flush=True)
     import uvicorn
 

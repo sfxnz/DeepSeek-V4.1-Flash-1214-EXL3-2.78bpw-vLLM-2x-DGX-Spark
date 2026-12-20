@@ -236,6 +236,70 @@ class CoreTests(unittest.TestCase):
                 with patch.object(self.strict, "max_model_len", prep.prompt_tokens + 2):
                     self.assertIsNone(self.prepare(case, self.strict).context_error)
 
+    def test_1214_image_prompt_fits_context_exactly(self):
+        gw = self.G.Gateway(str(TOKENIZER), SERVED, strict=True, vision_no_pad=True)
+        wide = fx.png(3024, 588, (30, 100, 198))  # 14 rows of 72 patches plus newlines and two delimiters
+        for images, lengths in (((wide,), (1024,)), ((fx.RED, wide, fx.RED), (194, 1024, 194))):
+            with self.subTest(lengths=lengths):
+                parts = [{"type": "image_url", "image_url": {"url": u}} for u in images]
+                case = {"protocol": "chat", "body": {"model": SERVED, "max_tokens": 1,
+                        "messages": [{"role": "user", "content": parts}]}}
+                prep = self.prepare(case, gw)
+                ids = prep.greq["token_ids"]
+                self.assertEqual(ids.count(129264), len(images))
+                expected = len(ids) + sum(lengths) - len(images)
+                self.assertEqual(prep.prompt_tokens, expected)
+                with patch.object(gw, "max_model_len", expected + 1):
+                    exact = self.prepare(case, gw)
+                    self.assertIsNone(exact.context_error)
+                    self.assertEqual(exact.greq["sampling_params"]["max_tokens"], 1)
+                with patch.object(gw, "max_model_len", expected):
+                    self.assertEqual(self.prepare(case, gw).context_error.status, 400)
+
+    def test_1214_context_uses_the_forwarded_image_grid(self):
+        gw = self.G.Gateway(str(TOKENIZER), SERVED, strict=True, vision_no_pad=True)
+        # High detail keeps the raw 42 x 1722 PNG. The resolver's copy uses
+        # 254 positions, but the pinned processor assigns the original 251.
+        for width, height, detail, expected in ((42, 1722, "auto", 251), (1722, 42, "high", 170),
+                                                 (42, 2478, "high", 302), (42, 1722, "low", 257)):
+            with self.subTest(width=width, height=height, detail=detail):
+                url = fx.png(width, height, (120, 80, 40))
+                item = {"type": "image_url", "image_url": {"url": url, "detail": detail}}
+                case = {"protocol": "chat", "body": {"model": SERVED, "max_tokens": 1,
+                        "messages": [{"role": "user", "content": [item]}]}}
+                prep = self.prepare(case, gw)
+                cost = len(prep.greq["token_ids"]) + expected - 1
+                self.assertEqual(prep.prompt_tokens, cost)
+                forwarded = self.G.data_url_bytes(prep.greq["content_parts"][0]["url"])
+                self.assertEqual(forwarded == self.G.data_url_bytes(url), detail != "low")
+                with patch.object(gw, "max_model_len", cost + 1):
+                    self.assertIsNone(self.prepare(case, gw).context_error)
+                with patch.object(gw, "max_model_len", cost):
+                    self.assertEqual(self.prepare(case, gw).context_error.status, 400)
+
+    def test_1214_grid_rounding(self):
+        for size, count in (((32, 24), 194), ((588, 3024), 940), ((3024, 588), 1024),
+                            ((3025, 589), 1010), ((4096, 1400), 974), ((5120, 1920), 990),
+                            ((1, 50000), 1024), ((50000, 1), 1024)):
+            self.assertEqual(self.G._grid_tokens_1214(*size), count, size)
+
+    def test_1214_orientation_matches_vllm_without_rewriting_pixels(self):
+        import struct
+        import zlib
+
+        from PIL import Image
+
+        raw = self.G.data_url_bytes(fx.png(42, 1722, (41, 107, 23)))
+        self.assertEqual(self.G._image_tokens_1214(raw), 251)
+        orientation = Image.Exif()
+        orientation[274] = 6
+        tag = b"eXIf" + orientation.tobytes().removeprefix(b"Exif\x00\x00")
+        chunk = struct.pack(">I", len(tag) - 4) + tag + struct.pack(">I", zlib.crc32(tag))
+        for marker in (b"IDAT", b"IEND"):
+            offset = raw.index(marker) - 4
+            data = raw[:offset] + chunk + raw[offset:]
+            self.assertEqual(self.G._image_tokens_1214(data), 170)
+
     def test_only_explicit_low_detail_changes_original_image_bytes(self):
         d = self.G.d
         original = self.G.data_url_bytes(fx.BLUE)
@@ -830,6 +894,7 @@ class ImageTests(unittest.TestCase):
              "-v", f"{ROOT}/docker/patch:/opt/dsv41-patch:ro",
              "-v", f"{ROOT}/docker/patch/sitecustomize.py:/usr/lib/python3.12/sitecustomize.py:ro",
              "-v", f"{ROOT}:/w:ro", "-v", f"{HUB}:/hub:ro", "-e", "HF_HUB_OFFLINE=1", "-e", "VLLM_PLUGINS=vllm_exl3",
+             "-e", "DSV41_VISION_NO_PAD=1",
              "-e", "VLLM_TARGET_DEVICE=cpu", "-e", "PYTHONDONTWRITEBYTECODE=1", "--entrypoint", "python3", IMAGE,
              "/w/tests/api_gateway_image_check.py", "upstream", "--port", "18001", "--model", self.PACK_IN],
             check=True, capture_output=True, timeout=120)

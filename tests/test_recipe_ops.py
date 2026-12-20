@@ -859,6 +859,7 @@ class ApiGatewayTests(unittest.TestCase):
             "--entrypoint", "python3", IMAGE_TAG, "/opt/dsv41-gateway/dsv41_gateway.py",
             "--host", "0.0.0.0", "--port", env["PORT"],
             "--tokenizer", f"/cache/huggingface/hub/{HUB_DIRNAME}/snapshots/{HUB_REV}/tokenizer.json",
+            "--vision-no-pad", "1",
             "--served-model-name", SERVED_NAME,
         ])
         # vLLM binds 127.0.0.1:VLLM_PORT. Both ranks get the token-in route and 21 logprobs, so they stay identical.
@@ -867,6 +868,7 @@ class ApiGatewayTests(unittest.TestCase):
         self.assertEqual(args[i : i + 4], ["--host", "127.0.0.1", "--port", env["VLLM_PORT"]])
         for role in ("head", "worker"):
             _, args = image_and_args(res[role])
+            self.assertEqual(container_env(res[role])["DSV41_VISION_NO_PAD"], "1", role)
             self.assertEqual(container_env(res[role])["VLLM_ENABLE_SCALE_OUT_ENDPOINTS"], "1", role)
             self.assertEqual(args[args.index("--max-logprobs") + 1], "21", role)
         # The gateway container starts in parallel right after head launch; its readiness wait runs after vLLM is ready.
@@ -878,6 +880,15 @@ class ApiGatewayTests(unittest.TestCase):
         self.assertTrue(head_run < gw_run < min(gateway_polls))
         self.assertTrue(vllm_ready < min(gateway_polls))
         self.assertIn(f"Ready -> http://127.0.0.1:{env['PORT']}/v1", res["stdout"])
+
+    def test_legacy_image_layout_preserves_gateway_reservation(self) -> None:
+        container_env, dry_run, _ = _harness()
+        res = dry_run(DSV41_VISION_NO_PAD="0")
+        self.assertEqual(res["returncode"], 0, res["stdout"] + res["stderr"])
+        for role in ("head", "worker"):
+            self.assertEqual(container_env(res[role])["DSV41_VISION_NO_PAD"], "0", role)
+        argv = res["gateway"]
+        self.assertEqual(argv[argv.index("--vision-no-pad") + 1], "0")
 
     def test_api_gateway_0_is_the_legacy_topology(self) -> None:
         """API_GATEWAY=0: vLLM on 0.0.0.0:PORT, no gateway. =1 differs from it by the gateway's items only."""
