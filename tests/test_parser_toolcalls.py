@@ -19,14 +19,15 @@ import inspect
 import json
 from dataclasses import dataclass, field
 
-import pytest
+import unittest
 
 if importlib.util.find_spec("vllm") is None:
-    pytest.skip(
+    raise unittest.SkipTest(
         "vllm is not installed on this host; run this suite in "
-        "dsv41-flash-exl3-sm121:e23-1214",
-        allow_module_level=True,
+        "dsv41-flash-exl3-sm121:e23-1214"
     )
+
+import pytest
 
 from vllm.entrypoints.generate.base.protocol import DeltaMessage
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest

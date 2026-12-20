@@ -25,8 +25,9 @@ ROOT = Path(__file__).resolve().parents[1]
 PATCH = ROOT / "docker/patch"
 CONVERT_PIN = ROOT / "tests/fixtures/multimodal_image_e16.pin.py"
 LOAD_PIN = ROOT / "tests/fixtures/dsv41_mm_preprocess_e16.pin.py"
-IMAGE = os.environ.get("DSV41_IMAGE", "dsv41-flash-exl3-sm121:e16-rows")
+IMAGE = os.environ.get("DSV41_IMAGE", "dsv41-flash-exl3-sm121:e23-1214")
 sys.path.insert(0, str(PATCH))
+sys.path.insert(0, str(ROOT / "tests"))
 
 import image_16bit_gray as g16  # noqa: E402
 
@@ -176,13 +177,20 @@ class WiringTests(unittest.TestCase):
         self.assertNotIn("import vllm", site[:ours])
         self.assertNotIn("from vllm", site[:ours])
 
-    def test_default_on_forwarded_audited_and_in_the_promoted_boot(self) -> None:
+    def test_default_on_forwarded_audited_and_in_both_launches(self) -> None:
+        import run_sh_harness as h
+
         run = (ROOT / "run.sh").read_text()
         self.assertIn('DSV41_IMAGE_16BIT_GRAY="${DSV41_IMAGE_16BIT_GRAY:-1}"', run)
         self.assertIn("  DSV41_IMAGE_16BIT_GRAY=\n", run)
         self.assertIn("    DSV41_IMAGE_16BIT_GRAY: 1\n", (ROOT / "recipe.yaml").read_text())
         self.assertIn('"image_16bit_gray.py": {"DSV41_IMAGE_16BIT_GRAY": "1"}', (ROOT / "tools/engagement_audit.py").read_text())
-        self.assertIn("export DSV41_IMAGE_16BIT_GRAY=1\n", (ROOT / "results/2026-10-19-1017-c4/boot.sh").read_text())
+        # Exercise the public launch path for both TP ranks and the stock opt-out.
+        for override, expected in (({}, "1"), ({"DSV41_IMAGE_16BIT_GRAY": "0"}, "0")):
+            result = h.dry_run(**override)
+            self.assertEqual(result["returncode"], 0, result["stdout"] + result["stderr"])
+            for role in ("head", "worker"):
+                self.assertEqual(h.container_env(result[role]).get(g16.ENV), expected, role)
 
 
 @unittest.skipUnless(os.environ.get("DSV41_IMAGE_TESTS") == "1" and shutil.which("docker"),

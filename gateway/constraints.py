@@ -13,8 +13,8 @@ structured_outputs_for(converted, *, thinking) reads converted.inference_options
   tool_call_required   {"structural_tag": DSML}: required and named both end the prompt with the
                        `\\n\\n<｜DSML｜ calls>\\n` prefill (dsv41.rs:307-310), so the tag starts inside
                        the block: one or more invokes, `</｜DSML｜ calls>`, then only EOS
-  tool_call (auto)     the triggered DSML tag when the tools are strict (upstream rejects mixing),
-                       else None, as vLLM does for auto today
+  tool_call (auto)     the triggered DSML tag for strict tools or explicit single-call requests,
+                       else None
 
 Upstream already lets the tool constraint win over response_format (output_constraint.rs:28-60).
 Invokes follow deepseek-recipe's rendering: strict tools take their declared parameters in order,
@@ -158,7 +158,7 @@ def _structural_tag(fmt) -> dict:
     return {"structural_tag": json.dumps({"type": "structural_tag", "format": fmt})}
 
 
-def structured_outputs_for(converted, *, thinking: bool) -> dict | _Fallback | None:
+def structured_outputs_for(converted, *, thinking: bool, parallel: bool = True) -> dict | _Fallback | None:
     """The `structured_outputs` value for the converted request, None, or FALLBACK."""
     constraint = converted.inference_options.output_constraint
     if constraint is None:
@@ -181,13 +181,16 @@ def structured_outputs_for(converted, *, thinking: bool) -> dict | _Fallback | N
     if kind not in ("tool_call", "tool_call_required"):
         raise ValueError(f"unknown output constraint kind {kind!r}")
     fns = [tool["function"] for tool in json.loads(spec)]
-    if kind == "tool_call" and not any(fn.get("strict") is True for fn in fns):
+    if kind == "tool_call" and parallel and not any(fn.get("strict") is True for fn in fns):
         return None
     if kind == "tool_call_required" and thinking:
         return FALLBACK
     calls = {"type": "tags_with_separator", "tags": [_invoke(fn) for fn in fns], "separator": "",
-             "at_least_one": True, "stop_after_first": False}
+             "at_least_one": True, "stop_after_first": not parallel}
     if kind == "tool_call":
-        return _structural_tag({"type": "triggered_tags", "triggers": [CALLS_START],
-                                "tags": [_tag(CALLS_START + "\n", calls, CALLS_END)], "excludes": THINK_EXCLUDES})
+        block = {"type": "triggered_tags", "triggers": [CALLS_START],
+                 "tags": [_tag(CALLS_START + "\n", calls, CALLS_END)], "excludes": THINK_EXCLUDES}
+        if not parallel:
+            block["stop_after_first"] = True  # forbid a second calls block too
+        return _structural_tag(block)
     return _structural_tag(_seq(calls, _const(CALLS_END)))

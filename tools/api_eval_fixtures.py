@@ -40,10 +40,10 @@ OUT = ROOT / "tests" / "fixtures" / "api_eval" / "render.json"
 VERSION = "0.2.0"
 SERVED = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
 IMAGE_TOKEN = "<｜deepseek_image｜>"
-# Pack tokenizer.json (identical to the HF source snapshot's at 1bae0e1).
+# Pack tokenizer.json (identical to the HF source snapshot's at 8108c1f).
 TOKENIZER_SHA256 = "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b"
 TOKENIZER = (Path(os.environ.get("HF_HUB_CACHE", Path.home() / ".cache" / "huggingface" / "hub"))
-             / "models--sfxnz--DeepSeek-V4.1-Flash-1214-EXL3" / "snapshots" / "2.7bpw-mcg-hq"
+             / "models--sfxnz--DeepSeek-V4.1-Flash-1214-EXL3" / "snapshots" / "72eafca558ce82ae241ee81e9937a64e843ce26c"
              / "tokenizer.json")
 U32_MAX = 2**32 - 1   # context limit for "no clamp": the harness clamps to the serve's
 

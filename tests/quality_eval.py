@@ -43,7 +43,7 @@ deepseek-recipe 0.2.0. Their `invariants` are gated absolutely, their rates
 with the Wilson rule against a baseline.
 
   python3 tests/quality_eval.py --quick --out q.json
-  python3 tests/quality_eval.py --full --baseline results/2026-10-18-1017/quality-baseline/full.json
+  python3 tests/quality_eval.py --full --baseline results/quality-baseline/full.json
   python3 tests/quality_eval.py --api --out api.json
   python3 tests/quality_eval.py --result armB.json --baseline armA.json   # offline re-gate
 """
@@ -600,7 +600,7 @@ def run_needle(c: Client, lengths, nonce: str) -> dict:
             out = c.chat(q, max_tokens=32)
             text = out["choices"][0]["message"].get("content") or ""
             cells[f"{length}@{depth}"] = {
-                "found": code in text.upper(), "prompt_tokens": out["usage"]["prompt_tokens"],
+                "found": text.strip() == code, "prompt_tokens": out["usage"]["prompt_tokens"],
                 "s": round(time.time() - t0, 1), "answer": text.strip()[:60], "code": code}
     return {"found": sum(v["found"] for v in cells.values()), "total": len(cells),
             "cells": cells}

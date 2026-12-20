@@ -329,7 +329,8 @@ class Api:
         self.enc = d.DeepseekV41Encoding().with_tokenizer(self.tok)
         # The serve's thinking-off default and the model names the gateway accepts (no V4-Pro).
         self.opts = d.ConversionOptions(default_thinking_mode=False).with_model_versions_by_name(
-            dict.fromkeys((M, "DeepSeek-V4.1-Flash", "DeepSeek-V4.1-Flash-1214"), d.ModelVersion.DeepseekV41Flash))
+            dict.fromkeys((M, "DeepSeek-V4.1-Flash", "DeepSeek-V4.1-Flash-1017", "DeepSeek-V4.1-Flash-1214"),
+                          d.ModelVersion.DeepseekV41Flash))
         self.protocols = {"chat": (d.ChatCompletionRequest, d.ChatCompletionResponse),
                           "messages": (d.MessagesRequest, d.MessagesResponse),
                           "responses": (d.ResponsesRequest, d.ResponsesResponse)}
