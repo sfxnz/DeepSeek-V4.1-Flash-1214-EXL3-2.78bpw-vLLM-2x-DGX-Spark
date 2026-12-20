@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from copy import deepcopy
 from http.client import HTTPConnection
 import json
 import math
@@ -30,9 +31,15 @@ COMMON = dict(chat=4, vision=1, order=5, mixed=4, cards=8)
 SUITES = {
     "gateway": dict(COMMON, gateway=4, tools=32, toolflow=6, stream_tools=2, stream_parity=2, needle=3),
     "vision": dict(COMMON, gateway=3, byte_control=8, first_slot=4),
+    "boundary": dict(ocr=4, challenge=3, chat=2, gateway=3),
     "tools": dict(parallel=5, packet=2, schema=1, thinking=3),
 }
-CHAT_REQUESTS = {"gateway": 73, "vision": 33, "tools": 9}
+CHAT_REQUESTS = {"gateway": 73, "vision": 33, "tools": 9, "boundary": 8}
+RENDERS = {"tools": 6, "boundary": 7}
+# Fixed 1214 gateway tokens for the transcription question with a single
+# image placeholder. Compare native tokenization after image expansion.
+OCR_IDS = [0, 128803, 9205, 17682, 270, 4031, 69790, 2004, 377, 566, 5474, 16, 20870,
+           1353, 396, 2004, 295, 69790, 14, 2503, 59266, 339, 129264, 128804, 128822]
 NEEDLE_LENGTH = 32768
 
 
@@ -310,6 +317,42 @@ class Proof:
             ok = cell["found"] and 0.97 * (NEEDLE_LENGTH - 64) <= count <= NEEDLE_LENGTH
             self.record(f"needle/{depth}", ok, exact=cell["found"], prompt_tokens=count)
 
+    def boundary_checks(self, log):
+        c = self.client
+        for name, body, word, tokens in images.boundary_cases(c.model):
+            self.stage = name
+            rendered = c.post("/dsv41/render/chat", body)
+            layout = (rendered["prompt_token_ids"] == OCR_IDS and all(type(x) is int for x in rendered["prompt_token_ids"])
+                      and type(rendered["image_count"]) is int and rendered["image_count"] == 1
+                      and rendered["max_tokens"] == body["max_tokens"] and not rendered.get("fallback_reason"))
+            before = log.read()
+            reply = c.api_request(CHAT, body)
+            if body.get("stream"):
+                msg, finish, usage, errors = api.assemble_stream(reply["events"], include_usage=True)
+                require(not errors, "invalid OCR stream")
+            else:
+                msg, finish, usage = api.choice_of(reply)
+            launches = log.delta(before, True)
+            answer = finish == "stop" and not msg.get("tool_calls") and (msg.get("content") or "").strip() == word
+            slot = OCR_IDS.index(129264)
+            ids = OCR_IDS[:slot] + [129264] * tokens + OCR_IDS[slot + 1:]
+            budget = usage["prompt_tokens"] == len(ids)
+            hits = usage["prompt_cache_hit_tokens"]
+            # Low detail sends resized bytes to the engine. Native tokenizing
+            # the original PNG would measure a different prompt in that case.
+            messages = deepcopy(body["messages"])
+            detail = messages[0]["content"][1]["image_url"].pop("detail")
+            native_ids = None
+            if detail == "high":
+                query = {"model": c.model, "messages": messages,
+                         "chat_template_kwargs": {"thinking": False, "enable_thinking": False}}
+                native = decode(c.request(c.engine, "/tokenize", query))
+                native_ids = (native["tokens"] == ids and all(type(x) is int for x in native["tokens"])
+                              and type(native["count"]) is int and native["count"] == len(ids))
+            ok = answer and layout and budget and launches == 1 and hits == 0 and native_ids is not False
+            self.record(name, ok, exact=answer, render_ok=layout, budget_ok=budget, native_ids_ok=native_ids,
+                        prompt_tokens=usage["prompt_tokens"], encoder_calls=launches, kv_hits=hits)
+
     def execute(self):
         c = self.client
         tool_suite = self.args.suite == "tools"
@@ -327,6 +370,21 @@ class Proof:
             tools.run(self, decode, require)
             return
         self.record(self.stage, True)
+        if self.args.suite == "boundary":
+            self.boundary_checks(log)
+        else:
+            self.standard_checks(log)
+        self.stage = "chat/post_images"
+        self.record(self.stage, text_check(c, api.SMOKE))
+        self.stage = "gateway/final_idle"
+        self.record(self.stage, c.idle())
+        self.stage = "gateway/witness"
+        launches = log.read()
+        self.record(self.stage, launches > 0 and len(log.modes) == 1, encoder_calls=launches,
+                    causal_no_pad=True, stream_blocks=sorted(log.modes))
+
+    def standard_checks(self, log):
+        c = self.client
         for label, example in (("math", api.SMOKE), ("product", api.PRODUCT)):
             self.stage = "chat/" + label
             self.record(self.stage, text_check(c, example))
@@ -345,14 +403,6 @@ class Proof:
                 launches, hits = log.delta(before, fresh), usage["prompt_cache_hit_tokens"]
                 self.record(name, ok and hits == 0 and launches == int(fresh),
                             order_ok=ok, fresh=fresh, encoder_calls=launches, kv_hits=hits)
-        self.stage = "chat/post_images"
-        self.record(self.stage, text_check(c, api.SMOKE))
-        self.stage = "gateway/final_idle"
-        self.record(self.stage, c.idle())
-        self.stage = "gateway/witness"
-        launches = log.read()
-        self.record(self.stage, launches > 0 and len(log.modes) == 1, encoder_calls=launches,
-                    causal_no_pad=True, stream_blocks=sorted(log.modes))
 
     def run(self):
         suite = self.args.suite
@@ -364,8 +414,11 @@ class Proof:
             counts = Counter(name.split("/")[0] for name in self.checks)
             require(counts == SUITES[suite], "unexpected check inventory")
             require(self.client.chats == CHAT_REQUESTS[suite], "incomplete chat request count")
-            if suite == "tools":
-                require(self.client.renders == 6, "incomplete render request count")
+            if suite in RENDERS:
+                require(self.client.renders == RENDERS[suite], "incomplete render request count")
+            if suite == "boundary":
+                require(sum(v.get("native_ids_ok") is not None for v in self.checks.values()) == 6,
+                        "incomplete native token inventory")
             result["complete"] = True
         except Exception as exc:
             result["error"] = str(exc) if isinstance(exc, Failed) else type(exc).__name__
@@ -373,8 +426,13 @@ class Proof:
         failed = [key for key, value in self.checks.items() if not value["ok"]]
         result.update(ok=result["complete"] and not failed, failed=failed, passed=len(self.checks) - len(failed),
                       chat_requests=self.client.chats)
-        if suite == "tools":
+        if suite in RENDERS:
             result["render_requests"] = self.client.renders
+        if suite == "boundary":
+            result["sections"] = {
+                group: {"expected": SUITES[suite][group],
+                        "passed": sum(v["ok"] for k, v in self.checks.items() if k.startswith(group + "/"))}
+                for group in ("ocr", "challenge")}
         return result
 
 
