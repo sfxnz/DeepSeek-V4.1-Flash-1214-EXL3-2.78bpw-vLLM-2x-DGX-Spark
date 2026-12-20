@@ -38,6 +38,7 @@ import ast
 import hashlib
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -92,6 +93,7 @@ PATCHES = {
     "prefix_end_fallback.py": {"DSV41_PREFIX_END_FALLBACK": "1"},
     "prefix_reply_retain.py": {"DSV41_PREFIX_REPLY_RETAIN": "1"},
     "sched_prefill_cap.py": {"DSV41_SCHED_PREFILL_CAP": "2048"},  # every process; other caps: disarm markers only
+    "asymmetric_embedding.py": {"DSV41_ASYM_EMBED": "1"},
     "rope_runtime.py": {"DSV41_ROPE_RUNTIME": "1"},
     "priority_graphs.py": {"DSV41_PRIORITY_GRAPHS": "1"},
     "startup_fast_load.py": {"DSV41_FAST_LOAD": "1"},
@@ -99,6 +101,7 @@ PATCHES = {
     "startup_boot_cache.py": {"DSV41_BOOT_SELFTEST_CACHE": "1"},
     "startup_zygote.py": {"DSV41_STARTUP_ZYGOTE": "1"},
     "head_inproc.py": {"DSV41_HEAD_INPROC": "1"},
+    "api_inproc.py": {"DSV41_API_INPROC": "1"},
     "uma_pool_pacing.py": {"DSV41_UMA_POOL_PACING": "1"},
     "startup_tp_guard.py": {"DSV41_STARTUP_TP_GUARD": "1"},
     "uma_headless_exec.py": {"DSV41_HEADLESS_INPROC": "1"},
@@ -118,6 +121,7 @@ PATCHES = {
 }
 # Scheduler/EngineCore-only patches run on head only (headless worker has no EngineCore).
 HEAD_ONLY_PATCHES = frozenset({
+    "api_inproc.py",
     "head_inproc.py",
     "prefix_end_fallback.py",
     "prefix_reply_retain.py",
@@ -286,6 +290,9 @@ def expectations(env) -> tuple[list[tuple[str, str]], list[str]]:
             expected.extend((name, m) for m in found["LOG_ENGAGED"])
             if name == "head_inproc.py":
                 expected.append((name, HEAD_WAKEUP))
+    if env.get("DSV41_DSPARK_RESIDENT", "0") not in ("", "0"):
+        name = "dspark_resident.py"
+        expected.extend((name, m) for m in markers(PATCH_DIR / name)["LOG_ENGAGED"])
     if all(env.get(k, "") == v for k, v in BREAKABLE_GATE.items()):
         expected.append(("vllm", BREAKABLE_CUDAGRAPH))
     return expected, disarm
@@ -295,6 +302,37 @@ def audit(logs: dict[str, str], env, pack_config: dict | None = None) -> list[st
     """Problems found in {rank: log text}; empty means every rank engaged."""
     expected, disarm = expectations(env)
     problems, per_k, rmix = _coverage(pack_config, env, PATCH_DIR)
+    mask = env.get("DSV41_DSPARK_RESIDENT", "0")
+    if mask not in ("", "0"):
+        parts = mask.split(":")
+        if len(parts) != 3 or any(not re.fullmatch(r"[0-9a-fA-F]{32}", p) or not int(p, 16) for p in parts):
+            problems.append("invalid DSpark resident mask")
+        else:
+            counts = tuple(int(p, 16).bit_count() for p in parts)
+            # Three TP2 MXFP4 matrices, block-32 scales, six writes per expert.
+            saved = (384 - sum(counts)) * (5120 * 1152 * 3 // 32 * 17)
+            marker, = markers(PATCH_DIR / "dspark_resident.py")["LOG_ENGAGED"]
+            for index, rank in enumerate(("head", "worker")):
+                if rank not in logs:
+                    problems.append(f"{rank}: missing log for DSpark residency")
+                    continue
+                required = (f"rank={index} keep={counts} payload_saved_bytes={saved} "
+                            f"matrices={6 * sum(counts)}")
+                receipts = [line.partition(marker)[2].strip() for line in logs[rank].splitlines() if marker in line]
+                # The generic marker check below reports a missing line.
+                if receipts and receipts != [required]:
+                    problems.append(f"{rank}: expected one DSpark resident receipt with {required}")
+    if env.get("DSV41_ASYM_EMBED") == "1":
+        marker, = markers(PATCH_DIR / "asymmetric_embedding.py")["LOG_ENGAGED"]
+        for rank, expected_span in (
+            ("head", "rank=0 rows=[0,64) bytes=655360"),
+            ("worker", "rank=1 rows=[64,129280) bytes=1323171840"),
+        ):
+            if rank not in logs:
+                problems.append(f"{rank}: missing log for asymmetric input embedding")
+            elif any(line.partition(marker)[2].strip() != expected_span
+                     for line in logs[rank].splitlines() if marker in line):
+                problems.append(f"{rank}: expected asymmetric input embedding {expected_span}")
     if len(rmix) == BACKBONE_LAYERS:
         # Only the uniform binding emits the generic dataflow marker.
         expected = [(label, m) for label, m in expected if label != "widen_p2b_dataflow.py"]

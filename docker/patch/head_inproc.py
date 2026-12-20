@@ -5,8 +5,8 @@ The vLLM RPC transport, scheduler, remote follower and worker model loop stay
 intact. Rank zero gets a dedicated thread, its own copied config and the same
 READY response and EOF sentinel that MultiprocExecutor already monitors.
 Local SHM readers park on events so the waiting interpreter yields the GIL.
-EngineCore keeps ownership of signal handling and the process title. No CUDA
-fork, no additional Python interpreter, and no process signals on thread exit.
+The process main thread keeps its signal handlers and process title.
+This adapter never forks CUDA or sends process signals on thread exit.
 
 Implements the WorkerProc startup protocol of vllm-project/vllm (Apache-2.0),
 revision 179dd0fa9, vllm/v1/executor/multiproc_executor.py. See NOTICE.
@@ -57,8 +57,12 @@ def _eligible(args):
         and getattr(cfg, "ec_transfer_config", None) is None
         and getattr(cfg.device_config.device, "type", None) == "cuda"
         and getattr(cfg.speculative_config, "method", None) == "dspark"
-        and "EngineCore" in mp.current_process().name
-        and threading.current_thread() is threading.main_thread()
+        and (
+            ("EngineCore" in mp.current_process().name
+             and threading.current_thread() is threading.main_thread())
+            or (os.environ.get("DSV41_API_INPROC") == "1"
+                and getattr(threading.current_thread(), "_dsv41_inline_core", False))
+        )
     )
 
 
@@ -144,7 +148,13 @@ def _worker_class(mpe):
                 copier.join(timeout=mpe.envs.VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS)
                 if copier.is_alive():
                     # The copy loop can still be using the model's CUDA buffers.
-                    raise RuntimeError("rank-zero async output missed vLLM shutdown timeout")
+                    if not getattr(self, "_inline_owner", False):
+                        raise RuntimeError("rank-zero async output missed vLLM shutdown timeout")
+                    # The non-daemon API core owns this thread until all GPU
+                    # users have stopped. Keep the model alive for a late copy.
+                    self.output_failed.set()
+                    _LOG.error("rank-zero async output missed vLLM shutdown timeout")
+                    copier.join()
             if self.worker is not None:
                 super().shutdown()
 
@@ -157,6 +167,7 @@ class _HeadThread(threading.Thread):
     def __init__(self, mpe, worker_args, ready_writer):
         super().__init__(name="VllmWorker-0", daemon=True)
         self.mpe = mpe
+        self._inline_owner = getattr(threading.current_thread(), "_dsv41_inline_core", False)
         self.worker_args = worker_args
         self.ready_writer = ready_writer
         self.sentinel, self._notify_exit = mp.Pipe(duplex=False)
@@ -174,7 +185,7 @@ class _HeadThread(threading.Thread):
 
     def run(self):
         worker = None
-        self.exitcode = 1
+        code = 1
         try:
             cfg = self.worker_args["vllm_config"]
             ids = cfg.parallel_config.assigned_physical_gpu_ids
@@ -183,6 +194,7 @@ class _HeadThread(threading.Thread):
                 set_assigned_physical_gpu_ids(ids)
             self.mpe.set_worker_net_device(0, cfg)
             worker = _worker_class(self.mpe)()
+            worker._inline_owner = self._inline_owner
             worker.initialize(**self.worker_args)
             if worker.rpc_broadcast_mq is None or worker.worker_response_mq is None:
                 raise RuntimeError("Missing rank-zero message queues")
@@ -207,10 +219,10 @@ class _HeadThread(threading.Thread):
             worker.worker_busy_loop()
             if not self._stop_requested.is_set():
                 raise RuntimeError("rank-zero worker stopped unexpectedly")
-            self.exitcode = 0
+            code = 0
         except BaseException as exc:
             if self._stop_requested.is_set() and isinstance(exc, RuntimeError) and str(exc) == "cancelled":
-                self.exitcode = 0
+                code = 0
             else:
                 _LOG.exception("rank-zero worker failed")
         finally:
@@ -218,12 +230,15 @@ class _HeadThread(threading.Thread):
             try:
                 if worker is not None:
                     worker.shutdown()
+                    if worker.output_failed.is_set():
+                        code = 1
             except BaseException:
-                self.exitcode = 1
+                code = 1
                 _LOG.exception("rank-zero worker cleanup failed")
             finally:
                 self._input = None
                 self.worker_args.clear()
+                self.exitcode = code
                 self._notify_exit.close()
 
 
@@ -257,7 +272,11 @@ def _patch(mpe):
     def make_worker(*args, **kwargs):
         bound = signature.bind(*args, **kwargs)
         config = bound.arguments
+        owner = threading.current_thread()
+        inline = getattr(owner, "_dsv41_inline_core", False)
         if not _eligible(config):
+            if inline:
+                raise RuntimeError("Inline API requires rank-zero worker threading")
             if config["rank"] == 0:
                 print(f"{LOG_DISARMED} (unsupported head configuration)", flush=True)
             return factory(*args, **kwargs)
@@ -269,6 +288,9 @@ def _patch(mpe):
         config.pop("inherited_fds", None)
         reader, writer = mp.Pipe(duplex=False)
         thread = _HeadThread(mpe, config, writer)
+        if inline:
+            thread._dsv41_api_stop = getattr(owner, "requested", None)
+            owner._dsv41_inline_worker = thread
         handle = mpe.UnreadyWorkerProcHandle(thread, 0, reader, None)
         thread.start()
         return handle

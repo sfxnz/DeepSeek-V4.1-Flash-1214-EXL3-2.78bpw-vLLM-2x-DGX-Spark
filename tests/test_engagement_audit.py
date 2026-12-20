@@ -44,6 +44,26 @@ dsv41: chat encoder 1214 parity engaged (encoding rewritten, tokenizer rewritten
 
 
 class MarkerSourceTests(unittest.TestCase):
+    def test_resident_receipt_required_only_when_configured(self) -> None:
+        name = "dspark_resident.py"
+        marker = ea.markers(ea.PATCH_DIR / name)["LOG_ENGAGED"][0]
+        expected, _ = ea.expectations({"DSV41_DSPARK_RESIDENT": "0"})
+        self.assertNotIn((name, marker), expected)
+        expected, _ = ea.expectations({"DSV41_DSPARK_RESIDENT": ":".join(["f" * 32] * 3)})
+        self.assertIn((name, marker), expected)
+
+    def test_resident_receipts_bound_to_both_tp_ranks_and_mask_counts(self) -> None:
+        mask = ":".join(f"{(1 << n) - 1:032x}" for n in (96, 64, 48))
+        env = dict(DEFAULT_ENV, DSV41_DSPARK_RESIDENT=mask)
+        good = {name: ENGAGED + f"dsv41: DSpark direct resident rank={rank} keep=(96, 64, 48) "
+                "payload_saved_bytes=1654456320 matrices=1248\n"
+                for rank, name in enumerate(("head", "worker"))}
+        self.assertEqual(ea.audit(good, env), [])
+        self.assertTrue(ea.audit({"head": good["head"]}, env))
+        for bad in (good["head"], good["worker"] * 2, good["worker"].replace("96, 64", "64, 96"),
+                    good["worker"].replace("1654456320", "0"), good["worker"].replace("1248", "1247")):
+            self.assertTrue(ea.audit(dict(good, worker=bad), env))
+
     def test_every_marker_is_printed_by_its_patch(self) -> None:
         for name in ea.PATCHES:
             src = (ea.PATCH_DIR / name).read_text()
@@ -187,6 +207,18 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn(tiers.LOG_DISARMED, problems[0])
 
+    def test_asymmetric_embedding_needs_complementary_rank_ownership(self) -> None:
+        env = dict(DEFAULT_ENV, DSV41_ASYM_EMBED="1")
+        marker = "dsv41: asymmetric input embedding verified"
+        head = ENGAGED + f"{marker} rank=0 rows=[0,64) bytes=655360\n"
+        worker = ENGAGED + f"{marker} rank=1 rows=[64,129280) bytes=1323171840\n"
+        self.assertEqual(ea.audit({"head": head, "worker": worker}, env), [])
+        for bad in ({"head": head}, {"worker": worker}, {"head": worker, "worker": head},
+                    {"head": head, "worker": ENGAGED}, {"head": head + worker, "worker": worker},
+                    {"head": head, "worker": worker.replace("64,129280", "65,129280")},
+                    {"head": head.replace("655360", "6553600"), "worker": worker}):
+            self.assertTrue(ea.audit(bad, env))
+
     def test_runtime_rope_needs_both_tables_on_both_ranks(self) -> None:
         env = dict(DEFAULT_ENV, DSV41_ROPE_RUNTIME="1")
         lines = [f"dsv41: runtime RoPE engaged {kind} rows=65536 native=1048576\n"
@@ -226,6 +258,20 @@ class AuditTests(unittest.TestCase):
             ])
         disabled = "dsv41: head in-process worker DISABLED (unsupported head configuration)"
         self.assertEqual(ea.audit({"head": good + disabled}, env), ["head: " + disabled])
+
+    def test_inline_api_requires_engine_and_worker_markers_only_on_head(self):
+        env = dict(DEFAULT_ENV, DSV41_HEAD_INPROC="1", DSV41_API_INPROC="1", API_GATEWAY="1")
+        engine = "dsv41: API in-process EngineCore engaged"
+        worker = "dsv41: head in-process worker engaged"
+        good = ENGAGED + f"{worker} pid=1 rank=0\n{ea.HEAD_WAKEUP}\n{engine} pid=1\n"
+        logs = {"head": good, "worker": ENGAGED, "gateway": GATEWAY_ENGAGED}
+        self.assertEqual(ea.audit(logs, env), [])
+        for marker, source in ((engine, "api_inproc.py"), (worker, "head_inproc.py"),
+                               (ea.HEAD_WAKEUP, "head_inproc.py")):
+            partial = dict(logs, head=good.replace(marker, ""), worker=good)
+            self.assertEqual(ea.audit(partial, env), [f"head: missing {marker!r} ({source})"])
+        disabled = "dsv41: API in-process EngineCore DISABLED (unsupported configuration)"
+        self.assertEqual(ea.audit(dict(logs, head=good + disabled), env), ["head: " + disabled])
 
     def test_pinned_startup_guard_requires_worker_dispatch_and_restore(self):
         env = dict(DEFAULT_ENV, DSV41_STARTUP_TP_GUARD="1")

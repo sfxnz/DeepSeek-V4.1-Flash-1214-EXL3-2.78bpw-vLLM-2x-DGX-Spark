@@ -18,8 +18,8 @@ Image rows are skipped (/v1/completions takes no images; vision is checked by sm
 quality_eval.py vision). Rows longer than --max-len are skipped (prompt_logprobs materialises the
 logits of every prompt token of a chunk; boot with MAX_NUM_BATCHED_TOKENS=2048 if headroom is tight).
 
-  python3 tools/served_kl.py --panel /home/sfxnz/projects/data/dsv41-1214/calib/panel.jsonl \
-      --native /home/sfxnz/projects/data/dsv41-1214/calib-harness/panel_native.topk.safetensors \
+  python3 tools/served_kl.py --panel panel.jsonl \
+      --native panel_native.topk.safetensors \
       --out served_kl.json
 """
 from __future__ import annotations
@@ -42,9 +42,19 @@ class TopK:
 
     def __init__(self, path: str):
         self.f = open(path, "rb")
-        n = struct.unpack("<Q", self.f.read(8))[0]
-        self.base = 8 + n
-        self.h = json.loads(self.f.read(n))
+        try:
+            n = struct.unpack("<Q", self.f.read(8))[0]
+            self.base = 8 + n
+            self.h = json.loads(self.f.read(n))
+        except BaseException:
+            self.f.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.f.close()
 
     def rows(self) -> list[str]:
         return sorted({k.split("/")[0] for k in self.h if "/" in k})
@@ -144,9 +154,14 @@ def main(argv=None) -> int:
     url = a.url.rstrip("/")
     with urllib.request.urlopen(url + "/v1/models", timeout=60) as r:
         model = a.model or json.loads(r.read())["data"][0]["id"]
-    nat = TopK(a.native)
+    with TopK(a.native) as nat:
+        return evaluate(a, url, model, nat)
+
+
+def evaluate(a, url, model, nat: TopK) -> int:
     have = set(nat.rows())
-    recs = [json.loads(line) for line in open(a.panel) if line.strip()]
+    with open(a.panel, encoding="utf-8") as panel:
+        recs = [json.loads(line) for line in panel if line.strip()]
     rows, skipped = [], {"image": 0, "long": 0, "no_native": 0}
     t0 = time.time()
     for rec in recs:

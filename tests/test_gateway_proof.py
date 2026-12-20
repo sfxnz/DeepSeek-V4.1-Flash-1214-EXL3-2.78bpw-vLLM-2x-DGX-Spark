@@ -32,7 +32,7 @@ class ProofTests(unittest.TestCase):
         return rc, json.loads(output.getvalue())
 
     def test_opt_in_and_closed_failure(self):
-        for suite, size in (("gateway", 71), ("vision", 37)):
+        for suite, size in (("gateway", 71), ("vision", 37), ("boundary", 12)):
             rc, plan = self.cli("--suite", suite)
             self.assertEqual((rc, plan["expected"], plan["chat_requests"], plan["ok"]), (0, size, 0, None))
         with self.assertRaises(SystemExit) as exc, redirect_stderr(StringIO()):
@@ -131,6 +131,56 @@ class ProofTests(unittest.TestCase):
             rc, report = self.simulate(suite)
             self.assertEqual((rc, report["passed"], report["chat_requests"]), (0, total, requests), report)
             self.assertTrue(report["complete"] and report["ok"])
+
+    def boundary(self, errors=False):
+        cases = iter(zip(("HAT", "HAT", "HAT", "CAT", "SUN", "BOX", "PEN"),
+                         (1048, 1048, 212, 1048, 910, 1034, 1034), strict=True))
+        word, count = "", 0
+
+        def request(port, path, body=None, timeout=None):
+            nonlocal word, count
+            if path == "/v1/models":
+                return json.dumps({"data": [{"id": proof.MODEL}]})
+            if path == "/metrics":
+                return "vllm:num_requests_running 0\nvllm:num_requests_waiting 0\n"
+            if path == "/dsv41/render/chat":
+                word, count = next(cases)
+                return json.dumps({"prompt_token_ids": proof.OCR_IDS, "image_count": 1, "max_tokens": 64})
+            if path == "/tokenize":
+                self.assertNotIn("detail", body["messages"][0]["content"][1]["image_url"])
+                ids = proof.OCR_IDS[:22] + [129264] * (count - 24) + proof.OCR_IDS[23:]
+                if errors and word == "BOX":
+                    ids[22] = 129265  # Alignment pad, unchanged token count.
+                return json.dumps({"count": count, "tokens": ids})
+            self.assertEqual(path, proof.CHAT)
+            if body["messages"][0]["content"] == proof.api.SMOKE[0]:
+                return json.dumps(fake._chat_full(None, "323", [], False, False))
+            with self.log.open("a") as f:
+                f.write(ENCODE)
+            answer = {"CAT": "CHAT", "SUN": "SUM"}.get(word, word) if errors else word
+            n = count + int(errors and count == 212)
+            usage = dict(fake.USAGE, prompt_tokens=n, prompt_cache_miss_tokens=n, total_tokens=n + 1)
+            with patch.object(fake, "_usage", return_value=usage):
+                if body.get("stream"):
+                    return fake._chat_stream(None, answer, [], False, True)
+                return json.dumps(fake._chat_full(None, answer, [], False, False))
+
+        with patch.object(proof.Client, "request", side_effect=request):
+            return self.cli(*self.live, "--suite", "boundary")
+
+    def test_boundary(self):
+        rc, report = self.boundary()
+        self.assertEqual((rc, report["passed"], report["chat_requests"], report["render_requests"]),
+                         (0, 12, 8, 7), report)
+        self.assertIsNone(report["checks"]["ocr/hat_low"]["native_ids_ok"])
+        rc, report = self.boundary(errors=True)
+        self.assertEqual((rc, report["complete"], report["ok"]), (1, True, False), report)
+        self.assertEqual(report["failed"], ["ocr/hat_low", "challenge/cat_3023", "challenge/sun_3025", "ocr/box_589"])
+        self.assertEqual(report["sections"]["challenge"], {"passed": 1, "expected": 3})
+        self.assertEqual(report["sections"]["ocr"], {"passed": 2, "expected": 4})
+        self.assertFalse(report["checks"]["ocr/hat_low"]["budget_ok"])
+        self.assertFalse(report["checks"]["ocr/box_589"]["native_ids_ok"])
+        self.assertNotIn("CHAT", json.dumps(report))
 
     def test_wrong_needle_fails_complete_run(self):
         rc, report = self.simulate("gateway", wrong=True)

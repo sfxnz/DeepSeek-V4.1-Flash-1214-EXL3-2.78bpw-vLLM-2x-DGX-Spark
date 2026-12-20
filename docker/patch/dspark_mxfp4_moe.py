@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import importlib.machinery
 import importlib.util
+import math
 import os
 import sys
 import threading
@@ -192,6 +193,19 @@ def _reject_reason(
     return None
 
 
+def _verification_cosine(a, b) -> float | None:
+    """Return None for matching all-zero outputs, which cannot verify a nonzero route."""
+    import torch
+
+    norm_b = float(b.norm().item())
+    if not math.isfinite(norm_b):
+        # A corrupt reference cannot serve as a fallback.
+        raise RuntimeError(f"{LOG_DISARMED} nonfinite DeepGemmFP4Experts reference norm")
+    if norm_b == 0.0:
+        return None if torch.equal(a, b) else 0.0
+    return float(torch.nn.functional.cosine_similarity(a, b, dim=0).item())
+
+
 def install(env=None) -> str:
     env = os.environ if env is None else env
     if not enabled(env):
@@ -322,9 +336,8 @@ def install(env=None) -> str:
             a = out.float().flatten()
             b = ref.float().flatten()
             finite = bool(torch.isfinite(a).all().item())
-            norm_b = float(b.norm().item())
-            cos = 1.0 if norm_b == 0.0 else float(torch.nn.functional.cosine_similarity(a, b, dim=0).item())
-            if not finite or cos < 0.98:
+            cos = _verification_cosine(a, b)
+            if cos is not None and (not finite or not math.isfinite(cos) or cos < 0.98):
                 _DISARMED = True
                 print(
                     f"{LOG_DISARMED} self-check failed (M={x.shape[0]} finite={finite} cos={cos:.5f})",
@@ -333,11 +346,12 @@ def install(env=None) -> str:
                 if route_observer is not None:
                     route_observer(w1, tids, tw, fast=False)
                 return ref
-            _VERIFIED = True
-            print(
-                f"dsv41: dspark mxfp4 moe gemv verified vs DeepGemmFP4Experts (M={x.shape[0]} cos={cos:.5f})",
-                flush=True,
-            )
+            if cos is not None:
+                _VERIFIED = True
+                print(
+                    f"dsv41: dspark mxfp4 moe gemv verified vs DeepGemmFP4Experts (M={x.shape[0]} cos={cos:.5f})",
+                    flush=True,
+                )
 
         if route_observer is not None:
             route_observer(w1, tids, tw, fast=True)

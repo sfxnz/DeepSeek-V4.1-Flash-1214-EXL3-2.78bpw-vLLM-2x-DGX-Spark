@@ -146,6 +146,20 @@ case "${DSV41_VISION_NO_PAD:-auto}" in
   0|1) ;;
   *) echo "DSV41_VISION_NO_PAD must be auto, 0 or 1" >&2; exit 2 ;;
 esac
+# The API and EngineCore share one interpreter only on an explicit opt-in.
+# Keep an explicitly incompatible launch from masquerading as a successful run.
+case "${DSV41_API_INPROC:-0}" in
+  0) ;;
+  1)
+    DSV41_HEAD_INPROC="${DSV41_HEAD_INPROC:-1}"
+    DSV41_STARTUP_ZYGOTE="${DSV41_STARTUP_ZYGOTE:-0}"
+    if [[ "$DSV41_HEAD_INPROC" != 1 || "$DSV41_STARTUP_ZYGOTE" != 0 ]]; then
+      echo "DSV41_API_INPROC=1 requires DSV41_HEAD_INPROC=1 and DSV41_STARTUP_ZYGOTE=0" >&2
+      exit 2
+    fi
+    ;;
+  *) echo "DSV41_API_INPROC must be 0 or 1" >&2; exit 2 ;;
+esac
 DSV41_STARTUP_ZYGOTE="${DSV41_STARTUP_ZYGOTE:-1}"
 DSV41_DIRECT_LOADER="${DSV41_DIRECT_LOADER:-1}"
 DSV41_KV_PREALLOC_BYTES="${DSV41_KV_PREALLOC_BYTES:-0}"
@@ -367,11 +381,14 @@ FORWARD_ENVS=(
   DSV41_UMA_POOL_PACING=0
   DSV41_ROUTE_TRAFFIC=0
   DSV41_DSPARK_ROUTE_AUDIT=0
+  DSV41_DSPARK_RESIDENT=0
   DSV41_ENGRAM_DECODE_DIRECT=0
   DSV41_POST_LOAD_PINNED_TRIM=0
   DSV41_DSPARK_ANCHOR_ONLY_TAU=0
   DSV41_HEAD_INPROC=0
+  DSV41_API_INPROC=0
   DSV41_DSPARK_DEFER_VOCAB=0
+  DSV41_ASYM_EMBED=0
   DSV41_ROPE_RUNTIME=0
   DSV41_PRIORITY_GRAPHS=0
   DSV41_GRAPH_CONCURRENCY=
@@ -422,6 +439,26 @@ for fwd in "${FORWARD_ENVS[@]}"; do
     printf -v "$fwd_name" '%s' "${fwd#*=}"
   fi
 done
+
+# A different embedding split on each rank silently drops or doubles rows.
+# Require the TP2 launcher that forwards one environment and verifies both patch trees.
+case "$DSV41_ASYM_EMBED" in
+  0) ;;
+  1)
+    if [[ "$TP" != 2 || "$NNODES" != 2 || "$DSV41_PATCH_STRICT" != 1 ]]; then
+      echo "DSV41_ASYM_EMBED=1 requires TP=2 NNODES=2 DSV41_PATCH_STRICT=1." >&2
+      exit 1
+    fi
+    if [[ "$ORCHESTRATE" != auto && ! ( "${ROLE:-}" == worker && -n "${DSV41_LAUNCH_ID:-}" && -n "${DSV41_PATCH_SHA:-}" ) ]]; then
+      echo "DSV41_ASYM_EMBED=1 requires a paired launch from the head with ORCHESTRATE=auto." >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "DSV41_ASYM_EMBED must be 0 or 1." >&2
+    exit 1
+    ;;
+esac
 
 # Gateway container env (API_GATEWAY=1, head only), never the vLLM ranks'. Every env a gateway/*.py file
 # reads must be listed (tests check it). The upstream and the window follow VLLM_PORT and MAX_MODEL_LEN;
@@ -538,6 +575,32 @@ if [[ -z "${SPEC_CONFIG:-}" ]]; then
   esac
 fi
 
+if [[ "$DSV41_DSPARK_RESIDENT" != 0 ]]; then
+  if [[ "$SPEC" != dspark || "$TP" != 2 || "$NNODES" != 2 || "$DSV41_PATCH_STRICT" != 1 || "$DSV41_DSPARK_ROUTE_AUDIT" != 0 ]]; then
+    echo "DSV41_DSPARK_RESIDENT requires SPEC=dspark, TP=2, NNODES=2, DSV41_PATCH_STRICT=1 and DSV41_DSPARK_ROUTE_AUDIT=0." >&2
+    exit 1
+  fi
+  # Both ranks must enter the same optional CPU mask agreement at draft load.
+  if [[ "$ORCHESTRATE" != auto && ! ( "$ORCHESTRATE" == 0 && "${ROLE:-}" == worker &&
+        -n "${DSV41_LAUNCH_ID:-}" && -n "${DSV41_PATCH_SHA:-}" ) ]]; then
+    echo "DSV41_DSPARK_RESIDENT requires a paired launch from the head with ORCHESTRATE=auto." >&2
+    exit 1
+  fi
+  python3 -B - "$DSV41_DSPARK_RESIDENT" "$SPEC_CONFIG" <<'PY_RESIDENT'
+import json
+import re
+import sys
+
+# Worker preflight can run before the patch directory exists.
+parts = sys.argv[1].split(":")
+if len(parts) != 3 or any(not re.fullmatch(r"[0-9a-fA-F]{32}", p) or not int(p, 16) for p in parts):
+    raise SystemExit("DSV41_DSPARK_RESIDENT needs three nonzero 128-bit hex masks")
+spec = json.loads(sys.argv[2])
+if not isinstance(spec, dict) or spec.get("method") != "dspark":
+    raise SystemExit("DSV41_DSPARK_RESIDENT requires the DSpark speculator")
+PY_RESIDENT
+fi
+
 # Engram host snapshot capacities: each snapshot holds one decode step, so its request bound is
 # MAX_NUM_SEQS and its token bound is the widest decode verify width (speculative block + 1).
 DSV41_ENGRAM_RMAX="${DSV41_ENGRAM_RMAX:-$MAX_NUM_SEQS}"
@@ -582,8 +645,13 @@ case "$API_GATEWAY" in
     exit 1
     ;;
 esac
-# vLLM's API server: 0.0.0.0:PORT, or 127.0.0.1:VLLM_PORT behind the gateway.
-VLLM_API_HOST=0.0.0.0
+# Both API topologies support a local benchmark without a LAN listener.
+case "${API_LOCAL_ONLY:-0}" in
+  0) API_BIND_ADDRESS=0.0.0.0 ;;
+  1) API_BIND_ADDRESS=127.0.0.1 ;;
+  *) echo "API_LOCAL_ONLY must be 0 or 1" >&2; exit 1 ;;
+esac
+VLLM_API_HOST="$API_BIND_ADDRESS"
 VLLM_API_PORT="$PORT"
 if [[ "$API_GATEWAY" == 1 ]]; then
   if [[ "$VLLM_PORT" == "$PORT" ]]; then
@@ -1431,7 +1499,7 @@ start_gateway_bg() {
     --entrypoint python3 \
     "$IMAGE" \
     /opt/dsv41-gateway/dsv41_gateway.py \
-    --host 0.0.0.0 \
+    --host "$API_BIND_ADDRESS" \
     --port "$PORT" \
     --tokenizer "$SNAPSHOT_IN_CONTAINER/tokenizer.json" \
     --vision-no-pad "$DSV41_VISION_NO_PAD" \
@@ -1510,6 +1578,14 @@ if [[ "$ROLE" == worker && "${SKIP_LOCAL_PREFLIGHT:-0}" == 1 && -n "${DSV41_LAUN
     exit 1
   fi
 else
+  if [[ "$DSV41_ASYM_EMBED" == 1 && "$ROLE" != head ]]; then
+    echo "DSV41_ASYM_EMBED=1 requires the worker staged by the head." >&2
+    exit 1
+  fi
+  if [[ "$DSV41_DSPARK_RESIDENT" != 0 && "$ROLE" != head ]]; then
+    echo "DSV41_DSPARK_RESIDENT requires the worker staged by the head." >&2
+    exit 1
+  fi
   mkdir -p "$RUN_STATE"
   exec 8>"$RUN_STATE/launch.lock"
   flock -n 8 || { echo "Another launch is in progress." >&2; exit 1; }

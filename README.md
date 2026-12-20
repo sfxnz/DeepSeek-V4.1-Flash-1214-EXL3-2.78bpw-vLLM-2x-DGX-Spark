@@ -42,7 +42,7 @@ Use the same checkout on the head node to stop both ranks and the gateway. The s
 ./stop.sh
 ```
 
-[Reproduce the 71 gateway checks and 37 vision checks](docs/GATEWAY_PROOF.md) on an isolated local server. The [GB10 measurements and 1214 checks](docs/GB10_1214.md) cover distinct clients through C16, measured hardware limits, image order, tools, retrieval and open quality issues.
+[Reproduce 71 gateway checks, 37 vision checks and 11 parallel tool and schema checks](docs/GATEWAY_PROOF.md) on an isolated local server. The [GB10 measurements and 1214 checks](docs/GB10_1214.md) cover distinct clients through C16, measured hardware limits, image order, tools, retrieval and open quality issues.
 
 ## Historical performance on two DGX Sparks
 
@@ -114,6 +114,18 @@ The default 1214 launch uses the checkpoint's causal image layout. Each image oc
 
 ## Memory & KV Cache
 
+The [small TP2 validation run](docs/TP2_DIAGNOSTICS.md) combines the experimental switches below and checks direct and gateway cancellation. Use `API_LOCAL_ONLY=1` to bind the HTTP listener to `127.0.0.1` in either topology.
+
+`DSV41_API_INPROC=1 ./run.sh` is an experimental way to reduce duplicate Python memory on the head. It runs EngineCore and rank zero in dedicated threads in vLLM's API process. The optional gateway remains separate. The default is off. Opting in sets `DSV41_HEAD_INPROC=1` and `DSV41_STARTUP_ZYGOTE=0` when unset. Explicit conflicts stop the launch.
+
+The supported path uses the pinned vLLM image, one API server, two nodes, TP2 and DSpark. Unsupported topologies retain vLLM's process manager. Check the head log for `API in-process EngineCore engaged` and `head in-process worker engaged` with the same PID, plus `rank-zero local SHM event wakeups engaged`. A fallback fails `AUDIT=strict`. Recheck C1 and concurrent throughput for GIL contention before increasing KV allocation.
+
+Use `./stop.sh` as usual. The API main thread handles signals. Request cancellation, scheduler utilities and multimodal queues keep their vLLM protocol. A late GPU teardown can outlive the API's shutdown wait. The process stays alive until its core and worker finish. If the stop command times out, inspect the logs and retry `./stop.sh`.
+
+`DSV41_ASYM_EMBED=1` moves **630.625 MiB** of BF16 input weights from the head to the worker. It is off by default. Use it only when the worker has that additional headroom through startup, vision and prefill. The total weight footprint stays the same. Start from the head with the standard paired launcher, for example `DSV41_ASYM_EMBED=1 AUDIT=strict ./run.sh`.
+
+The head owns token IDs 0 through 63 and the worker owns 64 through 129,279. DSpark shares this table. The output head keeps its equal shards. Each valid ID has exactly one owner and the other rank contributes zeros to the existing TP sum. The CPU checker models this mapping for the whole vocabulary. It does not measure GPU performance or establish end-to-end output parity.
+
 `DSV41_ROPE_RUNTIME=1` builds both FP32 position tables for the configured `MAX_MODEL_LEN`. A 65,536-token launch materialized 32 MiB of tables per rank, saving 480 MiB. At 500,000 tokens the calculated saving is 267.86 MiB. The full 1,048,576-token window keeps every row. The frequency calculation uses the original model configuration at every length.
 
 The lazy-vision 1214 model reported about **98.66 GiB** per rank at load on the tested e23-1214 image. The Engram tables stay on NVMe. Both ranks load the vision encoder and aligner on demand. Budget for their temporary weights (about 926 MiB per rank with the standard path), activations, CUDA graphs, driver memory, pinned buffers and host processes. On GB10 they all draw from the same memory pool. Check both hosts for swap-out and memory pressure before and during prefill, decode and image requests.
@@ -127,6 +139,18 @@ The [KV capacity audit](docs/KV_CAPACITY_AUDIT.md) gives the planner inputs. Wit
 The [campaign history](docs/BASELINE_1214.md#campaign-variants) includes gateway, draft, vision and memory trade-offs. Several older C8 and C16 results were collected with four scheduler slots. Use `--distinct` and check observed running requests for full-concurrency comparisons.
 
 `PREFIX_CACHE_RETENTION_INTERVAL` has no effect on these planner counts. Optional NVMe offload is excluded from the resident capacity figures.
+
+### Test optional DSpark expert residency
+
+[Draft expert residency](docs/DSPARK_RESIDENCY.md) uses a calibrated subset of MXFP4 experts on both ranks. It is disabled by default. Only the proposal changes. Run the CPU regressions with PyTorch installed.
+
+```bash
+CUDA_VISIBLE_DEVICES='' python3 -B -m unittest discover -s tests -p 'test_dspark_resident*.py'
+```
+
+1. Collect full-residency route counters and freeze the selection before evaluating new inputs.
+2. On both TP ranks, compare the selected packed weights and scales byte for byte against the full load. Exercise retained, mixed and all-missing routes in the M16 GEMV and M33 DeepGEMM paths.
+3. Disable instrumentation and bracket throughput, acceptance and memory tests at C1, C4, C8 and C16 with full-residency controls. Check numerical quality, long-context retrieval, tool calls, structured responses and vision before using the setting.
 
 ## Reference & Advanced Usage
 
@@ -270,8 +294,11 @@ The base image is `vllm/vllm-openai:deepseekv41-flash-0909@sha256:d84a123255b822
 
 - `startup_tp_guard.py` uses the [vLLM GPU worker and PyNccl interfaces](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm) at 179dd0fa9 (Apache-2.0) to keep the follower responsive to shutdown during its startup profile.
 - `head_inproc.py` implements vLLM's `MultiprocExecutor` and `WorkerProc` startup and shutdown protocol, including the `MessageQueue` and `SpinCondition` shared-memory wakeup contract.
+- `api_inproc.py` uses the [vLLM project's EngineCoreProc, CoreEngineProcManager and AsyncMPClient](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/v1/engine) interfaces at `179dd0fa9` (Apache-2.0). `python3 tests/check_api_inproc_native.py /path/to/vllm` checks the pinned methods from a local package source tree. The CPU check used Brian Granger and Min Ragan-Kelley's [PyZMQ 27.3.0](https://github.com/zeromq/pyzmq) and Jim Crist-Harif's [msgspec 0.23.0](https://github.com/msgspec/msgspec), both BSD-3-Clause.
+- `asymmetric_embedding.py` targets the [vLLM vocabulary embedding](https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/model_executor/layers/vocab_parallel_embedding.py) and DSpark sharing interfaces at `179dd0fa9` (Apache-2.0). `tests/check_asymmetric_native.py` executes selected methods from that local source with CPU stand-ins.
 - `rope_runtime.py` uses the [vLLM DeepSeek-V4.1 RoPE builder](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/models/deepseek_v4_1/common) and `DeepseekV4ScalingRotaryEmbedding` from `179dd0fa9` (Apache-2.0). `tests/check_rope_native.py` reads those methods from a local copy of the same source.
 - `priority_graphs.py` uses the target and DSpark capture and dispatch interfaces. `dspark_alias.py` uses the shared vocabulary loader. The fused prefill adapters use the math in `fused_inv_rope_fp8_quant.py`.
+- `dspark_resident.py` uses the pinned DSpark loader and DeepGEMM FP4 interfaces. The selector consumes anonymous draft route counters.
 - `dspark_route_audit.py` relies on vLLM's draft query layout. `vision_rank0_only.py` uses its DeepSeek-V4.1 vision modules and `AutoWeightsLoader`.
 - The e23-1214 gateway reads image dimensions with [Pillow 12.3.0](https://github.com/python-pillow/Pillow/tree/12.3.0) (MIT-CMU). CPU tests also covered [Pillow 10.2.0](https://github.com/python-pillow/Pillow/tree/10.2.0) (HPND) and [Pillow 13.0.0](https://github.com/python-pillow/Pillow/tree/13.0.0) (MIT-CMU). Its token calculation follows the DeepSeek 1214 reference below and the EXIF orientation handling in vLLM `179dd0fa9` (Apache-2.0).
 - `vision_1214.py` follows DeepSeek's [1214 image processor](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/8108c1f477ea07125394e8be834696f6f9b13cfe/inference/image_processor.py) and [causal attention](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/8108c1f477ea07125394e8be834696f6f9b13cfe/inference/model.py) (MIT). It configures `vllm/models/deepseek_v4_1/common/mm_preprocess.py` from the pinned vLLM `179dd0fa9` image (Apache-2.0).

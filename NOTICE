@@ -53,6 +53,18 @@ pinned image's implementation and interfaces.
   EOF protocol in vllm/v1/executor/multiproc_executor.py. Its local wakeup
   adapter follows the MessageQueue and SpinCondition shared-memory protocol
   in vllm/distributed/device_communicators/shm_broadcast.py.
+- api_inproc.py uses the vLLM project EngineCoreProc, CoreEngineProcManager
+  and AsyncMPClient interfaces at 179dd0fa9 (Apache-2.0).
+  https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/v1/engine
+  tests/check_api_inproc_native.py reads these methods from local source.
+  The CPU check imports two external BSD-3-Clause test dependencies.
+  PyZMQ 27.3.0, Brian Granger and Min Ragan-Kelley
+  https://github.com/zeromq/pyzmq
+  msgspec 0.23.0, Jim Crist-Harif
+  https://github.com/msgspec/msgspec
+- asymmetric_embedding.py uses the vLLM 179dd0fa9 vocabulary embedding,
+  DSpark model sharing and V2 runner interfaces. tests/check_asymmetric_native.py
+  reads the constructor, loader and lookup from a supplied vLLM source tree.
 - rope_runtime.py uses the DeepSeek-V4.1 RoPE builder and
   DeepseekV4ScalingRotaryEmbedding interfaces in vLLM 179dd0fa9.
   tests/check_rope_native.py compares the pinned cache and key methods
@@ -60,6 +72,9 @@ pinned image's implementation and interfaces.
 - priority_graphs.py filters the target and DSpark FULL graph descriptors
   at GPUModelRunner.capture_model and preserves vLLM's dispatch fallback.
   dspark_alias.py uses load_dspark_model's shared embedding and LM head.
+- dspark_resident.py and its tests use the DSpark loader, MXFP4
+  quantization method and DeepGEMM FP4 expert interfaces. The selector
+  reads the anonymous route audit format.
 - dspark_route_audit.py uses the DSpark query and padding layout.
   vision_rank0_only.py uses AutoWeightsLoader and the DeepSeek-V4.1
   vl_model interfaces for deferred and streamed vision weights.

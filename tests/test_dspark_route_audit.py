@@ -31,6 +31,22 @@ def draft(*addresses):
 
 
 class RouteTest(unittest.TestCase):
+    def test_gemv_all_miss_does_not_verify_arbitrary_outputs(self):
+        ref = Mock()
+        fake = Mock()
+        fake.equal.side_effect = lambda a, b: a is b
+        with patch.dict(sys.modules, {"torch": fake}):
+            ref.norm.return_value.item.return_value = 0.0
+            self.assertIsNone(gemv._verification_cosine(ref, ref))
+            self.assertEqual(gemv._verification_cosine(object(), ref), 0.0)
+            for invalid in (float("nan"), float("inf")):
+                ref.norm.return_value.item.return_value = invalid
+                with self.assertRaisesRegex(RuntimeError, "nonfinite"):
+                    gemv._verification_cosine(object(), ref)
+            ref.norm.return_value.item.return_value = 1.0
+            fake.nn.functional.cosine_similarity.return_value.item.return_value = 0.999
+            self.assertEqual(gemv._verification_cosine(object(), ref), 0.999)
+
     def test_off_by_default(self):
         self.assertIsNone(audit.install({}))
         self.assertIsNone(audit.install({audit.ENV: "0"}))
