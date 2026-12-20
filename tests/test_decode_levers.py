@@ -263,16 +263,35 @@ class WiringTests(unittest.TestCase):
     def test_sitecustomize_calls_install_once_at_the_end(self):
         site = (ROOT / "docker/patch/sitecustomize.py").read_text()
         self.assertEqual(site.count('__import__("decode_levers").install()'), 1)
-        self.assertIn(
-            '_on_import("vllm.v1.worker.gpu_worker", "decode_levers", lambda: __import__("decode_levers").install())',
-            site,
-        )
+        hooks = [s for s in ast.parse(site).body if isinstance(s, ast.Expr)
+                 and isinstance(s.value, ast.Call) and getattr(s.value.func, "id", None) == "_on_import"
+                 and getattr(s.value.args[1], "value", None) == "decode_levers"]
+        self.assertEqual(len(hooks), 1)
+        source = compile(ast.Module(body=hooks, type_ignores=[]), "sitecustomize.py", "exec")
+        for key in (None, "DSV41_RMIX_REQUIRED", "DSV41_MOE_RMIX_FIXED", "DSV41_MOE_RMIX_FP16_DN"):
+            hook = mock.Mock()
+            exec(source, {"os": types.SimpleNamespace(environ={key: "1"} if key else {}), "_on_import": hook})
+            hook.assert_called_once_with("vllm.v1.worker.gpu_worker", "decode_levers",
+                                         mock.ANY, required=bool(key))
         # Importing the module must not pull anything beyond the stdlib.
         tree = ast.parse((ROOT / "docker/patch/decode_levers.py").read_text())
         top = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
         mods = {a.name for n in top if isinstance(n, ast.Import) for a in n.names}
         mods |= {n.module for n in top if isinstance(n, ast.ImportFrom)}
         self.assertEqual(mods, {"__future__", "os", "pathlib"})
+
+    def test_requested_mixed_k_install_error_reaches_required_hook(self):
+        env = {"DSV41_MOE_PREFILL_TC": "1"}
+        boom = RuntimeError("requested mixed-K prefill requires lazy EXL3 scratch metadata")
+        tc = types.SimpleNamespace(install=mock.Mock(side_effect=boom))
+        with mock.patch.dict(sys.modules, {"moe_prefill_tc": tc}), redirect_stdout(StringIO()) as report:
+            dl.install(env)
+            self.assertIn("lever is OFF", report.getvalue())
+            with self.assertRaisesRegex(RuntimeError, "requires DSV41_MOE_PREFILL_TC"):
+                dl.install({"DSV41_RMIX_REQUIRED": "1", "DSV41_MOE_PREFILL_TC": "0"})
+            for flag in ("DSV41_RMIX_REQUIRED", "DSV41_MOE_RMIX_FIXED", "DSV41_MOE_RMIX_FP16_DN"):
+                with self.assertRaisesRegex(RuntimeError, "requires lazy"):
+                    dl.install({**env, flag: "1"})
 
     def test_woa_prepack_warns_on_image_without_stage(self):
         import tempfile

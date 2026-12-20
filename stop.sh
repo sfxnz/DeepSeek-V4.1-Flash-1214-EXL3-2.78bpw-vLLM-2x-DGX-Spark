@@ -111,6 +111,25 @@ fence_admissions() {
   fi
 }
 
+# A reply can reach the client before an asynchronous speculative batch
+# finishes on both devices. Ask the fenced engine to wait for its workers.
+# Only the admission inode and this request carry the per-attempt challenge.
+fence_workers() {
+  local loopback="$1" deadline="$2" nonce remaining
+  nonce="$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')"
+  [[ "$nonce" =~ ^[0-9a-f]{32}$ ]] || return 1
+  # fd 7 is exclusively locked and positioned just after "draining\n".
+  printf 'barrier:%s\n' "$nonce" >&7
+  remaining=$((deadline - SECONDS))
+  if (( remaining <= 0 )) || ! printf 'X-DSV41-Drain: %s\n' "$nonce" |
+    curl -q -fsS --noproxy '*' --max-time "$remaining" --header @- \
+      --write-out ':%{http_code}' "$loopback/load" 2>/dev/null |
+    cmp -s - <(printf 'dsv41-drained:%s:200' "$nonce"); then
+    echo "Worker synchronization unconfirmed. Admissions closed. No ranks stopped. Retry ./stop.sh." >&2
+    return 1
+  fi
+}
+
 # Scheduler metrics alone can stay at zero during tokenization and the first
 # prefill. Confirm API load too. Fail closed on stale or malformed responses.
 drain_engine() {
@@ -137,6 +156,7 @@ drain_engine() {
         if [[ "$load" == *-* ]]; then
           echo "WARNING: negative vLLM /load after disconnect. ASGI drained and scheduler idle." >&2
         fi
+        fence_workers "$loopback" "$deadline" || return 1
         return 0
       fi
     else

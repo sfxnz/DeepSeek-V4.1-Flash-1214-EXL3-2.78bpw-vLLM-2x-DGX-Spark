@@ -271,6 +271,13 @@ class DirectExl3ChunkScatter:
         s_tuple = tuple(int(d) for d in shape)
         if not 0 <= tp_rank < tp_size or local_id < 0:
             raise ValueError("Invalid EXL3 TP geometry or local expert index")
+        if slot.suffix in ("mcg", "mul1"):
+            # e23 keeps a trailing singleton after selecting one expert and projection.
+            # Validate the pair axis before indexing so w3 cannot spill into the next expert.
+            valid_tail = ((2,), (2, 1)) if shard_id in ("w1", "w3") else ((), (1,))
+            if (dt_str != "I32" or es != 4 or nbytes != 4 or s_tuple not in ((), (1,))
+                    or not slot.shape or slot.shape[1:] not in valid_tail):
+                return None, None, False
         is_pool = slot.suffix == "trellis" and len(slot.shape) == 1
         if is_pool:
             offset, dest_shape = _rmix_slot(slot.owner, slot.param, local_id, shard_id)
@@ -284,8 +291,6 @@ class DirectExl3ChunkScatter:
                 dst_byte_off = local_id * slot.strides_bytes[0] + shard_idx * slot.strides_bytes[1]
                 dest_shape = slot.shape[2:]
             if slot.suffix in ("mcg", "mul1"):
-                if es != 4 or nbytes < 4 or dest_shape != ():
-                    return None, None, False
                 shard_op, elem_bytes, dim0, dim1 = SHARD_OP_SCALAR_I32, 4, 1, 1
             elif slot.suffix == "trellis":
                 if (
@@ -328,8 +333,6 @@ class DirectExl3ChunkScatter:
                 dst_byte_off = local_id * slot.strides_bytes[0]
                 dest_shape = slot.shape[1:]
             if slot.suffix in ("mcg", "mul1"):
-                if es != 4 or nbytes < 4 or dest_shape != ():
-                    return None, None, False
                 shard_op, elem_bytes, dim0, dim1 = SHARD_OP_SCALAR_I32, 4, 1, 1
             elif slot.suffix == "trellis":
                 if (
@@ -1158,7 +1161,27 @@ def install_exl3_fast_load() -> str:
                 fused_err = repr(exc)
                 layer._exl3_ptrs = None
 
-        if (fused_ok and has_native and getattr(layer, "_exl3_is_rmix", False)
+        # The plugin can bypass apply_exl3_fused_moe altogether for a single
+        # layer. Its Python loop cannot implement the requested split arithmetic.
+        if getattr(layer, "_exl3_is_rmix", False) and "1" in (
+                os.environ.get("DSV41_MOE_RMIX_FIXED"), os.environ.get("DSV41_MOE_RMIX_FP16_DN")):
+            if not (fused_ok and has_exllamav3 and exl3_mod.fused_moe_enabled()
+                    and getattr(layer, "_exl3_ptrs", None) and getattr(layer, "_dsv41_temps_key", None)):
+                raise RuntimeError(f"requested mixed-K prefill requires fused EXL3 dispatch and lazy scratch: "
+                                   f"{fused_err or 'missing pointers, scratch or exl3_moe'}")
+
+        if (fused_ok and getattr(layer, "_exl3_is_rmix", False)
+                and os.environ.get("DSV41_RMIX_REQUIRED") == "1"
+                and (os.environ.get("VLLM_EXL3_MOE_KERNEL", "").strip().lower() == "exllamav3"
+                     or os.environ.get("DSV41_P2B_COOP", "2") != "2")):
+            try:
+                import moe_prefill_tc
+                import rmix_audit
+
+                rmix_audit.observe(moe_prefill_tc, layer, tc=True)
+            except Exception as exc:
+                print(f"dsv41: tc rmix audit DISABLED ({exc!r})", flush=True)
+        elif (fused_ok and has_native and getattr(layer, "_exl3_is_rmix", False)
                 and os.environ.get("DSV41_P2B_COOP") == "2"):
             try:
                 import rmix_audit

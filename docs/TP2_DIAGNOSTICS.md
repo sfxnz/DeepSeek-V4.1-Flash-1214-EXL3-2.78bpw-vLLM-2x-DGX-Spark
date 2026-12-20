@@ -19,6 +19,13 @@ index before setting `SNAPSHOT_SHA` to that local alias.
 
 ## Launch
 
+Keep `share=0` for the control. Set `share=1` before the launch for the
+experimental [text prefill scheduler](../README.md#sharing-long-text-prefills).
+Check this value in the same shell. Leave all other settings unchanged between
+launches. The 384 MiB pool is a test configuration. It does not guarantee room
+for eight arbitrary requests, or for eight clients using the whole 65,536-token
+window.
+
 In one shell on the head, keep the lock until both servers have stopped.
 Omit the lock commands when an outer runner already owns it.
 
@@ -28,7 +35,7 @@ flock 9
 mask=59eaf77fb7e5aff7ff9fee9efdbae9fd:4e5fb0360605fcd565baeac1df2c0c8a:85d080e761bb600c0c390080083bfe42
 API_LOCAL_ONLY=1 API_GATEWAY=1 PORT=8000 VLLM_PORT=8001 \
 AUTO_BUILD_IMAGE=0 SKIP_DOWNLOAD=1 DROP_HOST_CACHES=0 WARMUP=0 \
-DSV41_PATCH_STRICT=1 AUDIT=strict \
+DSV41_PATCH_STRICT=1 AUDIT=strict DSV41_SCHED_FAIR_PREFILL="${share:-0}" \
 MAX_MODEL_LEN=65536 MAX_NUM_SEQS=16 MAX_NUM_BATCHED_TOKENS=2048 \
 KV_CACHE_MEMORY=402653184 DSV41_KV_PREALLOC_BYTES=0 MM_PROCESSOR_CACHE_GB=0 \
 DSV41_UMA_POOL_PACING=1 DSV41_POST_LOAD_PINNED_TRIM=1 DSV41_ROPE_RUNTIME=1 \
@@ -71,6 +78,48 @@ python3 tests/check_api_cancel.py --port 8001 --gateway-port 8000
 python3 tests/gateway_proof.py --live --suite gateway --head-log .run-state/gateway-proof.log
 python3 tests/gateway_proof.py --live --suite vision --head-log .run-state/gateway-proof.log
 ```
+
+### Eight independent contexts
+
+Use a fresh engine for each wave, with the same lock and memory checks as
+above. For this experiment use the direct listener. Keep other clients,
+including the API test suite, off both listeners. Start with 12,288 prompt
+tokens per client. This short output budget tests simultaneous input
+residency. It does not test a full 512-token reply budget.
+
+```bash
+python3 benches/residency.py --run --port 8001 --concurrency 8 \
+  --prompt-tokens 12288 --output-tokens 64
+```
+
+Repeat a control, candidate and return control with the same prompt and
+output sizes. Confirm `fair prefill armed` at startup and `fair prefill engaged`
+in the head log during a sharing wave. The first confirms installation. Only
+the second establishes a reduced per-request chunk. Read the active and
+waiting counts, preemptions, occupancy, committed lower bounds and exact
+retrieval together. Keep the requested output allowance fixed. The scheduler
+uses it when estimating remaining cache demand. A delayed eighth arrival or
+a different allowance can change which requests fit.
+
+### Decode across four widths
+
+For separate performance measurements, use a fresh, quiet launch and send
+natural-stop requests. Choose a new output file for each launch. The direct
+listener bypasses gateway overhead.
+
+```bash
+python3 bench_decode.py --url http://127.0.0.1:8001/v1/chat/completions \
+  --metrics-url http://127.0.0.1:8001/metrics --phase prose_long \
+  --distinct --max-tokens 200 --runs 6 --concurrency 1 4 8 16 \
+  --jsonl "decode-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
+```
+
+Discard runs with contention or swap-out. Check the observed number of
+running requests, prompt reuse, output flags and actual token counts in
+each cell. Measure gateway behavior and long-document prefill separately.
+Repeat the same three-launch comparison before claiming a benefit.
+
+## Shutdown
 
 Check every result, wait for outstanding requests to complete, then stop
 the pair in the control shell.

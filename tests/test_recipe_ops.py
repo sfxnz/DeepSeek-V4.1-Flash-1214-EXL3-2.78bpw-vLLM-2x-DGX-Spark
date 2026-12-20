@@ -223,6 +223,125 @@ class EnvForwardingTests(unittest.TestCase):
                 self.assertIsNone(failed["head"])
                 self.assertIsNone(failed["worker"])
 
+    @staticmethod
+    def _per_expert_snapshot():
+        key = f"hf/hub/{HUB_DIRNAME}/snapshots/{HUB_REV}/config.json"
+        layout = {"0": {"gu": [3, 4], "d": [2, 4]}}
+        q = {"quant_method": "exl3", "expert_bits_per_expert": layout}
+        return {"make_snapshot": False, "home_files": {key: json.dumps({"quantization_config": q}).encode()}}
+
+    def test_mixed_k_preflight_required_with_both_options_off(self) -> None:
+        container_env, dry_run, _ = _harness()
+        snap = self._per_expert_snapshot()
+        for key, bad in (("DSV41_MOE_PREFILL_TC", "0"), ("DSV41_MOE_PREFILL_FP8", "0"),
+                         ("DSV41_MOE_PREFILL_FP8", "2"), ("DSV41_PATCH_STRICT", "0"),
+                         ("DSV41_FAST_LOAD", "0")):
+            with self.subTest(key=key, value=bad):
+                result = dry_run(**snap, **{key: bad})
+                self.assertNotEqual(result["returncode"], 0)
+                self.assertIn("Per-expert mixed-K requires", result["stderr"])
+                self.assertIsNone(result["head"])
+                self.assertIsNone(result["worker"])
+        result = dry_run(**snap, DSV41_RMIX_REQUIRED="0", VLLM_EXL3_MOE_KERNEL="auto")
+        self.assertEqual(result["returncode"], 0, result["stderr"])
+        for rank in ("head", "worker"):
+            self.assertEqual(container_env(result[rank])["DSV41_RMIX_REQUIRED"], "1")
+        result = dry_run(DSV41_RMIX_REQUIRED="1", DSV41_MOE_PREFILL_TC="0", DSV41_MOE_PREFILL_FP8="0")
+        self.assertEqual(result["returncode"], 0, result["stderr"])
+        for rank in ("head", "worker"):
+            self.assertEqual(container_env(result[rank])["DSV41_RMIX_REQUIRED"], "0")
+        result = dry_run(DSV41_MOE_PREFILL_BF16_OUT="0", DSV41_MOE_RMIX_FIXED="1")
+        self.assertNotEqual(result["returncode"], 0)
+        self.assertIn("require an EXL3 per-expert", result["stderr"])
+        self.assertIsNone(result["head"])
+        self.assertIsNone(result["worker"])
+
+    def test_mixed_k_generated_graphs_follow_native_dispatch_on_both_ranks(self) -> None:
+        container_env, dry_run, image_and_args = _harness()
+        snap = self._per_expert_snapshot()
+        for opts in (dict(DSV41_P2B_COOP="0"), dict(DSV41_P2B_COOP="1", ENFORCE_EAGER="1"),
+                     dict(VLLM_EXL3_MOE_KERNEL="exllamav3")):
+            with self.subTest(opts=opts):
+                result = dry_run(**snap, **opts, DSV41_PRIORITY_GRAPHS="1", MAX_NUM_SEQS="16")
+                self.assertEqual(result["returncode"], 0, result["stderr"])
+                for rank in ("head", "worker"):
+                    _, args = image_and_args(result[rank])
+                    self.assertIn("--enforce-eager", args)
+                    self.assertNotIn("--compilation-config", args)
+                    self.assertEqual(args[args.index("--max-num-seqs") + 1], "16")
+                    self.assertEqual(container_env(result[rank])["DSV41_PRIORITY_GRAPHS"], "0")
+        renamed = {"MODEL": "local/copy", "make_snapshot": False,
+                   "home_files": {key.replace(HUB_DIRNAME, "models--local--copy"): body
+                                  for key, body in snap["home_files"].items()}}
+        default = [1, 5, 6, 10, 12, 15, 18, 20, 24]
+        custom = '{"cudagraph_mode":"PIECEWISE","cudagraph_capture_sizes":[1,8,17]}'
+        for opts, sizes in ((dict(**snap, VLLM_EXL3_MOE_KERNEL="auto"), default),
+                            (dict(**snap, DSV41_P2B_WIDE="0"), [1, 5, 6]),
+                            (dict(**renamed, DSV41_P2B_WIDE="0"), [1, 5, 6]),
+                            (dict(**snap, DSV41_P2B_WIDE="0", COMPILATION_CONFIG=custom), [1, 8, 17]),
+                            (dict(DSV41_P2B_WIDE="0", DSV41_P2B_COOP="0"), default)):
+            with self.subTest(sizes=sizes):
+                result = dry_run(**opts)
+                self.assertEqual(result["returncode"], 0, result["stderr"])
+                for rank in ("head", "worker"):
+                    _, args = image_and_args(result[rank])
+                    self.assertNotIn("--enforce-eager", args)
+                    config = args[args.index("--compilation-config") + 1]
+                    self.assertEqual(json.loads(config)["cudagraph_capture_sizes"], sizes)
+                    if "COMPILATION_CONFIG" in opts:
+                        self.assertEqual(config, custom)
+
+    def test_generated_exl3_plan_can_fall_back_without_losing_scheduler_slots(self) -> None:
+        container_env, dry_run, image_and_args = _harness()
+        tiers = "1-2:5,3-4:3,5-8:2,9-16:1"
+        for levels, wide, priority, schedule, expected in (
+            ("8,16", "1", "1", "0", None),
+            ("8,16", "1", "0", "0", None),
+            ("4,8,16", "0", "1", "0", None),
+            ("4,8,16", "0", "0", "0", None),
+            ("6", "1", "1", "0", None),
+            ("6", "1", "0", "0", [1, 30]),
+            ("1,4,8", "0", "1", "0", [1, 5, 6]),
+            ("8,16", "1", "1", tiers, [1, 16, 24, 32]),
+        ):
+            with self.subTest(levels=levels, wide=wide, priority=priority, schedule=schedule):
+                result = dry_run(**self._per_expert_snapshot(), MAX_NUM_SEQS="16",
+                                 DSV41_P2B_WIDE=wide, DSV41_GRAPH_CONCURRENCY=levels,
+                                 DSV41_PRIORITY_GRAPHS=priority, NUM_SPECULATIVE_TOKENS_PER_BATCH=schedule)
+                self.assertEqual(result["returncode"], 0, result["stderr"])
+                for rank in ("head", "worker"):
+                    _, args = image_and_args(result[rank])
+                    self.assertEqual(args[args.index("--max-num-seqs") + 1], "16")
+                    self.assertEqual(container_env(result[rank])["DSV41_PRIORITY_GRAPHS"],
+                                     "0" if expected is None else priority)
+                    if expected is None:
+                        self.assertIn("--enforce-eager", args)
+                        self.assertNotIn("--compilation-config", args)
+                    else:
+                        self.assertNotIn("--enforce-eager", args)
+                        config = args[args.index("--compilation-config") + 1]
+                        self.assertEqual(json.loads(config)["cudagraph_capture_sizes"], expected)
+
+    def test_mixed_k_order_and_precision_on_each_rank(self) -> None:
+        container_env, dry_run, _ = _harness()
+        for fixed, dn in (("1", "0"), ("0", "1"), ("1", "1")):
+            result = dry_run(**self._per_expert_snapshot(), DSV41_MOE_PREFILL_BF16_OUT="0",
+                             DSV41_MOE_RMIX_FIXED=fixed, DSV41_MOE_RMIX_FP16_DN=dn)
+            self.assertEqual(result["returncode"], 0, result["stderr"])
+            for rank in ("head", "worker"):
+                env = container_env(result[rank])
+                self.assertEqual(env["DSV41_MOE_RMIX_FIXED"], fixed)
+                self.assertEqual(env["DSV41_MOE_RMIX_FP16_DN"], dn)
+        for bad in (dict(DSV41_PATCH_STRICT="0"), dict(DSV41_MOE_RMIX_FIXED="2"),
+                    dict(DSV41_MOE_PREFILL_TC="0"),
+                    dict(DSV41_MOE_PREFILL_BF16_OUT="1"), dict(DSV41_MOE_PREFILL_FP8="0")):
+            env = dict(DSV41_MOE_PREFILL_BF16_OUT="0", DSV41_MOE_RMIX_FIXED="1")
+            result = dry_run(**{**env, **bad})
+            self.assertNotEqual(result["returncode"], 0)
+            self.assertIn("DSV41_MOE_RMIX", result["stderr"])
+            self.assertIsNone(result["head"])
+            self.assertIsNone(result["worker"])
+
     def test_every_patch_env_read_is_forwarded(self) -> None:
         reads = _patch_env_reads()
         self.assertIn("DSV41_ENGRAM_WILLNEED", reads)
@@ -456,6 +575,8 @@ ENGAGED_LOG = "\n".join(
         "(Worker_TP0 pid=1) dsv41: indexer weights_proj GEMV self-check bit-exact",
         # widen_p2b_kbits.py plugin line, one per routed-expert layer (the stub pack is K 2/2)
         "(Worker_TP0 pid=1) dsv41: exl3 routed experts K_gu/K_d=2/2 layer 0 (bits)",
+        # Both sparse indexer changes must be active.
+        "dsv41: packed indexer gather armed, prefill logits release armed (gather rewritten, logits rewritten)",
         # 1214 chat-encoder parity (sitecustomize, every process)
         "dsv41: chat encoder 1214 parity engaged (encoding rewritten, tokenizer rewritten)",
         # api-parity 16-bit grayscale images, DSV41_IMAGE_16BIT_GRAY=1 (sitecustomize, every process)
@@ -1207,6 +1328,27 @@ class StopTests(unittest.TestCase):
                 "curl": r"""
 [ -s "$ADMISSION" ] || exit 22
 case "$*" in
+  *'--header @-'*127.0.0.1:12345/load)
+    echo fence >>"$EVENTS"
+    IFS= read -r header
+    nonce=${header#X-DSV41-Drain: }
+    [ "$header" != "$nonce" ]
+    [ "${#nonce}" = 32 ]
+    printf 'draining\nbarrier:%s\n' "$nonce" | cmp -s - "$ADMISSION"
+    # An active ASGI writer or another shutdown must remain excluded.
+    if flock -sn "$ADMISSION" true; then exit 22; fi
+    case "$*" in *"$nonce"*) exit 22 ;; esac
+    case "${FENCE:-ok}" in
+      pending) exit 28 ;;
+      wrong) printf 'dsv41-drained:stale:200'; exit 0 ;;
+      unsupported) printf '{"server_load":0}:200'; exit 0 ;;
+      partial) printf 'dsv41-drained:%s:200' "$nonce"; exit 18 ;;
+      redirect) printf 'dsv41-drained:%s:302' "$nonce"; exit 0 ;;
+      extra) printf 'dsv41-drained:%s\n:200' "$nonce"; exit 0 ;;
+    esac
+    echo synchronized >>"$EVENTS"
+    printf 'dsv41-drained:%s:200' "$nonce"
+    exit 0 ;;
   *127.0.0.1:12345/load)
     echo load >>"$EVENTS"
     case "${DRAIN:-idle}" in
@@ -1336,11 +1478,25 @@ esac
     def test_gateway_drains_before_concurrent_ranks(self) -> None:
         proc, events = self.stop(BARRIER="1")
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertLess(events.index("metrics"), events.index("fence"))
+        self.assertLess(events.index("fence"), events.index("synchronized"))
         for rank in ("head", "worker"):
             stop = events.index(f"{rank} stop --signal SIGTERM --time -1 model")
             self.assertLess(events.index("head rm gw"), stop)
+            self.assertLess(events.index("synchronized"), stop)
             self.assertLess(stop, events.index(f"{rank} rm model"))
         self.assertFalse(any("other" in line or "old" in line for line in events))
+
+    def test_idle_gauges_do_not_prove_worker_completion(self) -> None:
+        for mode in ("pending", "wrong", "unsupported", "partial", "redirect", "extra"):
+            with self.subTest(mode=mode):
+                proc, events = self.stop(FENCE=mode)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("Worker synchronization unconfirmed", proc.stderr)
+                self.assertEqual(events.count("fence"), 1)
+                self.assertLess(events.index("metrics"), events.index("fence"))
+                self.assertNotIn("ssh", events)
+                self.assertFalse(any(x.endswith(" model") and " stop " in x for x in events))
 
     def test_no_remove_after_stop_failure(self) -> None:
         for failed in ("head-gw", "head-model", "worker-model"):
@@ -1588,7 +1744,7 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertEqual(_recipe()["serve"]["env"]["NUM_SPECULATIVE_TOKENS_PER_BATCH"], "0")
         self.assertIn("spec_tokens=5", proc.stdout)
         self.assertIn('"cudagraph_capture_sizes":[1,5,6,10,12,15,18,20,24]', proc.stdout)
-        self.assertIn("seqs=128", proc.stdout)  # vLLM's SchedulerConfig.DEFAULT_MAX_NUM_SEQS
+        self.assertIn("seqs=4", proc.stdout)
         self.assertIn("eager=0", proc.stdout)
         self.assertIn("lm_only=0", proc.stdout)
         self.assertNotIn("--language-model-only", proc.stdout)
@@ -1706,14 +1862,14 @@ class RecipeOpsTests(unittest.TestCase):
         # Lead strategy: 1-2:5,3-4:3,5-8:2,9-16:1 with per-batch draft. Verify widths are
         # 6,16,24,32 at C1,C4,C8,C16 (all <= P2B_WIDE_ROWS=32); the tail above 16 carries k=1.
         tiers = "1-2:5,3-4:3,5-8:2,9-16:1"
-        proc = _run_sh(NUM_SPECULATIVE_TOKENS_PER_BATCH=tiers, DSV41_DSPARK_PER_BATCH_DRAFT="1",
+        proc = _run_sh(MAX_NUM_SEQS="128", NUM_SPECULATIVE_TOKENS_PER_BATCH=tiers, DSV41_DSPARK_PER_BATCH_DRAFT="1",
                        DSV41_GRAPH_CONCURRENCY="1-4,8,16")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("seqs=128", proc.stdout)
         self.assertIn('"cudagraph_capture_sizes":[1,2,3,4,5,6,8,9,10,12,16,24,32]', proc.stdout)
         self.assertIn('"num_speculative_tokens_per_batch_size":[[1,2,5],[3,4,3],[5,8,2],[9,16,1]]',
                       proc.stdout)
-        proc = _run_sh(NUM_SPECULATIVE_TOKENS_PER_BATCH=tiers, DSV41_DSPARK_PER_BATCH_DRAFT="1",
+        proc = _run_sh(MAX_NUM_SEQS="128", NUM_SPECULATIVE_TOKENS_PER_BATCH=tiers, DSV41_DSPARK_PER_BATCH_DRAFT="1",
                        DSV41_GRAPH_CONCURRENCY="1,4,8,16")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn('"cudagraph_capture_sizes":[1,2,3,4,5,6,8,12,16,24,32]', proc.stdout)
@@ -1725,6 +1881,103 @@ class RecipeOpsTests(unittest.TestCase):
         want = '"cudagraph_capture_sizes":[1,4,5,6,8,9,10,12,16]'
         self.assertIn(want, short.stdout)
         self.assertIn(want, long.stdout)
+
+    def test_kv_pin_and_util_aliases_stop_before_launch(self) -> None:
+        # e23 accepts unique argparse prefixes and normalizes mixed spellings.
+        for flag in ("--kv-cache-mem 6G", "--kv_cache-memory=6G",
+                     "--kv-cache_memory-byte 6G", "--kv-cache-memory-bytes=6G",
+                     "--gp 0.95", "--gpu_memory-utilization=0.95"):
+            with self.subTest(flag=flag):
+                result = _run_sh(KV_CACHE_MEMORY="402653184", EXTRA_ARGS="--disable-log-stats " + flag)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("EXTRA_ARGS", result.stderr)
+        for pin, pre in (("0", "0"), ("-1", "0"), ("18446744073709551617", "0"),
+                         ("402653184", "402653185"), ("402653184", "bogus")):
+            with self.subTest(pin=pin, pre=pre):
+                result = _run_sh(KV_CACHE_MEMORY=pin, DSV41_KV_PREALLOC_BYTES=pre)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("KV_CACHE_MEMORY", result.stderr)
+
+    def test_kv_pin_reaches_both_ranks_with_unrelated_arguments(self) -> None:
+        container_env, dry_run, image_and_args = _harness()
+        extras = "--kv-cache-metrics --kv_cache_metrics_sample=0.1 --num-gpu-blocks-override 8000"
+        pin = "402653184"
+        result = dry_run(KV_CACHE_MEMORY=pin, EXTRA_ARGS=extras)
+        self.assertEqual(result["returncode"], 0, result["stderr"])
+        for rank in ("head", "worker"):
+            env = container_env(result[rank])
+            args = image_and_args(result[rank])[1]
+            self.assertEqual(env["KV_CACHE_MEMORY"], pin)
+            self.assertEqual(args[args.index("--kv-cache-memory") + 1], pin)
+            self.assertEqual(list(args[-len(extras.split()):]), extras.split())
+
+    def test_early_kv_reservation_accounts_for_multimodal_ipc_before_allocating(self) -> None:
+        import sys
+        from types import SimpleNamespace as NS
+        from unittest.mock import Mock, patch
+
+        guard = _load_tool("docker/patch/kv_prealloc.py", "kv_prealloc")
+        pin = 6 << 30
+        remaining = pin - (1 << 30)
+        ipc = Mock(return_value=remaining)
+        zeros = Mock()
+
+        class Worker:
+            def load_model(self):
+                return "loaded"
+
+        w = Worker()
+        w.cache_config = NS(kv_cache_memory_bytes=pin)
+        w.model_config = NS(multimodal_config=object())
+        w.parallel_config = NS(_api_process_count=2)
+        w.device = "cuda"
+        modules = {"torch": NS(zeros=zeros, int8=object()),
+                   "vllm.v1.worker": NS(gpu_worker=NS(Worker=Worker)),
+                   "vllm.multimodal.gpu_ipc_memory": NS(reserve_mm_ipc_gpu_memory=ipc)}
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, {
+            "KV_CACHE_MEMORY": str(pin), guard.ENV_BYTES: str(pin),
+        }):
+            self.assertEqual(guard.install(), "armed")
+            with self.assertRaisesRegex(RuntimeError, "post-IPC"):
+                w.load_model()
+            ipc.assert_called_once_with(pin, w.model_config.multimodal_config, 2)
+            with patch.object(w.cache_config, "kv_cache_memory_bytes", pin * 2):
+                with self.assertRaisesRegex(RuntimeError, "differs from KV_CACHE_MEMORY"):
+                    w.load_model()
+            zeros.assert_not_called()
+            os.environ[guard.ENV_BYTES] = str(remaining)
+            self.assertEqual(w.load_model(), "loaded")
+            zeros.assert_called_once_with(remaining, dtype=modules["torch"].int8, device="cuda")
+
+    def test_stock_kv_budget_checks_actual_backing_per_rank(self) -> None:
+        from types import SimpleNamespace as NS
+        from unittest.mock import Mock, patch
+
+        guard = _load_tool("docker/patch/kv_prealloc.py", "kv_prealloc")
+        pin = 6 << 30
+        cfg = NS(cache_config=NS(kv_cache_memory_bytes=pin))
+        def plan(size):
+            return NS(kv_cache_tensors=[NS(size=size)] * 54)
+
+        def check(sizes, limits, pre=0):
+            plans = [plan(size) for size in sizes]
+            kvu = NS(get_kv_cache_configs=Mock(return_value=plans))
+            guard.install_budget_guard(kvu, pin)
+            with patch.dict(os.environ, {guard.ENV_BYTES: str(pre)}):
+                self.assertIs(kvu.get_kv_cache_configs(cfg, [{}, {}], limits), plans)
+
+        used = pin // 46080 * 46080
+        check([used, used], [pin, pin], pin)
+        check([used // 2] * 2, [pin, used // 2])  # valid smaller block override
+        with self.assertRaisesRegex(RuntimeError, "rank 1"):
+            check([used, used], [pin, used - 1])
+        with self.assertRaisesRegex(RuntimeError, "rank 0"):
+            check([used + 46080] * 2, [pin, pin])
+        with self.assertRaisesRegex(RuntimeError, "cannot be reused"):
+            check([used // 2] * 2, [pin, pin], pin)
+        cfg.cache_config.kv_cache_memory_bytes = pin * 2
+        with self.assertRaisesRegex(RuntimeError, "differs from KV_CACHE_MEMORY"):
+            check([used, used], [pin, pin])
 
     def test_validate_only_refuses_26gib_kv_pin(self) -> None:
         proc = _run_sh(KV_CACHE_MEMORY="27917287424")
@@ -1865,6 +2118,18 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertIn('"draft_sample_method":"greedy"', run)
         self.assertNotIn('"draft_sample_method":"probabilistic"', run)
 
+    def test_dspark_refuses_greedy_proposals_verified_as_softmax(self) -> None:
+        for value in ("1", "01"):
+            proc = _run_sh(DSV41_DSPARK_SOFTMAX_VERIFY=value)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("DSV41_DSPARK_SOFTMAX_VERIFY", proc.stderr)
+            self.assertIn("biases sampled output", proc.stderr)
+        self.assertNotIn("DSV41_DSPARK_SOFTMAX_VERIFY", _forward_envs())
+        for value in ("", "0"):
+            proc = _run_sh(DSV41_DSPARK_SOFTMAX_VERIFY=value)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn('"draft_sample_method":"greedy"', proc.stdout)
+
     def test_default_language_model_only_is_off(self) -> None:
         self.assertEqual(_recipe()["serve"]["env"]["LANGUAGE_MODEL_ONLY"], "0")
         run = _read("run.sh")
@@ -1902,7 +2167,7 @@ class RecipeOpsTests(unittest.TestCase):
     def test_concurrency_defaults(self) -> None:
         """Keep scheduler slots distinct from residency and graph targets."""
         env = _recipe()["serve"]["env"]
-        self.assertEqual(env["MAX_NUM_SEQS"], "128")
+        self.assertEqual(env["MAX_NUM_SEQS"], "4")
         self.assertEqual(env["DSV41_GRAPH_CONCURRENCY"], "1-4")
         self.assertEqual(env["MAX_MODEL_LEN"], "500000")
         self.assertEqual(env["MAX_NUM_BATCHED_TOKENS"], "8192")
@@ -1913,9 +2178,24 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertEqual(env["MM_PROCESSOR_CACHE_GB"], "0.25")
         self.assertEqual(env["PREFIX_CACHE_RETENTION_INTERVAL"], "4096")
         self.assertEqual(int(env["PREFIX_CACHE_RETENTION_INTERVAL"]) % 128, 0)  # scheduler block 128
-        self.assertEqual(_defaults_row("`--max-num-seqs`"), "| `--max-num-seqs` | 128 |")
+        self.assertEqual(_defaults_row("`--max-num-seqs`"), "| `--max-num-seqs` | 4 |")
         self.assertEqual(_defaults_row("`--max-model-len`"), "| `--max-model-len` | 500000 |")
         self.assertIn("DSV41_KV_PACKED_GROUPS=1", _defaults_row("KV cache groups"))
+
+    def test_four_long_windows_and_explicit_wider_scheduler_on_both_ranks(self) -> None:
+        container_env, dry_run, image_and_args = _harness()
+        for slots in (None, 8, 16, 128):
+            with self.subTest(slots=slots):
+                result = dry_run(**({} if slots is None else {"MAX_NUM_SEQS": str(slots)}))
+                self.assertEqual(result["returncode"], 0, result["stderr"])
+                for rank in ("head", "worker"):
+                    _, args = image_and_args(result[rank])
+                    for flag, value in (("--max-num-seqs", slots or 4), ("--max-model-len", 500000),
+                                        ("--max-num-batched-tokens", 8192), ("--kv-cache-memory", 6 << 30)):
+                        self.assertEqual(args[args.index(flag) + 1], str(value))
+                    env = container_env(result[rank])
+                    self.assertEqual(env["DSV41_ENGRAM_RMAX"], str(slots or 4))
+                    self.assertEqual(env["DSV41_ENGRAM_PREFETCH_CAP"], str((slots or 4) * 6))
 
     def test_mm_cache_and_prefix_retention_flags_reach_both_ranks(self) -> None:
         container_env, dry_run, image_and_args = _harness()

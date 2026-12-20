@@ -64,3 +64,104 @@ def apply(vllm_root: Path) -> bool:
     ast.parse(out)
     print(f"{MARK}: applied ({path})", flush=True)
     return True
+
+
+# Apache-2.0 interface, vLLM contributors, vLLM 179dd0fa9.
+# https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/models/deepseek_v4_1
+LOG_ENGAGED = "dsv41: packed indexer gather armed, prefill logits release armed"
+LOG_DISARMED = "dsv41: packed indexer gather FAILED"
+GATHER_PATH = "models/deepseek_v4_1/attention.py"
+GATHER_MODULE = "vllm.models.deepseek_v4_1.attention"
+GATHER_VERSION = "0.1.dev20904+g179dd0fa9"
+GATHER_INIT_SHA = "924951aec6eb3155216e8f4351a9f14a43e899a512236661e0977f3fb44953c3"
+GATHER_OLD = "            get_max_prefill_buffer_size(vllm_config) // self.compress_ratio"
+GATHER_NEW = "            get_max_prefill_buffer_size(vllm_config)  # dsv41-indexer-packed-gather"
+
+
+def patch_gather_source(src: str) -> str:
+    """Match the chunker's already compressed row budget. Leave query splits intact."""
+    import ast
+    import hashlib
+
+    if (src.count(GATHER_OLD), src.count(GATHER_NEW)) not in ((1, 0), (0, 1)):
+        raise ValueError("missing or ambiguous DeepSeek V4.1 gather size")
+    original = src.replace(GATHER_NEW, GATHER_OLD)
+    classes = [node for node in ast.parse(original).body
+               if isinstance(node, ast.ClassDef) and node.name == "DeepseekV4Indexer"]
+    methods = [node for cls in classes for node in cls.body
+               if isinstance(node, ast.FunctionDef) and node.name == "__init__"]
+    if len(classes) != 1 or len(methods) != 1:
+        raise ValueError("expected one DeepseekV4Indexer constructor")
+    init = methods[0]
+    source = "\n".join(original.splitlines()[init.lineno - 1:init.end_lineno])
+    if hashlib.sha256(source.encode()).hexdigest() != GATHER_INIT_SHA:
+        raise ValueError("DeepseekV4Indexer differs from vLLM 179dd0fa9")
+    return original.replace(GATHER_OLD, GATHER_NEW)
+
+
+# The CUDA operator consumes the FP32 scores through the final top-k merge.
+# Keep the per-chunk view only until then. See NOTICE for the upstream pin.
+LOGITS_MODULE = "vllm.model_executor.layers.sparse_attn_indexer"
+LOGITS_PATH = "model_executor/layers/sparse_attn_indexer.py"
+LOGITS_LOOP_SHA = "1c858f42aa5b2c41723425a6bd8a029f93b6fcf49632b1cd3645b5029f6f0c20"
+LOGITS_DEL = "            del logits  # dsv41-release-prefill-logits\n"
+
+
+def patch_logits_source(src: str) -> str:
+    """Drop the previous MQA matrix before the next chunk or decode allocation."""
+    import hashlib
+
+    start = "        for chunk in prefill_metadata.chunks:"
+    stop = "    if has_decode:"
+    if src.count(start) != 1 or src.count(stop) != 1:
+        raise ValueError("sparse indexer prefill loop is ambiguous")
+    clean = src.replace(LOGITS_DEL, "")
+    left, right = clean.index(start), clean.index(stop)
+    if hashlib.sha256(clean[left:right].encode()).hexdigest() != LOGITS_LOOP_SHA:
+        raise ValueError("sparse indexer prefill differs from vLLM 179dd0fa9")
+    # The pinned loop ends in a blank line after _merge_dcp_topk_global.
+    patched = clean[:right - 1] + LOGITS_DEL + clean[right - 1:]
+    if src not in (clean, patched):
+        raise ValueError("misplaced or duplicate prefill logits release")
+    return patched
+
+
+def _install_gather(vllm_root, rewrite, modules) -> str:
+    """Run before the indexer imports, including on both TP workers."""
+    import sys
+
+    root = Path(vllm_root)
+    version = (root / "_version.py").read_text().splitlines()
+    if version.count(f"__version__ = version = {GATHER_VERSION!r}") != 1:
+        raise ValueError("unsupported vLLM version for packed sparse indexer gather")
+    imported = sys.modules if modules is None else modules
+    if LOGITS_MODULE in imported:
+        raise RuntimeError("sparse attention indexer imported before logits release")
+    if GATHER_MODULE in imported:
+        raise RuntimeError("DeepSeek V4.1 attention imported before gather fix")
+    # The stock fallback multiplies this shared allocation by 40. A
+    # marker alone cannot prove that the requested pool factor survived.
+    indexer = (root / "v1/attention/backends/mla/indexer.py").read_text()
+    if indexer.count(NEW) != 1:
+        raise ValueError("missing or ambiguous indexer prefill budget")
+    # Validate both sources first, including on a repeated worker boot.
+    # The strict hook emits a single marker only after both files match.
+    targets = ((root / GATHER_PATH, patch_gather_source), (root / LOGITS_PATH, patch_logits_source))
+    expected = [transform(path.read_text()) for path, transform in targets]
+    results = [rewrite(path, transform) for path, transform in targets]
+    for (path, _), wanted in zip(targets, expected):
+        if path.read_text() != wanted:
+            raise ValueError(f"indexer rewrite did not persist in {path.name}")
+    return f"gather {results[0]}, logits {results[1]}"
+
+
+def install_gather(vllm_root, rewrite, modules=None) -> str:
+    import sys
+
+    try:
+        result = _install_gather(vllm_root, rewrite, modules)
+    except Exception as exc:
+        print(f"{LOG_DISARMED} ({type(exc).__name__})", file=sys.stderr, flush=True)
+        raise
+    print(f"{LOG_ENGAGED} ({result})", file=sys.stderr, flush=True)
+    return result

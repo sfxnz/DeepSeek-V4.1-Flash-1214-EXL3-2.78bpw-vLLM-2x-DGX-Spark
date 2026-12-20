@@ -326,6 +326,27 @@ class TrackA1FastLoadTests(unittest.TestCase):
             _FakeExl3MoEMethod(2, None).process_weights_after_loading(uniform_layer)
             self.assertEqual(uniform_layer._exl3_k, 2)
             self.assertEqual(uniform_layer._exl3_k_d, 2)
+
+            def load_mixed():
+                layer = _make_layer(3, 2)
+                layer._exl3_is_rmix = True
+                layer._exl3_k_gu_list = [2, 3, 4, 3]
+                _FakeExl3MoEMethod(3, 2).process_weights_after_loading(layer)
+
+            with patch.dict(os.environ, DSV41_MOE_RMIX_FIXED="0", DSV41_MOE_RMIX_FP16_DN="0", DSV41_P2B_COOP="0"):
+                load_mixed()  # The default policy still permits a native-only plugin.
+                for key in ("DSV41_MOE_RMIX_FIXED", "DSV41_MOE_RMIX_FP16_DN"):
+                    with self.subTest(key=key), patch.dict(os.environ, {key: "1"}):
+                        with self.assertRaisesRegex(RuntimeError, "requires fused EXL3"):
+                            load_mixed()  # Missing exllamav3_ext.exl3_moe.
+                        with patch.object(fake_exl3, "_exllamav3_moe_available", return_value=True):
+                            load_mixed()
+                            with patch.object(fake_exl3, "fused_moe_enabled", return_value=False):
+                                with self.assertRaisesRegex(RuntimeError, "requires fused EXL3"):
+                                    load_mixed()
+                            with patch.object(sfl, "build_strided_exl3_ptrs", return_value=None):
+                                with self.assertRaisesRegex(RuntimeError, "requires fused EXL3"):
+                                    load_mixed()
         finally:
             sfl.vectorized_codebook_flags = orig_vec
             sfl.build_strided_exl3_ptrs = orig_ptrs
@@ -1265,6 +1286,59 @@ class Wave2StartupUmaKvTests(unittest.TestCase):
         self.assertFalse(skip3)
         self.assertEqual(pname3, "layers.3.ffn.experts.w13_mcg")
         self.assertEqual(struct.unpack(sfl.DIRECT_OP_FMT, op3)[5], sfl.SHARD_OP_SCALAR_I32)
+
+        # e23 stores mcg and mul1 as [E,2,1] or [E,1]. The checkpoint has scalar mcg.
+        flags = {
+            f"layers.3.ffn.experts.{group}_{flag}": _FakeParam(shape, "i32", 4, owner)
+            for group, shape in (("w13", (4, 2, 1)), ("w2", (4, 1)))
+            for flag in ("mcg", "mul1")
+        }
+        flags_scatter = sfl.DirectExl3ChunkScatter(
+            fake_lib, flags, mapping, exp_lookup, exp_fallback, lambda o, p: (1, 2),
+        )
+        for role, group, index in (("w1", "w13", 6), ("w3", "w13", 7), ("w2", "w2", 3)):
+            for flag in ("mcg", "mul1"):
+                name = f"layers.3.ffn.experts.3.{role}.{flag}"
+                for shape in ([], [1]):
+                    op, pname, skip = flags_scatter.plan_entry(name, "I32", shape, 20, 4, dtype_map)
+                    self.assertFalse(skip)
+                    self.assertEqual(pname, f"layers.3.ffn.experts.{group}_{flag}")
+                    desc = struct.unpack(sfl.DIRECT_OP_FMT, op)
+                    self.assertEqual(desc[2:6], (20, 4, index * 4, sfl.SHARD_OP_SCALAR_I32))
+                for shape, size in (([2], 8), ([], 8), ([2], 4), ([], 2), ([1, 1], 4)):
+                    self.assertEqual(
+                        flags_scatter.plan_entry(name, "I32", shape, 20, size, dtype_map),
+                        (None, None, False),
+                    )
+        for width in (0, 2):
+            bad = {
+                "layers.3.ffn.experts.w13_mcg": _FakeParam((4, 2, width), "i32", 4, owner),
+                "layers.3.ffn.experts.w2_mcg": _FakeParam((4, width), "i32", 4, owner),
+            }
+            bad_scatter = sfl.DirectExl3ChunkScatter(
+                fake_lib, bad, mapping, exp_lookup, exp_fallback, lambda o, p: (1, 2),
+            )
+            for role in ("w1", "w2", "w3"):
+                name = f"layers.3.ffn.experts.3.{role}.mcg"
+                self.assertEqual(
+                    bad_scatter.plan_entry(name, "I32", [], 20, 4, dtype_map),
+                    (None, None, False),
+                )
+
+        # A missing pair axis could send w3 into the next expert, still within the allocation.
+        for shape in ((), (4,), (4, 1), (4, 1, 1), (4, 3, 1)):
+            bad = {"layers.3.ffn.experts.w13_mcg": _FakeParam(shape, "i32", 4, owner)}
+            scatter_bad = sfl.DirectExl3ChunkScatter(
+                fake_lib, bad, mapping, exp_lookup, exp_fallback, lambda o, p: (0, 2),
+            )
+            self.assertEqual(
+                scatter_bad.plan_entry("layers.3.ffn.experts.0.w3.mcg", "I32", [], 20, 4, dtype_map),
+                (None, None, False),
+            )
+        self.assertEqual(
+            flags_scatter.plan_entry("layers.3.ffn.experts.0.w3.mcg", "F32", [], 20, 4, {"F32": "i32"}),
+            (None, None, False),
+        )
 
         # Remote EP expert (eid=5 -> local_id=-1) -> skipped cleanly
         op4, pname4, skip4 = scatter.plan_entry(

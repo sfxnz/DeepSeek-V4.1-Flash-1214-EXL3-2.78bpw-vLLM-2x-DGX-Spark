@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,7 @@ import engagement_audit as ea  # noqa: E402
 
 sys.path.insert(0, str(ea.PATCH_DIR))
 import dspark_per_batch_draft as tiers  # noqa: E402
+import moe_prefill_tc  # noqa: E402
 import rmix_audit  # noqa: E402
 
 DEFAULT_ENV = {
@@ -29,7 +31,7 @@ DEFAULT_ENV = {
     "VLLM_USE_BREAKABLE_CUDAGRAPH": "1",
     "ENFORCE_EAGER": "0",
 }
-# Lines as they appear in the 2026-09-22 live boot logs (both ranks).
+# Representative lines from both ranks, including the packed gather check.
 ENGAGED = """\
 (Worker_TP0 pid=618) dsv41: lm_head mxfp8 enabled (b12x, (64640, 5120))
 (Worker_TP0 pid=618) dsv41: engram prefetch v3 armed (ngram=4 heads=8 depth=3 layers=[0, 1])
@@ -39,11 +41,25 @@ ENGAGED = """\
 (Worker_TP0 pid=618) INFO 09-22 12:03:56 [breakable_cudagraph.py:290] Breakable CUDA graph enabled
 (Worker_TP0 pid=618) dsv41: engram gather v2 self-check bit-exact (r=120)
 [dsv41-prefill-empty-cache] skipped #1 (longest seq 9000, MemAvailable 3.1 GiB)
+dsv41: packed indexer gather armed, prefill logits release armed (gather rewritten, logits rewritten)
 dsv41: chat encoder 1214 parity engaged (encoding rewritten, tokenizer rewritten)
 """
 
 
 class MarkerSourceTests(unittest.TestCase):
+    def test_fair_prefill_requires_the_scheduler_process(self):
+        markers = ea.markers(ea.PATCH_DIR / "fair_prefill.py")
+        armed = markers["LOG_ENGAGED"][0] + "\n"
+        refused = markers["LOG_DISARMED"][0] + " (unrecognized schedule source)\n"
+        enabled = dict(DEFAULT_ENV, DSV41_SCHED_FAIR_PREFILL="1")
+        plain = {"head": ENGAGED, "worker": ENGAGED}
+        correct = dict(plain, head=ENGAGED + armed)
+        self.assertEqual(ea.audit(plain, DEFAULT_ENV), [])
+        self.assertEqual(ea.audit(correct, enabled), [])
+        self.assertTrue(ea.audit(plain, enabled))
+        self.assertTrue(ea.audit(dict(plain, worker=ENGAGED + armed), enabled))
+        self.assertTrue(ea.audit(dict(plain, head=ENGAGED + armed + refused), enabled))
+
     def test_resident_receipt_required_only_when_configured(self) -> None:
         name = "dspark_resident.py"
         marker = ea.markers(ea.PATCH_DIR / name)["LOG_ENGAGED"][0]
@@ -138,6 +154,17 @@ class AuditTests(unittest.TestCase):
     def test_benign_prefill_skip_is_not_a_disarm(self) -> None:
         self.assertEqual(ea.audit({"head": ENGAGED}, DEFAULT_ENV), [])
 
+    def test_packed_gather_requires_both_ranks(self):
+        missing = ENGAGED.replace("dsv41: packed indexer gather armed", "")
+        stale = ENGAGED.replace(", prefill logits release armed", "")
+        for rank in ("head", "worker"):
+            for text in (missing, stale, ENGAGED + "dsv41: packed indexer gather FAILED (ValueError)\n"):
+                logs = {"head": ENGAGED, "worker": ENGAGED, rank: text}
+                problems = ea.audit(logs, DEFAULT_ENV)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertTrue(problems[0].startswith(rank))
+                self.assertIn("packed indexer gather", problems[0])
+
     def test_missing_marker_names_rank_and_patch(self) -> None:
         log = ENGAGED.replace("dsv41: lm_head mxfp8 enabled", "")
         problems = ea.audit({"head": ENGAGED, "worker": log}, DEFAULT_ENV)
@@ -185,7 +212,7 @@ class AuditTests(unittest.TestCase):
         log = ENGAGED.replace("dsv41: lm_head mxfp8 enabled", "").replace("Breakable CUDA graph enabled", "")
         self.assertEqual(ea.audit({"head": log}, env), [])
         expected, _ = ea.expectations({})
-        self.assertEqual([label for label, _ in expected], ["fix_o_proj_woa_fp8.py", "chat_encoder_1214.py"])
+        self.assertEqual([label for label, _ in expected], ["fix_o_proj_woa_fp8.py", "indexer_workspace.py", "chat_encoder_1214.py"])
 
     def test_schedule_failure_reports_disarm_despite_filter_only_engagement(self) -> None:
         def bad_lookup(*args, **kwargs):
@@ -502,6 +529,61 @@ class RmixAuditTests(unittest.TestCase):
             for layer in layers:
                 module.p2b_fused_moe_rmix(*self.args(layer))
         return cfg, output.getvalue()
+
+    def test_eager_native_opt_out_requires_tc_receipts_for_every_layer_and_rank(self) -> None:
+        cfg, native = self.receipts()
+        output = io.StringIO()
+
+        def run(*args):
+            return args[0]
+
+        mod = SimpleNamespace(run=run)
+        layers = [self.layer(i) for i in range(40)]
+        with redirect_stdout(output):
+            for layer in layers:
+                rmix_audit.observe(mod, layer, tc=True)
+            mod.run(None, 1, 2, 3, layers[0], 5, 6, 7, 8)
+            mod.run(0, 1, 2, 3, layers[0])
+            self.assertEqual(output.getvalue(), "")
+            for i, layer in enumerate(layers):
+                self.assertEqual(mod.run(i, 1, 2, 3, layer, 5, 6, 7, 8), i)
+        self.assertIs(mod.run, run)
+        self.assertEqual(output.getvalue(), native.replace(rmix_audit.LOG_ENGAGED, rmix_audit.LOG_TC))
+        env = dict(COOP, DSV41_RMIX_REQUIRED="1", DSV41_MOE_PREFILL_TC="1", DSV41_MOE_PREP_FUSED="1",
+                   VLLM_EXL3_MOE_KERNEL=" ExLlamaV3 ", ENFORCE_EAGER="1")
+        head = ENGAGED + "dsv41: moe prefill tc self-check ok (rmix 3-bucket fp8=1 finite check)\n"
+        logs = dict(head=head + output.getvalue(), worker=head + output.getvalue())
+        self.assertEqual(ea.audit(logs, env, cfg), [])
+        self.assertTrue(ea.audit(dict(logs, worker=head + native), env, cfg))
+        self.assertTrue(ea.audit(logs, env, None))
+        self.assertTrue(ea.audit({"head": logs["head"]}, env, cfg))
+        self.assertTrue(ea.audit(logs, dict(env, VLLM_EXL3_MOE_KERNEL="auto"), cfg))
+        self.assertTrue(ea.audit(logs, dict(env, VLLM_EXL3_MOE_KERNEL="native"), cfg))
+        coop = dict(env, VLLM_EXL3_MOE_KERNEL="native", DSV41_P2B_COOP="0", DSV41_MOE_PREP_FUSED="0")
+        self.assertEqual(ea.audit(logs, coop, cfg), [])
+        cfg["quantization_config"]["expert_bits_per_expert"]["4"]["gu"] = [3, 2, 4]
+        self.assertTrue(ea.audit(logs, env, cfg))
+
+    def test_split_receipts_match_the_staged_kernel_on_both_ranks(self) -> None:
+        cfg, dispatch = self.receipts()
+        with tempfile.TemporaryDirectory() as d:
+            staged = Path(d) / "alternate patches"
+            shutil.copytree(ea.PATCH_DIR, staged, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            source = staged / "moe_prefill_tc.cu"
+            source.write_bytes(source.read_bytes() + b"\n")
+            old, new = moe_prefill_tc.source_tag(), moe_prefill_tc.source_tag(staged)
+            self.assertNotEqual(old, new)
+            env = dict(COOP, NNODES="2", DSV41_PATCH_DIR=str(staged), DSV41_MOE_PREFILL_TC="1",
+                       DSV41_MOE_RMIX_FP16_DN="1")
+            receipt = (f"{moe_prefill_tc.LOG_ENGAGED} (rmix fixed=0 fp16_dn=1 backend=split "
+                       f"tile=all module={moe_prefill_tc.MODULE_PREFIX}{new})\n")
+            logs = dict.fromkeys(("head", "worker"), ENGAGED + dispatch + receipt)
+            self.assertEqual(ea.audit(logs, env, cfg), [])
+            for rank in logs:
+                stale = {**logs, rank: logs[rank].replace(new, old)}
+                self.assertEqual(ea.audit(stale, env, cfg), [
+                    f"{rank}: expected one mixed-K split self-check for fixed=0 fp16_dn=1"
+                ])
 
     def test_require_exact_ordered_k_tables_for_every_layer_and_rank(self) -> None:
         cfg, receipts = self.receipts()

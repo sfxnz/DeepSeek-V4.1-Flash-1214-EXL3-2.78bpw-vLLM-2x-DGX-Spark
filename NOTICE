@@ -15,6 +15,9 @@ docker/patch/vision_1214.py and the gateway image tests follow the same
 revision's inference/image_processor.py and inference/model.py image layout.
 gateway/dsv41_gateway.py also uses the checkpoint's grid arithmetic and
 the EXIF orientation convention in vLLM 179dd0fa9, multimodal/image.py.
+The gateway uses Pillow ImageOps.exif_transpose to restore orientations lost
+during the pinned deepseek-recipe 0.2.0 low-detail resize. The orientation
+tests draw original synthetic patterns and use no external image assets.
 Pillow, https://github.com/python-pillow/Pillow, release 12.3.0 (MIT-CMU)
 ships in the e23-1214 image. CPU tests also used 10.2.0 (HPND) and 13.0.0
 (MIT-CMU).
@@ -43,9 +46,19 @@ subject to the NVIDIA CUDA EULA. The pinned image reports vLLM
 0.1.dev20904+g179dd0fa9.
 vllm/vllm-openai:deepseekv41-flash-0909@sha256:d84a123255b822fc22508635218000187221794f59c0694c33b0650d1e377d58
 
+benches/residency.py and tests/test_residency.py use sfxnz's in-tree
+synthetic needle helpers (MIT).
+https://github.com/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark/blob/54e56d0c3cf4ab625939b7f5480499368f9e0374/tests/quality_eval.py
+The client and synthetic tests follow vLLM's completions, tokenization
+and cache metrics interfaces at 179dd0fa9 (vLLM project, Apache-2.0).
+https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm
+
 The following docker/patch adapters and their test fixtures reference the
 pinned image's implementation and interfaces.
 
+- launch_drain.py uses the vLLM project AsyncLLM pause and EngineCoreProc
+  idle protocol at 179dd0fa9 (Apache-2.0).
+  https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/v1/engine
 - startup_tp_guard.py uses vLLM's WorkerProc shutdown protocol, CUDA
   communicator routing, and PyNcclCommunicator.destroy during the
   pinned-cache GPUModelRunner.profile_run on the follower.
@@ -62,9 +75,25 @@ pinned image's implementation and interfaces.
   https://github.com/zeromq/pyzmq
   msgspec 0.23.0, Jim Crist-Harif
   https://github.com/msgspec/msgspec
+- run.sh and kv_prealloc.py use the vLLM project CLI and per-worker
+  cache planner interfaces at 179dd0fa9 (Apache-2.0).
+  https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/utils/argparse_utils.py
+  https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/v1/core/kv_cache_utils.py
+  https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/multimodal/gpu_ipc_memory.py
+- indexer_workspace.py adjusts the DeepseekV4Indexer prefill workspace in
+  vLLM 179dd0fa9, copyright contributors to the vLLM project (Apache-2.0).
+  https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/models/deepseek_v4_1/attention.py
+  The same patch releases each prefill logits tensor after the top-k merge.
+  The loop in tests/fixtures/sparse_attn_indexer_prefill_e23.pin.txt comes
+  from the sparse indexer by vLLM contributors, 179dd0fa9 (Apache-2.0).
+  https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/model_executor/layers/sparse_attn_indexer.py
 - asymmetric_embedding.py uses the vLLM 179dd0fa9 vocabulary embedding,
   DSpark model sharing and V2 runner interfaces. tests/check_asymmetric_native.py
   reads the constructor, loader and lookup from a supplied vLLM source tree.
+- fair_prefill.py and its CPU tests target the vLLM V1 scheduler and KV
+  allocator interfaces at 179dd0fa9 (Apache-2.0). The tests exercise the
+  pinned scheduler fixture already included in this repository.
+  https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/v1/core
 - rope_runtime.py uses the DeepSeek-V4.1 RoPE builder and
   DeepseekV4ScalingRotaryEmbedding interfaces in vLLM 179dd0fa9.
   tests/check_rope_native.py compares the pinned cache and key methods
@@ -128,6 +157,7 @@ Additional upstream vLLM changes, all Apache-2.0
 Victor Cruz, vllm-exl3 0.4.2
 https://github.com/vcruz305/vllm-exl3
 d3cfd394920360d69f820d2dc96f8292a9e10283, AGPL-3.0-only
+The direct scalar loader targets this revision's per-expert flag layout.
 The serve build patches the plugin's p2b MoE kernels using
 docker/patch/widen_p2b_*.py. The route and dispatch audits use the
 plugin's expert buffers and mixed-K dispatch interface. UMA pacing
@@ -200,6 +230,8 @@ retained in docker/cooperative/native/LICENSE.exllamav3.
 sfxnz, earlier DeepSeek EXL3 recipe, NCCL eager twin and prefill kernels
 https://github.com/sfxnz/DeepSeek-V4.1-Flash-1017-EXL3-2.7bpw-vLLM-2x-DGX-Spark
 98341aa40deb8fc67e7b9179d4e0f7977f9e91bd, MIT for original recipe code
+moe_rmix_reduce.py and its tests extend these kernels with independent
+FP32 output slots and a mixed-K FP8 gate/up, FP16 down option.
 
 sfxnz, Qwen4 Spark recipe, MIT, Copyright (c) 2026 sfxnz
 https://github.com/sfxnz/Qwen4-35B-A3B-FP8-vLLM-DGX-Spark

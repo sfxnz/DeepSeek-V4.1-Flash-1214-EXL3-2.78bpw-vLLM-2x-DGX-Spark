@@ -24,7 +24,7 @@ HCA="${HCA:-rocep1s0f1,roceP2p1s0f1}"
 TP="${TP:-2}"
 NNODES="${NNODES:-2}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-500000}"
-MAX_NUM_SEQS="${MAX_NUM_SEQS:-128}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-4}"
 UTIL="${UTIL:-0.75}"
 KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-fp8}"
 KV_CACHE_MEMORY="${KV_CACHE_MEMORY:-6442450944}"
@@ -96,6 +96,7 @@ DSV41_PREFIX_END_FALLBACK="${DSV41_PREFIX_END_FALLBACK:-1}"
 DSV41_PREFIX_REPLY_RETAIN="${DSV41_PREFIX_REPLY_RETAIN:-1}"
 DSV41_SCHED_PREFILL_CAP="${DSV41_SCHED_PREFILL_CAP:-2048}"
 DSV41_SCHED_DECODE_STEPS="${DSV41_SCHED_DECODE_STEPS:-1}"
+DSV41_SCHED_FAIR_PREFILL="${DSV41_SCHED_FAIR_PREFILL:-0}"
 DSV41_NCCL_EAGER_TWIN="${DSV41_NCCL_EAGER_TWIN:-1}"
 DSV41_NCCL_GRAPH_MAX_CTAS="${DSV41_NCCL_GRAPH_MAX_CTAS:-4}"
 NCCL_BUFFSIZE="${NCCL_BUFFSIZE:-1048576}"
@@ -271,6 +272,9 @@ FORWARD_ENVS=(
   DSV41_MOE_PREFILL_TC_VERIFY=
   DSV41_MOE_PREFILL_BF16_OUT=
   DSV41_MOE_PREFILL_FP8=
+  DSV41_RMIX_REQUIRED=0
+  DSV41_MOE_RMIX_FIXED=0
+  DSV41_MOE_RMIX_FP16_DN=0
   DSV41_MHC_PREFILL_FUSED=
   DSV41_CANDIDATE_MASK_BOUNDED=
   DSV41_CANDIDATE_MASK_VERIFY=
@@ -286,6 +290,7 @@ FORWARD_ENVS=(
   DSV41_PREFIX_REPLY_RETAIN=
   DSV41_SCHED_PREFILL_CAP=
   DSV41_SCHED_DECODE_STEPS=
+  DSV41_SCHED_FAIR_PREFILL=
   DSV41_ENGRAM_WKV_TP=
   DSV41_ROUTER_GEMV=0
   DSV41_ROUTER_GEMV_VERIFY=
@@ -301,7 +306,6 @@ FORWARD_ENVS=(
   DSV41_WOA_PREPACK=
   DSV41_DSPARK_TAIL_NGRAM=0
   DSV41_DSPARK_TAIL_NGRAM_POS=3
-  DSV41_DSPARK_SOFTMAX_VERIFY=0
   DSV41_DSPARK_REFINE_PASS=0
   DSV41_DSPARK_CONF_GATE=0
   DSV41_DSPARK_ADAPTIVE=
@@ -361,6 +365,7 @@ FORWARD_ENVS=(
   NCCL_IB_MERGE_NICS=
   DSV41_JIT_CACHE_DIR=/cache/jit/dsv41
   DSV41_ODIRECT_LOAD=1
+  KV_CACHE_MEMORY=
   DSV41_KV_PREALLOC_BYTES=
   DSV41_ODIRECT_COLOAD=
   DSV41_ENGRAM_TOKMAP_CACHE=
@@ -440,6 +445,40 @@ for fwd in "${FORWARD_ENVS[@]}"; do
   fi
 done
 
+# vLLM normalizes underscores and accepts unique argparse prefixes. A later
+# alias in EXTRA_ARGS can silently replace the launcher's checked byte pin.
+read -ra serve_extras <<<"$EXTRA_ARGS"
+for arg in "${serve_extras[@]}"; do
+  key="${arg%%=*}"
+  key="${key//_/-}"
+  if [[ "$key" == --kv-cache-mem* && --kv-cache-memory-bytes == "$key"* ]]; then
+    echo "Use KV_CACHE_MEMORY in bytes. EXTRA_ARGS cannot override the KV pin." >&2
+    exit 2
+  fi
+  if [[ "$key" == --gp* && --gpu-memory-utilization == "$key"* ]]; then
+    echo "Use UTIL for GPU memory utilization. EXTRA_ARGS cannot override it." >&2
+    exit 2
+  fi
+done
+
+case "$DSV41_MOE_RMIX_FIXED,$DSV41_MOE_RMIX_FP16_DN" in
+  0,0) ;;
+  0,1|1,0|1,1)
+    if [[ "$DSV41_PATCH_STRICT" != 1 ]]; then
+      echo "DSV41_MOE_RMIX options require DSV41_PATCH_STRICT=1." >&2
+      exit 1
+    fi
+    if [[ "$DSV41_MOE_PREFILL_TC,$DSV41_MOE_PREFILL_FP8,$DSV41_MOE_PREFILL_BF16_OUT" != 1,1,0 ]]; then
+      echo "DSV41_MOE_RMIX options require DSV41_MOE_PREFILL_TC=1 DSV41_MOE_PREFILL_FP8=1 DSV41_MOE_PREFILL_BF16_OUT=0." >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "DSV41_MOE_RMIX_FIXED and DSV41_MOE_RMIX_FP16_DN must be 0 or 1." >&2
+    exit 1
+    ;;
+esac
+
 # A different embedding split on each rank silently drops or doubles rows.
 # Require the TP2 launcher that forwards one environment and verifies both patch trees.
 case "$DSV41_ASYM_EMBED" in
@@ -511,6 +550,13 @@ if [[ "${RESOLVE_SNAPSHOT_ONLY:-0}" == "1" ]]; then
   exit 1
 fi
 
+# Greedy proposals require one-hot rejection probabilities. The old override
+# supplied the softmax of logits that were never sampled.
+if [[ "${DSV41_DSPARK_SOFTMAX_VERIFY:-0}" != 0 ]]; then
+  echo "DSV41_DSPARK_SOFTMAX_VERIFY was removed because it biases sampled output. Unset it or use 0." >&2
+  exit 1
+fi
+
 # Validate before using the scheduler slot count in shell arithmetic.
 if [[ ! "$MAX_NUM_SEQS" =~ ^[1-9][0-9]*$ ]]; then
   echo "MAX_NUM_SEQS must be a positive integer." >&2
@@ -523,8 +569,14 @@ for knob in DSV41_SCHED_PREFILL_CAP DSV41_SCHED_DECODE_STEPS; do
   fi
 done
 
+if [[ ! "$DSV41_SCHED_FAIR_PREFILL" =~ ^[01]$ ]] ||
+     [[ "$DSV41_SCHED_FAIR_PREFILL" == 1 && "$DSV41_SCHED_PREFILL_CAP" =~ ^0+$ ]]; then
+  echo "DSV41_SCHED_FAIR_PREFILL requires 0 or 1 and a positive cap when enabled." >&2
+  exit 1
+fi
+
 # DSpark depth per batch size uses "lo-hi:k" (or "n:k") tiers joined by commas,
-# e.g. 1-2:5,3-4:3,5-8:2,9-16:1. Start at 1 with no gaps or overlaps.
+# e.g. 1-2:5,3-4:3,5-8:2,9-16:1 with MAX_NUM_SEQS=16. Start at 1 with no gaps or overlaps.
 # vLLM carries the last k through MAX_NUM_SEQS. Reserve the largest k for
 # drafting and share SPEC_CONFIG and COMPILATION_CONFIG between ranks.
 # 0 selects one k and allows SPEC=none or a custom SPEC_CONFIG.
@@ -623,7 +675,20 @@ fi
 mem_total_kb="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 134217728)"
 max_phys_kv_bytes=$(( mem_total_kb * 1024 - 107374182400 ))
 if (( max_phys_kv_bytes < 8589934592 )); then max_phys_kv_bytes=8589934592; fi
-if [[ "$KV_CACHE_MEMORY" -gt "$max_phys_kv_bytes" && "$FORCE_UNSAFE_CTX" != 1 ]]; then
+# Compare decimal lengths before values so oversized input cannot wrap in Bash.
+kv_exceeds_bytes() {
+  local LC_ALL=C
+  [[ ${#1} -gt ${#2} || ( ${#1} -eq ${#2} && "$1" > "$2" ) ]]
+}
+if [[ ! "$KV_CACHE_MEMORY" =~ ^[1-9][0-9]*$ ]]; then
+  echo "KV_CACHE_MEMORY must be a positive decimal byte count." >&2
+  exit 2
+fi
+if [[ ! "$DSV41_KV_PREALLOC_BYTES" =~ ^(0|[1-9][0-9]*)$ ]] || kv_exceeds_bytes "$DSV41_KV_PREALLOC_BYTES" "$KV_CACHE_MEMORY"; then
+  echo "DSV41_KV_PREALLOC_BYTES must be 0 or a byte count within KV_CACHE_MEMORY." >&2
+  exit 2
+fi
+if [[ "$FORCE_UNSAFE_CTX" != 1 ]] && kv_exceeds_bytes "$KV_CACHE_MEMORY" "$max_phys_kv_bytes"; then
   echo "KV_CACHE_MEMORY=$KV_CACHE_MEMORY exceeds physical UMA headroom (${max_phys_kv_bytes} B after ~100 GiB weights and OS floor). FORCE_UNSAFE_CTX=1 overrides." >&2
   exit 1
 fi
@@ -663,19 +728,44 @@ if [[ "$API_GATEWAY" == 1 ]]; then
 fi
 
 # Cudagraph capture sizes are targeted to the priority concurrency list DSV41_GRAPH_CONCURRENCY
-# (default 1-4: C1..C4 get exact graphs; this is a capture target, not a cap). C8 and C16 are
-# served without a concurrency cap; by default they run eager. To capture exact C8/C16 graphs,
+# (default 1-4). The graph list is independent of scheduler slots. For C8/C16,
+# increase MAX_NUM_SEQS. For exact C8/C16 graphs,
 # set a per-batch tier schedule that keeps the target verify width at or below P2B_WIDE_ROWS=32
 # and extend DSV41_GRAPH_CONCURRENCY, for example
-#   NUM_SPECULATIVE_TOKENS_PER_BATCH=1-2:5,3-4:3,5-8:2,9-16:1 DSV41_GRAPH_CONCURRENCY=1-4,8,16
+#   MAX_NUM_SEQS=16 NUM_SPECULATIVE_TOKENS_PER_BATCH=1-2:5,3-4:3,5-8:2,9-16:1 DSV41_GRAPH_CONCURRENCY=1-4,8,16
 # Uniform k=5 at C8/C16 has verify widths 48/96, above P2B_WIDE_ROWS=32, so those targets must
 # not be captured with uniform drafting (the EXL3 lock-buffer fallback is illegal inside capture).
-# For each targeted s: {s*k, s*(k+1)} (the drafter's full block and the verify width; k=5 at s=1..4
-# gives [1,5,6,10,12,15,18,20,24]). With per-batch tiers, also add s*(k_c+1) for every tier k_c
-# that can apply at a batch size c >= s, because the scheduler picks the next step's width from
-# this step's batch size c and the decode batch can only shrink in between (1-2:5,3-4:3 at 4 seqs
-# gives [1,4,5,6,8,10,12,15,16,20]). Uncaptured batch sizes bucket to the next captured size
-# through vLLM's padded dispatch or run eager; concurrency is never capped.
+# Uniform K=5 at C1 through C4 captures [1,5,6,10,12,15,18,20,24].
+# With tiers, add s*(k_c+1) for every c >= s because verification may
+# inherit the preceding batch's width after requests have finished.
+# For 1-2:5,3-4:3 the draft sizes use s*k_s by default, giving
+# [1,4,5,6,8,9,10,12,16]. DSV41_DSPARK_PER_BATCH_DRAFT=0 uses s*max(k)
+# for drafts and gives [1,4,5,6,8,10,12,15,16,20] for those same tiers.
+# Other sizes use padded dispatch or eager execution within the slot budget.
+# If EXL3 discarded every requested draft width, the remaining sentinel
+# (one token) cannot serve those drafts. Priority capture also requires
+# a target at the same concurrency. Keep scheduler slots unchanged.
+check_draft_graph_widths() {
+  local limit="$1" s draft_k verify_k
+  [[ "$SPEC" == dspark && "$ENFORCE_EAGER" != 1 ]] || return 0
+  for s in "${graph_concs[@]}"; do
+    verify_k="${spec_tier_k[s]:-$spec_k}"
+    draft_k="$spec_k"
+    if [[ "${DSV41_DSPARK_PER_BATCH_DRAFT:-0}" == 1 ]]; then
+      draft_k="$verify_k"
+    fi
+    if ((s * draft_k <= limit)); then
+      if [[ "${DSV41_PRIORITY_GRAPHS:-0}" != 1 ]] || ((s * (verify_k + 1) <= limit)); then
+        return 0
+      fi
+    fi
+  done
+  echo "EXL3 has no compatible DSpark graph for DSV41_GRAPH_CONCURRENCY=$DSV41_GRAPH_CONCURRENCY at $limit rows. Using eager execution." >&2
+  ENFORCE_EAGER=1
+  DSV41_PRIORITY_GRAPHS=0
+}
+
+capture_list=  # Nonempty only for the graph plan generated in this invocation.
 if [[ -z "${COMPILATION_CONFIG:-}" ]]; then
   graph_conc_raw="${DSV41_GRAPH_CONCURRENCY// /}"
   if [[ -z "$graph_conc_raw" ]]; then
@@ -751,8 +841,9 @@ if [[ -z "${COMPILATION_CONFIG:-}" ]]; then
       fi
     done
     if ((${#safe_sizes[@]} != ${#capture_sizes[@]})); then
-      echo "EXL3 verify widths above 32 run eager. For C8/C16 graphs use NUM_SPECULATIVE_TOKENS_PER_BATCH=1-2:5,3-4:3,5-8:2,9-16:1." >&2
+      echo "EXL3 verify widths above 32 run eager. For C8/C16 graphs use MAX_NUM_SEQS=16 NUM_SPECULATIVE_TOKENS_PER_BATCH=1-2:5,3-4:3,5-8:2,9-16:1." >&2
       capture_sizes=("${safe_sizes[@]}")
+      check_draft_graph_widths 32
     fi
   fi
   capture_list="$(printf '%s\n' "${capture_sizes[@]}" | awk '$1 > 0' | sort -nu | paste -sd, -)"
@@ -867,12 +958,56 @@ ensure_weights() {
   SNAPSHOT="$snap"
   SNAPSHOT_IN_CONTAINER="$(snapshot_in_container "$snap")"
   log "Using pinned snapshot $SNAPSHOT"
-  if [[ "$QUANTIZATION" == exl3 && "$FORCE_UNSAFE_QUANT" != 1 ]]; then
-    if ! python3 -c 'import json,sys; p=sys.argv[1]; c=json.load(open(p)); q=c.get("quantization_config") or {}; sys.exit(0 if q.get("quant_method")=="exl3" else 1)' \
-      "$SNAPSHOT/config.json"; then
-      echo "Snapshot $SNAPSHOT is not an EXL3 pack (quant_method!=exl3)." >&2
-      exit 1
+  check_routed_pack
+}
+
+# Derive this on each host from the selected snapshot, including on the second
+# worker invocation. A per-expert pack has variable offsets. The stock fused
+# fallback accepts only one K per layer, even when an expert uses fewer bits.
+check_routed_pack() {
+  local kind expected="$DSV41_RMIX_REQUIRED"
+  kind="$(python3 -c '
+import json, sys
+with open(sys.argv[1]) as f:
+    q = json.load(f).get("quantization_config") or {}
+print(("rmix" if q.get("expert_bits_per_expert") else "exl3") if q.get("quant_method") == "exl3" else "other")
+' "$SNAPSHOT/config.json")" || return 1
+  DSV41_RMIX_REQUIRED=0
+  if [[ "$kind" == rmix ]]; then
+    DSV41_RMIX_REQUIRED=1
+    if [[ "$DSV41_MOE_PREFILL_TC" != 1 || "$DSV41_MOE_PREFILL_FP8" != 1 ||
+          "$DSV41_FAST_LOAD" != 1 || "$DSV41_PATCH_STRICT" != 1 ]]; then
+      echo "Per-expert mixed-K requires DSV41_MOE_PREFILL_TC=1 DSV41_MOE_PREFILL_FP8=1 DSV41_FAST_LOAD=1 DSV41_PATCH_STRICT=1." >&2
+      return 1
     fi
+    # e23 mixed-K capture must stay on native P2B. Adjust generated
+    # plans only. User-supplied compilation configs remain authoritative.
+    if [[ -n "$capture_list" && "$QUANTIZATION" == exl3 ]]; then
+      if [[ "$DSV41_P2B_COOP" != 2 || "${VLLM_EXL3_MOE_KERNEL,,}" =~ ^[[:space:]]*exllamav3[[:space:]]*$ ]]; then
+        if [[ "$ENFORCE_EAGER" != 1 ]]; then
+          echo "Mixed-K native P2B disabled. Using eager execution on both ranks." >&2
+        fi
+        ENFORCE_EAGER=1
+        DSV41_PRIORITY_GRAPHS=0
+      elif [[ "$DSV41_P2B_WIDE" == 0 && "$ENFORCE_EAGER" != 1 ]]; then
+        # _NATIVE_MOE_CONTRACT_ROWS in vllm-exl3 d3cfd39 without the wide extension.
+        local narrow
+        narrow="$(tr ',' '\n' <<<"$capture_list" | awk '$1 <= 8' | paste -sd, -)"
+        COMPILATION_CONFIG="${COMPILATION_CONFIG/"[$capture_list]"/"[$narrow]"}"
+        check_draft_graph_widths 8
+      fi
+      capture_list=
+    fi
+  elif [[ "$DSV41_MOE_RMIX_FIXED" == 1 || "$DSV41_MOE_RMIX_FP16_DN" == 1 ]]; then
+    echo "DSV41_MOE_RMIX options require an EXL3 per-expert mixed-K snapshot." >&2
+    return 1
+  elif [[ "$kind" != exl3 && "$QUANTIZATION" == exl3 && "$FORCE_UNSAFE_QUANT" != 1 ]]; then
+    echo "Snapshot $SNAPSHOT is not an EXL3 pack (quant_method!=exl3)." >&2
+    return 1
+  fi
+  if [[ "${ROLE:-}" == worker && -n "${DSV41_PATCH_SHA:-}" && "$expected" != "$DSV41_RMIX_REQUIRED" ]]; then
+    echo "Mixed-K layout differs between head and worker snapshots." >&2
+    return 1
   fi
 }
 
@@ -973,9 +1108,10 @@ start_local() {
   if [[ "${SKIP_LOCAL_PREFLIGHT:-0}" != "1" ]]; then
     ensure_image
     ensure_weights
-  elif [[ -z "${SNAPSHOT_IN_CONTAINER:-}" ]]; then
+  else
     SNAPSHOT="$(resolve_snapshot)"
     SNAPSHOT_IN_CONTAINER="$(snapshot_in_container "$SNAPSHOT")"
+    check_routed_pack
   fi
 
   local serve_model
@@ -1126,8 +1262,7 @@ start_local() {
   if [[ -n "${PREFIX_CACHE_RETENTION_INTERVAL:-}" ]]; then
     cache_args+=(--prefix-cache-retention-interval "$PREFIX_CACHE_RETENTION_INTERVAL")
   fi
-  local extra_args=()
-  read -ra extra_args <<<"$EXTRA_ARGS"
+  local extra_args=("${serve_extras[@]}")
   if [[ "${ASYNC_SCHEDULING:-1}" == "0" ]]; then
     extra_args+=(--no-async-scheduling)
   fi
@@ -1517,7 +1652,7 @@ start_gateway() {
 # Grep both ranks' logs (and the gateway's) for the engagement markers kept next to each patch.
 audit_engagement() {
   [[ "$AUDIT" == off ]] && return 0
-  local ts name logs=() envs=(ENFORCE_EAGER="$ENFORCE_EAGER" API_GATEWAY="$API_GATEWAY")
+  local ts name logs=() envs=(ENFORCE_EAGER="$ENFORCE_EAGER" API_GATEWAY="$API_GATEWAY" NNODES="$NNODES")
   ts="$(date +%Y%m%d-%H%M%S)"
   mkdir -p "$RUN_STATE"
   launch_logs local "$CONTAINER_NAME" >"$RUN_STATE/audit-head-$ts.log" 2>&1 || true
@@ -1536,6 +1671,7 @@ audit_engagement() {
   # K-aware: the served pack's routed-expert K must be covered by the p2b dataflow kernel.
   local pack_args=()
   [[ -n "${SNAPSHOT:-}" ]] && pack_args=(--pack-config "$SNAPSHOT/config.json")
+  envs+=("DSV41_PATCH_DIR=$PATCH_DIR")
   if ! env "${envs[@]}" python3 "$SCRIPT_DIR/tools/engagement_audit.py" --mode "$AUDIT" "${pack_args[@]}" "${logs[@]}"; then
     echo "AUDIT=strict: a patch did not engage (see above). The serve is up; ./stop.sh tears it down." >&2
     exit 1
@@ -1610,7 +1746,7 @@ if [[ "$ORCHESTRATE" == "auto" && "$ROLE" == "head" ]]; then
     # run.sh knobs the worker needs, plus FORWARD_ENVS. %q keeps quotes and JSON intact.
     worker_config=(
       IMAGE CONTAINER_NAME PORT MASTER_PORT HEAD_IP IFACE HCA DSV41_LAUNCH_ID
-      MAX_MODEL_LEN MAX_NUM_SEQS UTIL KV_CACHE_MEMORY KV_CACHE_DTYPE BLOCK_SIZE TP NNODES
+      MAX_MODEL_LEN MAX_NUM_SEQS UTIL KV_CACHE_DTYPE BLOCK_SIZE TP NNODES
       SERVED_NAME SKIP_DOWNLOAD SPEC SPEC_CONFIG NUM_SPECULATIVE_TOKENS ENFORCE_EAGER
       COMPILATION_CONFIG MAX_NUM_BATCHED_TOKENS FORCE_UNSAFE_CTX FORCE_UNSAFE_ENGRAM
       FORCE_UNSAFE_QUANT LOAD_FORMAT QUANTIZATION SNAPSHOT_SHA HF_CACHE MODEL EXTRA_ARGS
@@ -1623,17 +1759,18 @@ if [[ "$ORCHESTRATE" == "auto" && "$ROLE" == "head" ]]; then
     patch_sha="$(patch_digest "$PATCH_DIR")"
     WORKER_PATCH_DIR=".cache/dsv41-1214/patches/$patch_sha"
     worker_env="ROLE=worker ORCHESTRATE=0 DSV41_PATCH_DIR=\$HOME/$WORKER_PATCH_DIR DSV41_PATCH_SHA=$patch_sha"
-    for name in "${worker_config[@]}" "${FORWARD_ENVS[@]%%=*}"; do
-      worker_env+=" $name=$(printf '%q' "${!name:-}")"
-    done
-    # The head turned the tiers into SPEC_CONFIG and COMPILATION_CONFIG above; the worker takes those as they are.
-    worker_env+=" NUM_SPECULATIVE_TOKENS_PER_BATCH=0"
     # Preflight both nodes (image, weights, EXL3 config; the gateway's wheel on the head) before any container starts.
     log "Preflight $(host_short)"
     ensure_image
     ensure_weights
     ensure_gateway
     HEAD_PREFLIGHT_DONE=1
+    # Serialize after checking the head snapshot so both ranks use its final graph plan.
+    for name in "${worker_config[@]}" "${FORWARD_ENVS[@]%%=*}"; do
+      worker_env+=" $name=$(printf '%q' "${!name:-}")"
+    done
+    # The head turned the tiers into SPEC_CONFIG and COMPILATION_CONFIG above; the worker takes those as they are.
+    worker_env+=" NUM_SPECULATIVE_TOKENS_PER_BATCH=0"
     remote_has_img="$(worker_ssh "if docker image inspect $(printf '%q' "$IMAGE") >/dev/null 2>&1; then echo 1; else echo 0; fi")"
     if [[ "${AUTO_BUILD_IMAGE:-1}" == "1" && "$remote_has_img" != "1" ]]; then
       log "Syncing $IMAGE to $WORKER_HOST (first run only)"

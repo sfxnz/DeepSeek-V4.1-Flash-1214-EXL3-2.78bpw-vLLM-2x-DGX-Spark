@@ -844,6 +844,17 @@ _patch(
     _sm120_rewrite("models/deepseek_v4_1/attention.py", "patch_indexer_short_context_source"),
 )
 
+
+# Run after the SM120 and ragged-decode rewrites, before either module
+# imports. The required hook checks the K budget and the logits lifetime.
+def _p_indexer_packed_gather():
+    from indexer_workspace import install_gather
+
+    return install_gather(_VLLM, _rewrite)
+
+
+_patch("indexer_packed_gather", _p_indexer_packed_gather, required=True)
+
 # DeepSeek-V4.1-Flash-1214 chat-encoder parity (docker/patch/chat_encoder_1214.py): tool-result-only
 # user turns do not start a turn, content_blocks passthrough, placeholder check before merging, 1214
 # reasoning-effort budgets, and span-aware tokenize_prompt. Rewrites vllm/tokenizers/deepseek_v41{,_encoding}.py.
@@ -998,78 +1009,6 @@ def _p_mhc_no_deepgemm():
 
 
 _on_import("vllm.v1.worker.gpu_worker", "mhc_no_deepgemm", _p_mhc_no_deepgemm)
-
-# Greedy propose, softmax verify. Allocate draft_logits on greedy DSpark
-# and cache pre-temperature U+Markov logits, then argmax. Rejection then
-# uses q=softmax(draft) instead of one-hot. Do not Gumbel-sample drafts.
-if not _SKIP_MP_HELPER:
-    try:
-        import os
-
-        from sm120_page import dspark_softmax_verify_from_env
-
-        if dspark_softmax_verify_from_env(
-            int(os.environ.get("DSV41_DSPARK_SOFTMAX_VERIFY", "0") or "0")
-        ):
-            import torch
-            from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
-                DSparkSpeculator,
-            )
-
-            _dspark_init = DSparkSpeculator.__init__
-
-            def _dspark_init_logits_cache(self, *args, **kwargs):
-                _dspark_init(self, *args, **kwargs)
-                if self.draft_logits is None:
-                    dtype, fill = self.draft_logits_spec(self.vllm_config)
-                    self.draft_logits = torch.full(
-                        (
-                            self.max_num_reqs,
-                            self.num_speculative_steps,
-                            self.vocab_size,
-                        ),
-                        fill,
-                        dtype=dtype,
-                        device=self.device,
-                    )
-                self._zero_temperature = torch.zeros_like(self.temperature)
-
-            DSparkSpeculator.__init__ = _dspark_init_logits_cache
-
-            from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
-
-            def _sample_logits_greedy_cache(
-                self, logits, idx_map, sample_pos, step
-            ):
-                if self._d2t_scatter_index is not None:
-                    assert self._draft_scatter_buf is not None
-                    buf = self._draft_scatter_buf[: logits.shape[0]]
-                    buf.index_copy_(
-                        1, self._d2t_scatter_index, logits.to(buf.dtype)
-                    )
-                    logits = buf
-                # T=0 is plain argmax. gumbel_sample still caches pre-temperature
-                # logits and skips idx_map < 0, which index_copy_ does not.
-                return gumbel_sample(
-                    logits,
-                    idx_map,
-                    self._zero_temperature,
-                    self.seeds,
-                    sample_pos - 1,
-                    apply_temperature=True,
-                    is_drafting=True,
-                    logits_cache=self.draft_logits,
-                    logits_cache_col=self._step_cols[step],
-                    use_fp64=self.use_fp64_gumbel,
-                )
-
-            DSparkSpeculator._sample_logits = _sample_logits_greedy_cache
-            print("dsv41: DSpark greedy propose, softmax verify", flush=True)
-    except Exception as _softmax_verify_err:
-        print(
-            f"dsv41: DSpark softmax-verify wrap skipped: {_softmax_verify_err!r}",
-            flush=True,
-        )
 
 # Gate Markov bias by the unused confidence head: logits = base + conf * bias.
 if not _SKIP_MP_HELPER:
@@ -1613,7 +1552,9 @@ _on_import("vllm.v1.core.sched.async_scheduler", "sched_prefill_cap", _p_sched_p
 
 
 # Env-gated decode levers (docker/patch/decode_levers.py; each is off by default).
-_on_import("vllm.v1.worker.gpu_worker", "decode_levers", lambda: __import__("decode_levers").install())
+_on_import("vllm.v1.worker.gpu_worker", "decode_levers", lambda: __import__("decode_levers").install(),
+           required="1" in (os.environ.get("DSV41_RMIX_REQUIRED"), os.environ.get("DSV41_MOE_RMIX_FIXED"),
+                            os.environ.get("DSV41_MOE_RMIX_FP16_DN")))
 
 
 # Pre-reserve the KV backing buffer at Worker.load_model entry, then let
@@ -1626,6 +1567,17 @@ def _p_kv_prealloc():
 
 
 _on_import("vllm.v1.worker.gpu_worker", "kv_prealloc", _p_kv_prealloc)
+
+
+def _p_kv_budget():
+    import kv_prealloc
+    from vllm.v1.core import kv_cache_utils
+
+    return kv_prealloc.install_budget_guard(kv_cache_utils, int(os.environ["KV_CACHE_MEMORY"]))
+
+
+if "KV_CACHE_MEMORY" in os.environ:
+    _on_import("vllm.v1.core.kv_cache_utils", "kv_budget", _p_kv_budget, required=True)
 
 
 # Hide EngineCore post-init module imports behind Worker weight loading (saves ~9-12s cold start).
@@ -1919,6 +1871,8 @@ def _p_startup_fast_load_exl3():
 
     state = startup_fast_load.install_exl3_fast_load()
     if state == "off":
+        if os.environ.get("DSV41_RMIX_REQUIRED") == "1":
+            raise RuntimeError("per-expert mixed-K requires DSV41_FAST_LOAD=1")
         raise _PatchSkip(f"{startup_fast_load.ENV_FLAG}=0")
     return state
 
@@ -1928,7 +1882,8 @@ _on_import("vllm.models.deepseek_v4_1.nvidia.model", "asymmetric_embedding",
 _on_import("vllm.v1.worker.gpu.model_runner", "asymmetric_embedding_verify",
            lambda: __import__("asymmetric_embedding").install_verifier(), required=True)
 _on_import("vllm.models.deepseek_v4_1.nvidia.model", "startup_fast_load_model", _p_startup_fast_load_model)
-_on_import("vllm_exl3.exl3", "startup_fast_load_exl3", _p_startup_fast_load_exl3)
+_on_import("vllm_exl3.exl3", "startup_fast_load_exl3", _p_startup_fast_load_exl3,
+           required=os.environ.get("DSV41_RMIX_REQUIRED") == "1")
 
 
 # Perf7 Track A2: Memoized KV packed-groups planner (kills 6.80s EngineCore stall).
