@@ -541,6 +541,23 @@ class OrchestrationTests(unittest.TestCase):
         self.assertIsNone(res["worker"])
         self.assertEqual(res["scp"], [])
 
+    def test_unknown_worker_status_requires_confirmation_before_head_launch(self) -> None:
+        _, dry_run, _ = _harness()
+        res = dry_run(STUB_WORKER_PS_ERRORS="1")
+        self.assertEqual(res["returncode"], 0, res["stderr"])
+        self.assertIn("Worker status unknown", res["stderr"])
+        head_run = _call_index(res, _is_run("head"))
+        probes = [c for c in res["calls"][:head_run] if c["tool"] == "docker"
+                  and c["role"] == "worker" and "--filter" in c["argv"]]
+        self.assertEqual(len(probes), 2)
+        res = dry_run(STUB_WORKER_PS_ERRORS="2", WAIT_WORKER_MARK="1")
+        self.assertEqual(res["returncode"], 1, res["stderr"])
+        self.assertIn("Could not verify the worker", res["stderr"])
+        self.assertIsNone(res["head"])
+        self.assertIsNone(res["gateway"])
+        self.assertEqual(_docker(res, "worker", "rm"), [["rm", "worker-dsv41-dryrun-harness-id"]])
+        self.assertEqual(_docker(res, "head", "rm"), [])
+
     def test_worker_exit_before_launch_saves_logs_and_removes_it(self) -> None:
         _, dry_run, _ = _harness()
         res = dry_run(STUB_WORKER_PS_OK="0", STUB_LOGS_WORKER="CUDA out of memory on rank 1")
@@ -1561,17 +1578,33 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn('"cudagraph_capture_sizes":[1,5,6,10,12,15,18,20,24]', proc.stdout)
         # Empty (unset) falls back to the recipe default; spaces are stripped, so a spaced
-        # list is valid. Malformed entries and empty effective lists are refused loudly.
+        # list is valid. Malformed entries are refused loudly.
         self.assertEqual(_run_sh(DSV41_GRAPH_CONCURRENCY="").returncode, 0)
         self.assertEqual(_run_sh(DSV41_GRAPH_CONCURRENCY="1-4,8,16 ").returncode, 0)
         for bad in (" ", "0", "abc", "4-2", "1,,4"):
             proc = _run_sh(DSV41_GRAPH_CONCURRENCY=bad)
             self.assertNotEqual(proc.returncode, 0, bad)
             self.assertTrue(proc.stderr.strip(), bad)
-        # A priority list above MAX_NUM_SEQS leaves no target and is refused.
-        proc = _run_sh(MAX_NUM_SEQS="4", DSV41_GRAPH_CONCURRENCY="8,16")
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("targets no concurrency", proc.stderr)
+        # A priority list above MAX_NUM_SEQS leaves no graph targets.
+        # Keep the requested scheduler slots and fall back on both ranks.
+        container_env, dry_run, image_and_args = _harness()
+        res = dry_run(MAX_NUM_SEQS="4", DSV41_GRAPH_CONCURRENCY="8,16", DSV41_PRIORITY_GRAPHS="1")
+        self.assertEqual(res["returncode"], 0, res["stderr"])
+        self.assertIn("Using eager execution", res["stderr"])
+        for role in ("head", "worker"):
+            _, args = image_and_args(res[role])
+            self.assertEqual(args[args.index("--max-num-seqs") + 1], "4")
+            self.assertIn("--enforce-eager", args)
+            self.assertNotIn("--compilation-config", args)
+            self.assertEqual(container_env(res[role])["DSV41_PRIORITY_GRAPHS"], "0")
+
+    def test_prefill_sharing_accepts_nonnegative_counts(self) -> None:
+        self.assertEqual(_run_sh(DSV41_SCHED_PREFILL_CAP="100", DSV41_SCHED_DECODE_STEPS="9").returncode, 0)
+        for knob in ("DSV41_SCHED_PREFILL_CAP", "DSV41_SCHED_DECODE_STEPS"):
+            for bad in ("-1", "abc"):
+                proc = _run_sh(**{knob: bad})
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(knob, proc.stderr)
 
     def test_large_exl3_widths_are_eager_without_capping_concurrency(self) -> None:
         for seqs, k, targets in (("128", "5", "1-4,8,16"), ("1024", "1", "1,16,17,32,1024"),

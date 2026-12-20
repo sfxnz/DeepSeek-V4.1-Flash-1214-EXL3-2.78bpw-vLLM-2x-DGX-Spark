@@ -461,13 +461,23 @@ if [[ "${RESOLVE_SNAPSHOT_ONLY:-0}" == "1" ]]; then
   exit 1
 fi
 
-# DSpark depth per batch size: "lo-hi:k" (or "n:k") tiers joined by commas, e.g. 1-2:5,3-4:3,5-8:2,9-16:1,
-# starting at batch size 1 with no gaps or overlaps. A tier may stop before MAX_NUM_SEQS: its last k
-# carries forward to MAX_NUM_SEQS, the same lookup fill vLLM's dynamic SD schedule applies. vLLM's
-# num_speculative_tokens_per_batch_size picks the verify width from the running batch size; DSpark
-# still drafts its full block, so NUM_SPECULATIVE_TOKENS becomes the largest k. The head turns this
-# into SPEC_CONFIG and COMPILATION_CONFIG for both ranks.
-# 0 = one k (NUM_SPECULATIVE_TOKENS): for SPEC=none or a SPEC_CONFIG of your own.
+# Validate before using the scheduler slot count in shell arithmetic.
+if [[ ! "$MAX_NUM_SEQS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "MAX_NUM_SEQS must be a positive integer." >&2
+  exit 1
+fi
+for knob in DSV41_SCHED_PREFILL_CAP DSV41_SCHED_DECODE_STEPS; do
+  if [[ ! "${!knob}" =~ ^[0-9]+$ ]]; then
+    echo "$knob must be a nonnegative integer (0 disables it)." >&2
+    exit 1
+  fi
+done
+
+# DSpark depth per batch size uses "lo-hi:k" (or "n:k") tiers joined by commas,
+# e.g. 1-2:5,3-4:3,5-8:2,9-16:1. Start at 1 with no gaps or overlaps.
+# vLLM carries the last k through MAX_NUM_SEQS. Reserve the largest k for
+# drafting and share SPEC_CONFIG and COMPILATION_CONFIG between ranks.
+# 0 selects one k and allows SPEC=none or a custom SPEC_CONFIG.
 if [[ "$NUM_SPECULATIVE_TOKENS_PER_BATCH" == 0 ]]; then NUM_SPECULATIVE_TOKENS_PER_BATCH=""; fi
 spec_tier_k=()
 if [[ -n "$NUM_SPECULATIVE_TOKENS_PER_BATCH" ]]; then
@@ -530,10 +540,6 @@ if [[ "$DSV41_ENGRAM_DISK" != 1 && "$FORCE_UNSAFE_ENGRAM" != 1 ]]; then
 fi
 if [[ "$MAX_MODEL_LEN" -gt 1048576 && "$FORCE_UNSAFE_CTX" != 1 ]]; then
   echo "fp8 KV pin cannot hold --max-model-len $MAX_MODEL_LEN. Native window is 1048576. FORCE_UNSAFE_CTX=1 overrides." >&2
-  exit 1
-fi
-if [[ ! "$MAX_NUM_SEQS" =~ ^[1-9][0-9]*$ ]]; then
-  echo "MAX_NUM_SEQS=$MAX_NUM_SEQS must be a positive integer." >&2
   exit 1
 fi
 # Physical UMA KV guard: total usable RAM minus ~100 GiB (97.7 GiB weights + OS/runtime floor).
@@ -619,10 +625,13 @@ if [[ -z "${COMPILATION_CONFIG:-}" ]]; then
     done
   done
   if (( ${#graph_concs[@]} == 0 )); then
-    echo "DSV41_GRAPH_CONCURRENCY=$DSV41_GRAPH_CONCURRENCY targets no concurrency at or below MAX_NUM_SEQS=$MAX_NUM_SEQS." >&2
-    exit 1
+    echo "DSV41_GRAPH_CONCURRENCY=$DSV41_GRAPH_CONCURRENCY targets no concurrency at or below MAX_NUM_SEQS=$MAX_NUM_SEQS. Using eager execution." >&2
+    ENFORCE_EAGER=1
+    # shellcheck disable=SC2034  # Read indirectly through FORWARD_ENVS on both ranks.
+    DSV41_PRIORITY_GRAPHS=0
+  else
+    mapfile -t graph_concs < <(printf '%s\n' "${graph_concs[@]}" | sort -nu)
   fi
-  mapfile -t graph_concs < <(printf '%s\n' "${graph_concs[@]}" | sort -nu)
   spec_k=0
   if [[ "$SPEC" == dspark ]]; then
     spec_k="$NUM_SPECULATIVE_TOKENS"
@@ -1299,25 +1308,36 @@ begin_launch() {
   trap 'exit 143' TERM
 }
 
+# A failed SSH or Docker probe proves neither that the worker exited nor
+# that it is safe to allocate the other half of the model on the head.
+require_worker_running() {
+  local st=0
+  worker_state || st=$?
+  if [[ "$st" == 2 ]]; then
+    echo "Worker status unknown on $WORKER_HOST. Retrying." >&2
+    sleep 1
+    st=0
+    worker_state || st=$?
+  fi
+  if [[ "$st" == 1 ]]; then
+    fail_worker_exited
+  elif [[ "$st" != 0 ]]; then
+    echo "Could not verify the worker on $WORKER_HOST for this launch." >&2
+    exit 1
+  fi
+}
+
 # Start the head in parallel once the worker container is confirmed running (overlapping both ranks'
 # ~17 s Python/vLLM imports before TCP rendezvous). Set WAIT_WORKER_MARK=1 to restore serial wait.
 wait_worker_launch() {
-  local i st logs
-  st=0
-  worker_state || st=$?
-  if [[ "$st" == 1 ]]; then
-    fail_worker_exited
-  fi
+  local i logs
+  require_worker_running
   if [[ "${WAIT_WORKER_MARK:-0}" != "1" ]]; then
     log "Worker container running on $WORKER_HOST (connecting to $HEAD_IP:$MASTER_PORT in parallel). Starting head."
     return 0
   fi
   for i in $(seq 1 60); do
-    st=0
-    worker_state || st=$?
-    if [[ "$st" == 1 ]]; then
-      fail_worker_exited
-    fi
+    require_worker_running
     logs="$(launch_logs worker "$CONTAINER_NAME" 2>&1 || true)"
     if grep -qF -- "$WORKER_LAUNCH_MARK" <<<"$logs"; then
       log "Worker is connecting to $HEAD_IP:$MASTER_PORT. Starting head."
@@ -1325,12 +1345,13 @@ wait_worker_launch() {
     fi
     sleep 2
   done
-  log "No '$WORKER_LAUNCH_MARK' in the worker log after 120s. Starting head anyway."
+  require_worker_running
+  log "No '$WORKER_LAUNCH_MARK' in the worker log after 120s. Worker is running. Starting head."
 }
 
 # Wait for 127.0.0.1:$1/health and /v1/models (listing SERVED_NAME) while container $2 runs: $3 s timeout (0.25 s polls).
 wait_ready() {
-  local port="$1" name="$2" polls="$3" i body st max_ticks
+  local port="$1" name="$2" polls="$3" i body max_ticks
   max_ticks=$((polls * 4))
   log "Waiting for http://127.0.0.1:${port}/health and /v1/models"
   for i in $(seq 1 "$max_ticks"); do
@@ -1357,11 +1378,7 @@ wait_ready() {
       exit 1
     fi
     if [[ "$WORKER_STARTED" == 1 ]] && (( i % 48 == 0 )); then
-      st=0
-      worker_state || st=$?
-      if [[ "$st" == 1 ]]; then
-        fail_worker_exited
-      fi
+      require_worker_running
     fi
     sleep 0.25
     if (( i % 240 == 0 )); then

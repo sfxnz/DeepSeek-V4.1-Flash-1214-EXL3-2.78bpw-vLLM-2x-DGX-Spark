@@ -100,6 +100,29 @@ class PriorityGraphTests(unittest.TestCase):
             for key, old in before.items():
                 self.assertEqual(mgr._candidates[key], [d for d in old if d in kept])
 
+    def test_tier_tail_above_sixteen_falls_back_on_both_paths(self):
+        runner = make_runner()
+        draft = runner.speculator
+        draft._dsv41_pbd_lookup.extend([1] * (128 - 16))
+        # C24 and C32 at k=1 coincide with requested target widths.
+        # Their draft-only FULL descriptors do not make C17+ priorities.
+        q = draft.query_cudagraph_manager
+        for n in (24, 32):
+            desc = Desc(FULL, n, 1, n)
+            q._capture_descs[FULL].append(desc)
+            for width in range(17 if n == 24 else 25, n + 1):
+                q._candidates[width, 0] = [desc]
+        log = pg.select_graphs(runner, FULL, "1,4,8,16")
+        self.assertIn(pg.LOG_ENGAGED, log)
+        t = runner.cudagraph_manager
+        for n in range(17, 129):
+            # The manager dispatches eagerly for absent or empty buckets.
+            self.assertFalse(t._candidates.get((2 * n, 0)), n)
+            self.assertFalse(q._candidates.get((n, 0)), n)
+        self.assertEqual(draft._dsv41_pbd_lookup[17:], [1] * (128 - 16))
+        self.assertIn(Desc(FULL, 16, 2, 32), t._candidates[32, 0])
+        self.assertIn(Desc(FULL, 16, 1, 16), q._candidates[16, 0])
+
     def test_ineligible_managers_leave_both_paths_untouched(self):
         for case in ("missing_lookup", "varlen", "already_captured", "no_query", "missing_query", "eager"):
             with self.subTest(case=case):

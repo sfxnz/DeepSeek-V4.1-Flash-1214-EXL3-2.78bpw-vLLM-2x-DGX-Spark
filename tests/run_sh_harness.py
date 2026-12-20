@@ -48,6 +48,7 @@ STUBS = {
     # STUB_HEAD_EXITS=1: the head container is never listed as running (`ps -a` still lists it).
     # STUB_GATEWAY_EXITS=1: the same for the gateway container (on the head).
     # STUB_WORKER_PS_OK=N: only the first N head-side `ssh worker docker ps` list it.
+    # STUB_WORKER_PS_ERRORS=N: fail the first N live status probes after launch.
     # STUB_WORKER_NO_IMAGE=1: `docker image inspect` fails on the worker.
     # `docker logs`: STUB_LOGS_HEAD / STUB_LOGS_WORKER, STUB_LOGS_GATEWAY for the gateway container.
     # `docker inspect`: prints STUB_INSPECT.
@@ -95,11 +96,13 @@ elif cmd == ["ps"]:
         names = [n for n in names if n != os.environ.get("CONTAINER_NAME")]
     if ROLE == "head" and os.environ.get("STUB_GATEWAY_EXITS") == "1" and "-a" not in sys.argv:
         names = [n for n in names if n != gateway]
-    if os.environ.get("STUB_ROLE") == "worker" and "-a" not in sys.argv and "STUB_WORKER_PS_OK" in os.environ:
+    if os.environ.get("STUB_ROLE") == "worker" and "-a" not in sys.argv and "--filter" in sys.argv:
         counter = state.with_suffix(".ps")
         n = int(counter.read_text()) if counter.exists() else 0
         counter.write_text(str(n + 1))
-        if n >= int(os.environ["STUB_WORKER_PS_OK"]):
+        if n < int(os.environ.get("STUB_WORKER_PS_ERRORS", "0")):
+            sys.exit(1)
+        if "STUB_WORKER_PS_OK" in os.environ and n >= int(os.environ["STUB_WORKER_PS_OK"]):
             names = []
     if "--filter" in sys.argv:
         launch_id = sys.argv[sys.argv.index("--filter") + 1].split("=", 2)[2]
