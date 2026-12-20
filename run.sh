@@ -387,6 +387,7 @@ FORWARD_ENVS=(
   DSV41_HEAD_INPROC=0
   DSV41_API_INPROC=0
   DSV41_DSPARK_DEFER_VOCAB=0
+  DSV41_ASYM_EMBED=0
   DSV41_ROPE_RUNTIME=0
   DSV41_PRIORITY_GRAPHS=0
   DSV41_GRAPH_CONCURRENCY=
@@ -437,6 +438,26 @@ for fwd in "${FORWARD_ENVS[@]}"; do
     printf -v "$fwd_name" '%s' "${fwd#*=}"
   fi
 done
+
+# A different embedding split on each rank silently drops or doubles rows.
+# Require the TP2 launcher that forwards one environment and verifies both patch trees.
+case "$DSV41_ASYM_EMBED" in
+  0) ;;
+  1)
+    if [[ "$TP" != 2 || "$NNODES" != 2 || "$DSV41_PATCH_STRICT" != 1 ]]; then
+      echo "DSV41_ASYM_EMBED=1 requires TP=2 NNODES=2 DSV41_PATCH_STRICT=1." >&2
+      exit 1
+    fi
+    if [[ "$ORCHESTRATE" != auto && ! ( "${ROLE:-}" == worker && -n "${DSV41_LAUNCH_ID:-}" && -n "${DSV41_PATCH_SHA:-}" ) ]]; then
+      echo "DSV41_ASYM_EMBED=1 requires a paired launch from the head with ORCHESTRATE=auto." >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "DSV41_ASYM_EMBED must be 0 or 1." >&2
+    exit 1
+    ;;
+esac
 
 # Gateway container env (API_GATEWAY=1, head only), never the vLLM ranks'. Every env a gateway/*.py file
 # reads must be listed (tests check it). The upstream and the window follow VLLM_PORT and MAX_MODEL_LEN;
@@ -1525,6 +1546,10 @@ if [[ "$ROLE" == worker && "${SKIP_LOCAL_PREFLIGHT:-0}" == 1 && -n "${DSV41_LAUN
     exit 1
   fi
 else
+  if [[ "$DSV41_ASYM_EMBED" == 1 && "$ROLE" != head ]]; then
+    echo "DSV41_ASYM_EMBED=1 requires the worker staged by the head." >&2
+    exit 1
+  fi
   mkdir -p "$RUN_STATE"
   exec 8>"$RUN_STATE/launch.lock"
   flock -n 8 || { echo "Another launch is in progress." >&2; exit 1; }

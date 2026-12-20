@@ -92,6 +92,7 @@ PATCHES = {
     "prefix_end_fallback.py": {"DSV41_PREFIX_END_FALLBACK": "1"},
     "prefix_reply_retain.py": {"DSV41_PREFIX_REPLY_RETAIN": "1"},
     "sched_prefill_cap.py": {"DSV41_SCHED_PREFILL_CAP": "2048"},  # every process; other caps: disarm markers only
+    "asymmetric_embedding.py": {"DSV41_ASYM_EMBED": "1"},
     "rope_runtime.py": {"DSV41_ROPE_RUNTIME": "1"},
     "priority_graphs.py": {"DSV41_PRIORITY_GRAPHS": "1"},
     "startup_fast_load.py": {"DSV41_FAST_LOAD": "1"},
@@ -297,6 +298,17 @@ def audit(logs: dict[str, str], env, pack_config: dict | None = None) -> list[st
     """Problems found in {rank: log text}; empty means every rank engaged."""
     expected, disarm = expectations(env)
     problems, per_k, rmix = _coverage(pack_config, env, PATCH_DIR)
+    if env.get("DSV41_ASYM_EMBED") == "1":
+        marker, = markers(PATCH_DIR / "asymmetric_embedding.py")["LOG_ENGAGED"]
+        for rank, expected_span in (
+            ("head", "rank=0 rows=[0,64) bytes=655360"),
+            ("worker", "rank=1 rows=[64,129280) bytes=1323171840"),
+        ):
+            if rank not in logs:
+                problems.append(f"{rank}: missing log for asymmetric input embedding")
+            elif any(line.partition(marker)[2].strip() != expected_span
+                     for line in logs[rank].splitlines() if marker in line):
+                problems.append(f"{rank}: expected asymmetric input embedding {expected_span}")
     if len(rmix) == BACKBONE_LAYERS:
         # Only the uniform binding emits the generic dataflow marker.
         expected = [(label, m) for label, m in expected if label != "widen_p2b_dataflow.py"]

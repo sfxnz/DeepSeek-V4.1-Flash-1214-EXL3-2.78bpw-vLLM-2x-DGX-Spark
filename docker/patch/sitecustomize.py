@@ -1923,6 +1923,10 @@ def _p_startup_fast_load_exl3():
     return state
 
 
+_on_import("vllm.models.deepseek_v4_1.nvidia.model", "asymmetric_embedding",
+           lambda: __import__("asymmetric_embedding").install(), required=True)
+_on_import("vllm.v1.worker.gpu.model_runner", "asymmetric_embedding_verify",
+           lambda: __import__("asymmetric_embedding").install_verifier(), required=True)
 _on_import("vllm.models.deepseek_v4_1.nvidia.model", "startup_fast_load_model", _p_startup_fast_load_model)
 _on_import("vllm_exl3.exl3", "startup_fast_load_exl3", _p_startup_fast_load_exl3)
 

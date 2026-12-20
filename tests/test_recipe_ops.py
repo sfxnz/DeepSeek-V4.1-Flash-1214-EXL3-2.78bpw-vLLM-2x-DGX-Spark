@@ -321,6 +321,22 @@ class EnvForwardingTests(unittest.TestCase):
             self.assertEqual(env["DSV41_PREFILL_EMPTY_CACHE_TOKENS"], "0", role)
             self.assertEqual({k: env[k] for k in switches}, switches, role)
 
+    def test_asymmetric_embedding_requires_paired_tp2(self) -> None:
+        container_env, dry_run, _ = _harness()
+        self.assertEqual(_forward_envs()["DSV41_ASYM_EMBED"], "0")
+        runs = dry_run(DSV41_ASYM_EMBED="1")
+        self.assertEqual(runs["returncode"], 0, runs["stderr"])
+        for role in ("head", "worker"):
+            self.assertEqual(container_env(runs[role])["DSV41_ASYM_EMBED"], "1")
+        for conflict in (dict(TP="1"), dict(NNODES="1"), dict(DSV41_PATCH_STRICT="0"),
+                         dict(ROLE="worker"), dict(ORCHESTRATE="0"), dict(DSV41_ASYM_EMBED="yes")):
+            with self.subTest(conflict=conflict):
+                result = dry_run(**{"DSV41_ASYM_EMBED": "1", **conflict})
+                self.assertNotEqual(result["returncode"], 0)
+                self.assertIn("DSV41_ASYM_EMBED", result["stderr"])
+                self.assertIsNone(result["head"])
+                self.assertIsNone(result["worker"])
+
     def test_patch_strict_is_forwarded_to_both_ranks(self) -> None:
         container_env, dry_run, _ = _harness()
         self.assertEqual(_forward_envs()["DSV41_PATCH_STRICT"], "1")

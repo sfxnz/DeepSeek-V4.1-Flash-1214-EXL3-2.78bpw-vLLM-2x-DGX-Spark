@@ -187,6 +187,18 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn(tiers.LOG_DISARMED, problems[0])
 
+    def test_asymmetric_embedding_needs_complementary_rank_ownership(self) -> None:
+        env = dict(DEFAULT_ENV, DSV41_ASYM_EMBED="1")
+        marker = "dsv41: asymmetric input embedding verified"
+        head = ENGAGED + f"{marker} rank=0 rows=[0,64) bytes=655360\n"
+        worker = ENGAGED + f"{marker} rank=1 rows=[64,129280) bytes=1323171840\n"
+        self.assertEqual(ea.audit({"head": head, "worker": worker}, env), [])
+        for bad in ({"head": head}, {"worker": worker}, {"head": worker, "worker": head},
+                    {"head": head, "worker": ENGAGED}, {"head": head + worker, "worker": worker},
+                    {"head": head, "worker": worker.replace("64,129280", "65,129280")},
+                    {"head": head.replace("655360", "6553600"), "worker": worker}):
+            self.assertTrue(ea.audit(bad, env))
+
     def test_runtime_rope_needs_both_tables_on_both_ranks(self) -> None:
         env = dict(DEFAULT_ENV, DSV41_ROPE_RUNTIME="1")
         lines = [f"dsv41: runtime RoPE engaged {kind} rows=65536 native=1048576\n"
