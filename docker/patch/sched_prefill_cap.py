@@ -283,12 +283,12 @@ def install(env=None) -> str:
         print("dsv41: sched prefill cap DISABLED -> stock scheduling: %s" % problem, flush=True)
         return "refused"
     if fair == "1":
-        from fair_prefill import supported
+        from fair_prefill import report_installation, supported
         if not supported(src):
-            print("dsv41: fair prefill DISABLED (unrecognized schedule source)", flush=True)
+            report_installation(False)
             fair = "0"
     cls.schedule = wrap(cls.schedule, cap, steps, fair=fair == "1")
     if fair == "1":
-        print("dsv41: fair prefill armed (DSV41_SCHED_FAIR_PREFILL=1)", flush=True)
+        report_installation(True)
     print("dsv41: sched prefill cap armed (%s)" % describe(cap, steps), flush=True)
     return "armed"

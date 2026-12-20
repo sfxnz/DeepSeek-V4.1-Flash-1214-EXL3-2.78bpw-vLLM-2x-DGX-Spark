@@ -11,6 +11,17 @@ from hashlib import sha256
 from itertools import islice
 
 
+LOG_ENGAGED = "dsv41: fair prefill armed (DSV41_SCHED_FAIR_PREFILL=1)"
+LOG_DISARMED = "dsv41: fair prefill DISABLED"
+
+
+def report_installation(armed: bool) -> None:
+    if armed:
+        print(f"{LOG_ENGAGED}", flush=True)
+    else:
+        print(f"{LOG_DISARMED} (unrecognized schedule source)", flush=True)
+
+
 def supported(schedule_source: str) -> bool:
     """The pinned 179dd0fa9 admission check precedes waiting queue access."""
     digest = sha256(schedule_source.strip().encode()).hexdigest()

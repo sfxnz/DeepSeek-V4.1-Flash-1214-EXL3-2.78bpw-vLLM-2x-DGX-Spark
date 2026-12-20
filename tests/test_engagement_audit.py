@@ -44,6 +44,19 @@ dsv41: chat encoder 1214 parity engaged (encoding rewritten, tokenizer rewritten
 
 
 class MarkerSourceTests(unittest.TestCase):
+    def test_fair_prefill_requires_the_scheduler_process(self):
+        markers = ea.markers(ea.PATCH_DIR / "fair_prefill.py")
+        armed = markers["LOG_ENGAGED"][0] + "\n"
+        refused = markers["LOG_DISARMED"][0] + " (unrecognized schedule source)\n"
+        enabled = dict(DEFAULT_ENV, DSV41_SCHED_FAIR_PREFILL="1")
+        plain = {"head": ENGAGED, "worker": ENGAGED}
+        correct = dict(plain, head=ENGAGED + armed)
+        self.assertEqual(ea.audit(plain, DEFAULT_ENV), [])
+        self.assertEqual(ea.audit(correct, enabled), [])
+        self.assertTrue(ea.audit(plain, enabled))
+        self.assertTrue(ea.audit(dict(plain, worker=ENGAGED + armed), enabled))
+        self.assertTrue(ea.audit(dict(plain, head=ENGAGED + armed + refused), enabled))
+
     def test_resident_receipt_required_only_when_configured(self) -> None:
         name = "dspark_resident.py"
         marker = ea.markers(ea.PATCH_DIR / name)["LOG_ENGAGED"][0]

@@ -92,6 +92,7 @@ PATCHES = {
     "decoder_replay.py": {"DSV41_DECODER_REPLAY_ROWS": "2670"},  # other W: disarm markers only
     "prefix_end_fallback.py": {"DSV41_PREFIX_END_FALLBACK": "1"},
     "prefix_reply_retain.py": {"DSV41_PREFIX_REPLY_RETAIN": "1"},
+    "fair_prefill.py": {"DSV41_SCHED_FAIR_PREFILL": "1"},
     "sched_prefill_cap.py": {"DSV41_SCHED_PREFILL_CAP": "2048"},  # every process; other caps: disarm markers only
     "asymmetric_embedding.py": {"DSV41_ASYM_EMBED": "1"},
     "rope_runtime.py": {"DSV41_ROPE_RUNTIME": "1"},
@@ -125,6 +126,7 @@ HEAD_ONLY_PATCHES = frozenset({
     "head_inproc.py",
     "prefix_end_fallback.py",
     "prefix_reply_retain.py",
+    "fair_prefill.py",
     "sched_prefill_cap.py",
     "startup_kv_planner_fast.py",
     "startup_zygote.py",

@@ -190,7 +190,7 @@ The [campaign history](docs/BASELINE_1214.md#campaign-variants) includes gateway
 
 `DSV41_SCHED_FAIR_PREFILL=1` enables experimental sharing for concurrent text prompts. It is off by default and requires a positive `DSV41_SCHED_PREFILL_CAP`. The scheduler reserves current decode rows and DSpark input slots, then divides the remaining rows among eligible prompts. Short prompts leave spare rows for longer ones. The share can shrink again near the cache limit to leave room for in-flight attention windows.
 
-Look for `fair prefill armed` at startup and `fair prefill engaged` when the scheduler first reduces a share. A single request keeps its normal prefill budget. New workloads with images, blocked queues, unknown cache layouts or excessive combined demand start on the original scheduling path. A change to the pinned scheduler source disables sharing.
+Use the [controlled two-node procedure](docs/TP2_DIAGNOSTICS.md#launch) to compare the scheduler with its control. Look for `fair prefill armed` at startup and `fair prefill engaged` when the scheduler first reduces a share. A single request keeps its normal prefill budget. New workloads with images, blocked queues, unknown cache layouts or excessive combined demand start on the original scheduling path. A change to the pinned scheduler source disables sharing.
 
 When text requests are already sharing a step, an oversized or unsupported arrival can wait behind them. The temporary admission boundary follows the largest supported FCFS prefix that fits projected capacity. It expires when the active prompts and their final wide chunks retire. vLLM handles actual allocation, prefix reuse and preemption. This option does not change the configured concurrency limit.
 
