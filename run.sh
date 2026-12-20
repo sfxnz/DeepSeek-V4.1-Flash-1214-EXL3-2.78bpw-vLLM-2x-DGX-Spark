@@ -645,8 +645,13 @@ case "$API_GATEWAY" in
     exit 1
     ;;
 esac
-# vLLM's API server: 0.0.0.0:PORT, or 127.0.0.1:VLLM_PORT behind the gateway.
-VLLM_API_HOST=0.0.0.0
+# Both API topologies support a local benchmark without a LAN listener.
+case "${API_LOCAL_ONLY:-0}" in
+  0) API_BIND_ADDRESS=0.0.0.0 ;;
+  1) API_BIND_ADDRESS=127.0.0.1 ;;
+  *) echo "API_LOCAL_ONLY must be 0 or 1" >&2; exit 1 ;;
+esac
+VLLM_API_HOST="$API_BIND_ADDRESS"
 VLLM_API_PORT="$PORT"
 if [[ "$API_GATEWAY" == 1 ]]; then
   if [[ "$VLLM_PORT" == "$PORT" ]]; then
@@ -1494,7 +1499,7 @@ start_gateway_bg() {
     --entrypoint python3 \
     "$IMAGE" \
     /opt/dsv41-gateway/dsv41_gateway.py \
-    --host 0.0.0.0 \
+    --host "$API_BIND_ADDRESS" \
     --port "$PORT" \
     --tokenizer "$SNAPSHOT_IN_CONTAINER/tokenizer.json" \
     --vision-no-pad "$DSV41_VISION_NO_PAD" \

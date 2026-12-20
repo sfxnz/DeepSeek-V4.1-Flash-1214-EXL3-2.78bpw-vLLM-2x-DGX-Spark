@@ -276,7 +276,7 @@ class EnvForwardingTests(unittest.TestCase):
         # NUM_SPECULATIVE_TOKENS_PER_BATCH: the head turns it into SPEC_CONFIG and COMPILATION_CONFIG.
         head_only = {"WORKER_HOST", "ORCHESTRATE", "AUDIT", "WARMUP", "NUM_SPECULATIVE_TOKENS_PER_BATCH"}
         # The API gateway's container runs on the head only.
-        head_only |= {"GATEWAY_CONTAINER_NAME", "GATEWAY_MEMORY", "GATEWAY_WHEEL_URL", "GATEWAY_WHEEL_SHA256"}
+        head_only |= {"API_LOCAL_ONLY", "GATEWAY_CONTAINER_NAME", "GATEWAY_MEMORY", "GATEWAY_WHEEL_URL", "GATEWAY_WHEEL_SHA256"}
         head_only |= set(_gateway_envs())
         reach = set(_worker_config()) | set(_forward_envs())
         missing = sorted(set(_recipe()["serve"]["env"]) - reach - head_only)
@@ -939,6 +939,21 @@ class ApiGatewayTests(unittest.TestCase):
         argv = res["gateway"]
         self.assertEqual(argv[argv.index("--vision-no-pad") + 1], "0")
 
+    def test_local_api_binds_only_the_head_http_servers(self) -> None:
+        _, dry_run, image_and_args = _harness()
+        for topology in ("0", "1"):
+            with self.subTest(gateway=topology):
+                result = dry_run(API_LOCAL_ONLY="1", API_GATEWAY=topology)
+                self.assertEqual(result["returncode"], 0, result["stderr"])
+                _, engine = image_and_args(result["head"])
+                self.assertEqual(engine[engine.index("--host") + 1], "127.0.0.1")
+                self.assertNotIn("--host", image_and_args(result["worker"])[1])
+                gateway = result["gateway"]
+                if topology == "1":
+                    self.assertEqual(gateway[gateway.index("--host") + 1], "127.0.0.1")
+                else:
+                    self.assertIsNone(gateway)
+
     def test_api_gateway_0_is_the_legacy_topology(self) -> None:
         """API_GATEWAY=0: vLLM on 0.0.0.0:PORT, no gateway. =1 differs from it by the gateway's items only."""
         container_env, dry_run, image_and_args = _harness()
@@ -1074,6 +1089,9 @@ class ApiGatewayTests(unittest.TestCase):
         self.assertIn("someone-elses-vllm is using GPUs", res["stderr"])
 
     def test_validate_only_checks_the_gateway_knobs(self) -> None:
+        invalid = _run_sh(API_LOCAL_ONLY="2")
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn("API_LOCAL_ONLY must be 0 or 1", invalid.stderr)
         proc = _run_sh(API_GATEWAY="2")
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("API_GATEWAY=2 (want 1", proc.stderr)

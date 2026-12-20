@@ -114,6 +114,8 @@ The default 1214 launch uses the checkpoint's causal image layout. Each image oc
 
 ## Memory & KV Cache
 
+The [small TP2 validation run](docs/TP2_DIAGNOSTICS.md) combines the experimental switches below and checks direct and gateway cancellation. Use `API_LOCAL_ONLY=1` to bind the HTTP listener to `127.0.0.1` in either topology.
+
 `DSV41_API_INPROC=1 ./run.sh` is an experimental way to reduce duplicate Python memory on the head. It runs EngineCore and rank zero in dedicated threads in vLLM's API process. The optional gateway remains separate. The default is off. Opting in sets `DSV41_HEAD_INPROC=1` and `DSV41_STARTUP_ZYGOTE=0` when unset. Explicit conflicts stop the launch.
 
 The supported path uses the pinned vLLM image, one API server, two nodes, TP2 and DSpark. Unsupported topologies retain vLLM's process manager. Check the head log for `API in-process EngineCore engaged` and `head in-process worker engaged` with the same PID, plus `rank-zero local SHM event wakeups engaged`. A fallback fails `AUDIT=strict`. Recheck C1 and concurrent throughput for GIL contention before increasing KV allocation.
