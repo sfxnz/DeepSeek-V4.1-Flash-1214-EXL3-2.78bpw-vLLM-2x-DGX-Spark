@@ -211,6 +211,19 @@ class AuditTests(unittest.TestCase):
         disabled = "dsv41: head in-process worker DISABLED (unsupported head configuration)"
         self.assertEqual(ea.audit({"head": good + disabled}, env), ["head: " + disabled])
 
+    def test_pinned_startup_guard_requires_worker_dispatch_and_restore(self):
+        env = dict(DEFAULT_ENV, DSV41_STARTUP_TP_GUARD="1")
+        active = "dsv41: startup TP1 guard active for pinned KV profile"
+        restored = "dsv41: startup TP1 guard restored, checked "
+        worker = ENGAGED + active + "\n" + restored + "90 eager operations\n"
+        self.assertEqual(ea.audit({"head": ENGAGED, "worker": worker}, env), [])
+        for marker in (active, restored):
+            self.assertEqual(ea.audit({"head": worker, "worker": worker.replace(marker, "")}, env), [
+                f"worker: missing {marker!r} (startup_tp_guard.py)",
+            ])
+        empty = worker.replace("90 eager", "0 eager")
+        self.assertTrue(ea.audit({"head": ENGAGED, "worker": empty}, env))
+
     def test_pacing_meters_both_target_ranks(self) -> None:
         env = dict(DEFAULT_ENV, DSV41_UMA_POOL_PACING="1")
         marker = "dsv41: UMA EXL3 pool metering active"

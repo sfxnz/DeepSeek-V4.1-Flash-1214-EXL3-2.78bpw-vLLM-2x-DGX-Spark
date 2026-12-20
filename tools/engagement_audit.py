@@ -99,6 +99,7 @@ PATCHES = {
     "startup_zygote.py": {"DSV41_STARTUP_ZYGOTE": "1"},
     "head_inproc.py": {"DSV41_HEAD_INPROC": "1"},
     "uma_pool_pacing.py": {"DSV41_UMA_POOL_PACING": "1"},
+    "startup_tp_guard.py": {"DSV41_STARTUP_TP_GUARD": "1"},
     "uma_headless_exec.py": {"DSV41_HEADLESS_INPROC": "1"},
     "vision_rank0_only.py": {
         "DSV41_VISION_RANK0_ONLY": "1",
@@ -125,6 +126,7 @@ HEAD_ONLY_PATCHES = frozenset({
 })
 # Headless worker-only patches run on worker only (head runs full EngineCore + API server).
 WORKER_ONLY_PATCHES = frozenset({
+    "startup_tp_guard.py",
     "uma_headless_exec.py",
 })
 # K coverage of the p2b dataflow lever (see the module docstring).

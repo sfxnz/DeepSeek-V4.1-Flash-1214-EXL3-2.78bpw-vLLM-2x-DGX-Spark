@@ -258,6 +258,7 @@ The test fixtures also contain [Turboderp's MIT EXL3 MoE header](https://github.
 
 The base image is `vllm/vllm-openai:deepseekv41-flash-0909@sha256:d84a123255b822fc22508635218000187221794f59c0694c33b0650d1e377d58`. It reports [vLLM](https://github.com/vllm-project/vllm) `0.1.dev20904+g179dd0fa9`. The vLLM code and backports below are [Apache-2.0](LICENSES/Apache-2.0.txt). The NVIDIA CUDA EULA applies to the CUDA runtime components.
 
+- `startup_tp_guard.py` uses the [vLLM GPU worker and PyNccl interfaces](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm) at 179dd0fa9 (Apache-2.0) to keep the follower responsive to shutdown during its startup profile.
 - `head_inproc.py` implements vLLM's `MultiprocExecutor` and `WorkerProc` startup and shutdown protocol, including the `MessageQueue` and `SpinCondition` shared-memory wakeup contract.
 - `priority_graphs.py` uses the target and DSpark capture and dispatch interfaces. `dspark_alias.py` uses the shared vocabulary loader. The fused prefill adapters use the math in `fused_inv_rope_fp8_quant.py`.
 - `dspark_route_audit.py` relies on vLLM's draft query layout. `vision_rank0_only.py` uses its DeepSeek-V4.1 vision modules and `AutoWeightsLoader`.

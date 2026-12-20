@@ -2208,6 +2208,13 @@ def _p_priority_graphs():
 _on_import("vllm.v1.worker.gpu.model_runner", "priority_graphs", _p_priority_graphs, required=True)
 
 
+if os.environ.get("DSV41_STARTUP_TP_GUARD") == "1":
+    _on_import(
+        "vllm.v1.worker.gpu.model_runner", "startup_tp_guard",
+        lambda: __import__("startup_tp_guard").install(),
+    )
+
+
 # Startup timing probes for the EngineCore post-init window (EngineCore.__init__
 # tail after _initialize_kv_caches). Print only slow phases (>= 50 ms) so the boot
 # log shows where a multi-second gap sits without turning on a profiler.

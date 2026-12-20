@@ -39,6 +39,9 @@ vllm/vllm-openai:deepseekv41-flash-0909@sha256:d84a123255b822fc22508635218000187
 The following docker/patch adapters and their test fixtures reference the
 pinned image's implementation and interfaces.
 
+- startup_tp_guard.py uses vLLM's WorkerProc shutdown protocol, CUDA
+  communicator routing, and PyNcclCommunicator.destroy during the
+  pinned-cache GPUModelRunner.profile_run on the follower.
 - head_inproc.py implements the MultiprocExecutor / WorkerProc READY and
   EOF protocol in vllm/v1/executor/multiproc_executor.py. Its local wakeup
   adapter follows the MessageQueue and SpinCondition shared-memory protocol
