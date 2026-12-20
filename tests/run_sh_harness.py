@@ -184,6 +184,13 @@ port = os.environ.get("STUB_CURL_FAIL_PORT")
 if os.environ.get("STUB_CURL_FAIL") == "1" or (port and f"127.0.0.1:{port}/" in url):
     sys.exit(7)
 if url.endswith("/load"):
+    if "--header" in args:
+        assert args[args.index("--header") + 1] == "@-"
+        header = sys.stdin.read()
+        assert header.startswith("X-DSV41-Drain: ")
+        nonce = header.split()[1]
+        print(f"dsv41-drained:{nonce}:200", end="")
+        sys.exit(0)
     print('{"server_load":0}')
     sys.exit(0)
 if url.endswith("/metrics"):

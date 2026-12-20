@@ -1207,6 +1207,27 @@ class StopTests(unittest.TestCase):
                 "curl": r"""
 [ -s "$ADMISSION" ] || exit 22
 case "$*" in
+  *'--header @-'*127.0.0.1:12345/load)
+    echo fence >>"$EVENTS"
+    IFS= read -r header
+    nonce=${header#X-DSV41-Drain: }
+    [ "$header" != "$nonce" ]
+    [ "${#nonce}" = 32 ]
+    printf 'draining\nbarrier:%s\n' "$nonce" | cmp -s - "$ADMISSION"
+    # An active ASGI writer or another shutdown must remain excluded.
+    if flock -sn "$ADMISSION" true; then exit 22; fi
+    case "$*" in *"$nonce"*) exit 22 ;; esac
+    case "${FENCE:-ok}" in
+      pending) exit 28 ;;
+      wrong) printf 'dsv41-drained:stale:200'; exit 0 ;;
+      unsupported) printf '{"server_load":0}:200'; exit 0 ;;
+      partial) printf 'dsv41-drained:%s:200' "$nonce"; exit 18 ;;
+      redirect) printf 'dsv41-drained:%s:302' "$nonce"; exit 0 ;;
+      extra) printf 'dsv41-drained:%s\n:200' "$nonce"; exit 0 ;;
+    esac
+    echo synchronized >>"$EVENTS"
+    printf 'dsv41-drained:%s:200' "$nonce"
+    exit 0 ;;
   *127.0.0.1:12345/load)
     echo load >>"$EVENTS"
     case "${DRAIN:-idle}" in
@@ -1336,11 +1357,25 @@ esac
     def test_gateway_drains_before_concurrent_ranks(self) -> None:
         proc, events = self.stop(BARRIER="1")
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertLess(events.index("metrics"), events.index("fence"))
+        self.assertLess(events.index("fence"), events.index("synchronized"))
         for rank in ("head", "worker"):
             stop = events.index(f"{rank} stop --signal SIGTERM --time -1 model")
             self.assertLess(events.index("head rm gw"), stop)
+            self.assertLess(events.index("synchronized"), stop)
             self.assertLess(stop, events.index(f"{rank} rm model"))
         self.assertFalse(any("other" in line or "old" in line for line in events))
+
+    def test_idle_gauges_do_not_prove_worker_completion(self) -> None:
+        for mode in ("pending", "wrong", "unsupported", "partial", "redirect", "extra"):
+            with self.subTest(mode=mode):
+                proc, events = self.stop(FENCE=mode)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("Worker synchronization unconfirmed", proc.stderr)
+                self.assertEqual(events.count("fence"), 1)
+                self.assertLess(events.index("metrics"), events.index("fence"))
+                self.assertNotIn("ssh", events)
+                self.assertFalse(any(x.endswith(" model") and " stop " in x for x in events))
 
     def test_no_remove_after_stop_failure(self) -> None:
         for failed in ("head-gw", "head-model", "worker-model"):
