@@ -1865,6 +1865,18 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertIn('"draft_sample_method":"greedy"', run)
         self.assertNotIn('"draft_sample_method":"probabilistic"', run)
 
+    def test_dspark_refuses_greedy_proposals_verified_as_softmax(self) -> None:
+        for value in ("1", "01"):
+            proc = _run_sh(DSV41_DSPARK_SOFTMAX_VERIFY=value)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("DSV41_DSPARK_SOFTMAX_VERIFY", proc.stderr)
+            self.assertIn("biases sampled output", proc.stderr)
+        self.assertNotIn("DSV41_DSPARK_SOFTMAX_VERIFY", _forward_envs())
+        for value in ("", "0"):
+            proc = _run_sh(DSV41_DSPARK_SOFTMAX_VERIFY=value)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn('"draft_sample_method":"greedy"', proc.stdout)
+
     def test_default_language_model_only_is_off(self) -> None:
         self.assertEqual(_recipe()["serve"]["env"]["LANGUAGE_MODEL_ONLY"], "0")
         run = _read("run.sh")
