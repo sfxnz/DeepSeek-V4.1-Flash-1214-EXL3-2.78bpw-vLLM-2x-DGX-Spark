@@ -35,6 +35,7 @@ REQUIRED = {
     "indexer_ragged_decode",
     "image_16bit_gray",
     "priority_graphs",
+    "rope_runtime",
     "head_inproc",
     "dspark_alias",
     "compression_ring",
