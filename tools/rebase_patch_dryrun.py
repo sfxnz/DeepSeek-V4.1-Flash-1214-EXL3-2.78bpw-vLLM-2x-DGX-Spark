@@ -72,6 +72,8 @@ RUNTIME_STEPS = [
      [f"vllm/{V41}/attention.py"], "src"),
     ("indexer_packed_gather", "indexer_workspace", "patch_gather_source",
      [f"vllm/{V41}/attention.py"], "src"),
+    ("indexer_logits_lifetime", "indexer_workspace", "patch_logits_source",
+     ["vllm/model_executor/layers/sparse_attn_indexer.py"], "src"),
     ("engram_stage_census", "engram_stage_census", "apply", ["vllm"], "apply"),
     ("engram_stage_fast", "engram_stage_fast", "apply", [f"vllm/{V41}"], "apply"),
     ("engram_prefetch_v3", "engram_prefetch_v3", "apply",

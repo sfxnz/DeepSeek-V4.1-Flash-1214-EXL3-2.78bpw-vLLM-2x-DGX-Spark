@@ -83,7 +83,10 @@ pinned image's implementation and interfaces.
 - indexer_workspace.py adjusts the DeepseekV4Indexer prefill workspace in
   vLLM 179dd0fa9, copyright contributors to the vLLM project (Apache-2.0).
   https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/models/deepseek_v4_1/attention.py
-  The metadata builder and sparse indexer operator come from the same pin.
+  The same patch releases each prefill logits tensor after the top-k merge.
+  The loop in tests/fixtures/sparse_attn_indexer_prefill_e23.pin.txt comes
+  from the sparse indexer by vLLM contributors, 179dd0fa9 (Apache-2.0).
+  https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/model_executor/layers/sparse_attn_indexer.py
 - asymmetric_embedding.py uses the vLLM 179dd0fa9 vocabulary embedding,
   DSpark model sharing and V2 runner interfaces. tests/check_asymmetric_native.py
   reads the constructor, loader and lookup from a supplied vLLM source tree.

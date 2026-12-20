@@ -845,7 +845,8 @@ _patch(
 )
 
 
-# The metadata builder packs a budget of already compressed K rows.
+# Run after the SM120 and ragged-decode rewrites, before either module
+# imports. The required hook checks the K budget and the logits lifetime.
 def _p_indexer_packed_gather():
     from indexer_workspace import install_gather
 

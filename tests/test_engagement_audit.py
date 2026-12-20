@@ -41,7 +41,7 @@ ENGAGED = """\
 (Worker_TP0 pid=618) INFO 09-22 12:03:56 [breakable_cudagraph.py:290] Breakable CUDA graph enabled
 (Worker_TP0 pid=618) dsv41: engram gather v2 self-check bit-exact (r=120)
 [dsv41-prefill-empty-cache] skipped #1 (longest seq 9000, MemAvailable 3.1 GiB)
-dsv41: packed indexer gather armed (already applied)
+dsv41: packed indexer gather armed, prefill logits release armed (gather rewritten, logits rewritten)
 dsv41: chat encoder 1214 parity engaged (encoding rewritten, tokenizer rewritten)
 """
 
@@ -156,8 +156,9 @@ class AuditTests(unittest.TestCase):
 
     def test_packed_gather_requires_both_ranks(self):
         missing = ENGAGED.replace("dsv41: packed indexer gather armed", "")
+        stale = ENGAGED.replace(", prefill logits release armed", "")
         for rank in ("head", "worker"):
-            for text in (missing, ENGAGED + "dsv41: packed indexer gather FAILED (ValueError)\n"):
+            for text in (missing, stale, ENGAGED + "dsv41: packed indexer gather FAILED (ValueError)\n"):
                 logs = {"head": ENGAGED, "worker": ENGAGED, rank: text}
                 problems = ea.audit(logs, DEFAULT_ENV)
                 self.assertEqual(len(problems), 1, problems)

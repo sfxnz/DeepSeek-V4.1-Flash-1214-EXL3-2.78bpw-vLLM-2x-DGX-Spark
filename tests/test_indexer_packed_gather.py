@@ -11,7 +11,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "docker/patch"))
@@ -19,6 +19,7 @@ import indexer_workspace as workspace  # noqa: E402
 import sm120_page  # noqa: E402
 
 ATTN = (HERE / "fixtures/dsv41_attention_e13.pin.py").read_text()
+PREFILL = (HERE / "fixtures/sparse_attn_indexer_prefill_e23.pin.txt").read_text()
 INDEX = (HERE / "fixtures/mla_indexer_e15.pin.py").read_text()
 
 
@@ -96,11 +97,13 @@ class PackedIndexerGather(unittest.TestCase):
     def test_one_step_arrival_skew_can_exceed_the_old_size_in_a_12k_wave(self):
         # Ratio 2 stores one key for each pair of prompt tokens. A single
         # packed chunk can cover multiple documents at different offsets.
-        for rows, leading, others, expected in ((248, 8432, 8184, 32860), (130, 12284, 12036, 48268)):
-            widths, _, old, new = plan(65536, 2, [rows] * 8, [leading] + [others] * 7)
-            self.assertEqual(widths, [expected])
-            self.assertGreater(expected, old)
-            self.assertLessEqual(expected, new)
+        for count, first, crest in ((1, 32860, 48268), (2, 32984, 48392)):
+            for rows, leading, expected in ((248, 8432, first), (130, 12284, crest)):
+                ends = [leading] * count + [leading - 248] * (8 - count)
+                widths, _, old, new = plan(65536, 2, [rows] * 8, ends)
+                self.assertEqual(widths, [expected])
+                self.assertGreater(expected, old)
+                self.assertLessEqual(expected, new)
 
     def test_500k_with_two_or_more_small_prefills(self):
         widths, _, old, new = plan(500000, 2, [64] * 4, [499488] * 4)
@@ -134,6 +137,8 @@ class PackedIndexerGather(unittest.TestCase):
             version.write_text(f"__version__ = version = {workspace.GATHER_VERSION!r}\n")
             with self.assertRaises(RuntimeError):
                 workspace.install_gather(root, rewrite, {workspace.GATHER_MODULE: object()})
+            with self.assertRaisesRegex(RuntimeError, "before logits"):
+                workspace.install_gather(root, rewrite, {workspace.LOGITS_MODULE: object()})
             indexer = root / "v1/attention/backends/mla/indexer.py"
             indexer.parent.mkdir(parents=True)
             indexer.write_text(INDEX.replace(workspace.NEW, workspace.OLD))
@@ -143,9 +148,31 @@ class PackedIndexerGather(unittest.TestCase):
             self.assertIn(workspace.LOG_DISARMED, log.getvalue())
             rewrite.assert_not_called()
             indexer.write_text(INDEX)
-            self.assertEqual(workspace.install_gather(root, rewrite, {}), "changed")
-            self.assertIn(workspace.LOG_ENGAGED, log.getvalue())
-            rewrite.assert_called_once_with(root / workspace.GATHER_PATH, workspace.patch_gather_source)
+            attn, sparse = root / workspace.GATHER_PATH, root / workspace.LOGITS_PATH
+            for path in (attn, sparse):
+                path.parent.mkdir(parents=True)
+            attn.write_text(ATTN)
+            sparse.write_text(PREFILL.replace("clean_logits=False", "clean_logits=True"))
+            with self.assertRaisesRegex(ValueError, "prefill differs"):
+                workspace.install_gather(root, rewrite, {})
+            rewrite.assert_not_called()
+            sparse.write_text(PREFILL)
+            with self.assertRaisesRegex(ValueError, "did not persist"):
+                workspace.install_gather(root, rewrite, {})
+            self.assertNotIn(workspace.LOG_ENGAGED, log.getvalue())
+
+            def apply(path, transform):
+                path.write_text(transform(path.read_text()))
+                return "applied"
+
+            rewrite.reset_mock()
+            rewrite.side_effect = apply
+            for _ in range(2):
+                self.assertEqual(workspace.install_gather(root, rewrite, {}), "gather applied, logits applied")
+            self.assertEqual(rewrite.call_args_list, [
+                call(attn, workspace.patch_gather_source), call(sparse, workspace.patch_logits_source)
+            ] * 2)
+            self.assertEqual(log.getvalue().count(workspace.LOG_ENGAGED), 2)
 
 
 if __name__ == "__main__":
