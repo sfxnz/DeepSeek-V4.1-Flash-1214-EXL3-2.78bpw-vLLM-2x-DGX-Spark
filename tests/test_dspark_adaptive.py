@@ -110,6 +110,21 @@ class SettingsTests(unittest.TestCase):
         env = {"DSV41_DSPARK_CONF_GATE": "1", "DSV41_DSPARK_TAIL_NGRAM": "1"}
         self.assertEqual(da.conflicts(env), ["DSV41_DSPARK_CONF_GATE", "DSV41_DSPARK_TAIL_NGRAM"])
 
+    def test_anchor_only_requires_an_opted_in_single_draft_tier_above_eight(self) -> None:
+        # Include single-draft tiers at C1/C4/C8 and a wider tier above C8.
+        spec = SimpleNamespace(_dsv41_pbd_lookup=[0] + [1] * 8 + [2, 1, 1], _dsv41_pbd_filter_only=False)
+        for raw in ("", "0", "0.0"):
+            self.assertEqual(da.anchor_only_policy({da.ENV_ANCHOR_ONLY_TAU: raw}, spec), (0.0, frozenset()))
+        self.assertEqual(da.anchor_only_policy({}, spec), (0.0, frozenset()))
+        env = {da.ENV_ANCHOR_ONLY_TAU: "0.35"}
+        self.assertEqual(da.anchor_only_policy(env, spec), (0.35, frozenset({10, 11})))
+        spec._dsv41_pbd_filter_only = True
+        for other in (spec, SimpleNamespace(), SimpleNamespace(_dsv41_pbd_lookup=spec._dsv41_pbd_lookup)):
+            self.assertEqual(da.anchor_only_policy(env, other), (0.35, frozenset()))
+        for raw in ("-0.01", "1.01", "nan", "inf", "0.1,0.2", "bad"):
+            with self.assertRaisesRegex(ValueError, da.ENV_ANCHOR_ONLY_TAU):
+                da.anchor_only_policy({da.ENV_ANCHOR_ONLY_TAU: raw}, spec)
+
 
 class InstallGatingTests(unittest.TestCase):
     def test_off_imports_nothing(self) -> None:
@@ -285,6 +300,16 @@ class ReferenceRejectionTests(unittest.TestCase):
                 got, _, _ = self.trial(rng, greedy, seed=t, draft_shift=1)
                 read += self.VOCAB - 1 in got
         self.assertGreater(read, 0)
+
+    def test_rejecting_draft_one_emits_one_token_from_the_anchor(self) -> None:
+        for seed in range(100):
+            anchor = toy_row((seed, 0), self.VOCAB)
+            for greedy in (True, False):
+                expected = reference_rejection([anchor], [], greedy, seed)
+                actual = reference_rejection([anchor, self.GARBAGE], [-1], greedy, seed)
+                self.assertEqual(actual, expected)
+                self.assertEqual(len(actual), 1)
+                self.assertNotIn(self.VOCAB - 1, actual)
 
 
 # ---------------------------------------------------------------------------
@@ -600,7 +625,7 @@ class ArmWiringTests(unittest.TestCase):
         self.addCleanup(setattr, da, "_STATE", None)
         self.env = {"DSV41_DSPARK_ADAPTIVE": "1", "DSV41_DSPARK_TAU": "0.5"}
 
-    def boot(self, **runner_kwargs):
+    def boot(self, *, tier_lookup=None, **runner_kwargs):
         sp = self.mods["vllm.v1.worker.gpu.spec_decode.dspark.speculator"]
         fmr = self.mods["vllm.model_executor.layers.fused_moe.router.fused_moe_router"]
         self.assertTrue(da.install(self.env).startswith("hooks bind"))
@@ -608,6 +633,11 @@ class ArmWiringTests(unittest.TestCase):
         spec = sp.DSparkSpeculator(K)  # binds the runner hooks
         routers = [fmr.FusedMoERouter() for _ in range(3)]
         runner = fake_runner(self.mods, spec, routers, **runner_kwargs)
+        if tier_lookup is not None:
+            spec._dsv41_pbd_lookup = tier_lookup
+            spec._dsv41_pbd_filter_only = False
+            runner.max_num_reqs = len(tier_lookup) - 1
+            spec.draft_token_confidence_probs = self.torch.full((runner.max_num_reqs, K), 0.99)
         out = StringIO()
         with redirect_stdout(out):
             runner.initialize_kv_cache("kv-config")
@@ -651,6 +681,52 @@ class ArmWiringTests(unittest.TestCase):
         draft_router = fmr.FusedMoERouter()  # e.g. the drafter's MoE: never bound
         self.calls["routing"] = ("w", "ids")
         self.assertEqual(draft_router.select_experts("h", "logits"), ("w", "ids"))
+
+    def test_single_draft_skip_shares_one_snapshot_across_routing_and_rejection(self) -> None:
+        torch = self.torch
+        self.env[da.ENV_ANCHOR_ONLY_TAU] = "0.35"
+        lookup = [0, 5, 5, 3, 3] + [2] * 4 + [1] * 8
+        runner, spec, routers, log = self.boot(tier_lookup=lookup)
+        self.assertIn("anchor_only_tau=0.35 eligible_batches=8", log)
+        # k_max has been restored by per-batch draft. Ignore the unused columns.
+        conf = spec.draft_token_confidence_probs
+        conf[:, 0] = torch.tensor([0.0, 0.35, float("nan"), 0.95] * 4)
+        spec.propose(synthetic_batch(torch, [(i, 2, 2) for i in reversed(range(16))]))
+        self.assertEqual(da._STATE.verify_len.tolist(), [1, 0] * 8)
+
+        # A different batch may consume these drafts. CUDA graph padding must
+        # never make a smaller batch eligible for the zero-width policy.
+        for n in (1, 4, 8):
+            self.calls["batch"] = synthetic_batch(torch, [(i, 2, 2) for i in range(n)], pad=32 - n * 2)
+            runner.prepare_inputs("so", "brs", "desc")
+            self.assertFalse(da._STATE.masked.any())
+        batch = synthetic_batch(torch, [(i, 2, 2) for i in range(16)])
+        self.calls["batch"] = batch
+        runner.prepare_inputs("so", "brs", "desc")
+        skipped = torch.arange(3, 32, 4)
+        self.assertTrue(torch.equal(da._STATE.masked.nonzero().flatten(), skipped))
+        ids = torch.arange(32 * 6, dtype=torch.int32).view(32, 6)
+        weights = torch.ones(32, 6)
+        self.calls["routing"] = (weights, ids)
+        got_weights, got_ids = routers[0].select_experts("h", "logits")
+        self.assertTrue(torch.equal(got_ids[skipped], ids[skipped - 1]))
+        self.assertTrue(torch.equal(got_ids[~da._STATE.masked[:32]], ids[~da._STATE.masked[:32]]))
+        self.assertTrue(torch.equal(got_weights.sum(1).eq(0).nonzero().flatten(), skipped))
+        # A fresh proposal cannot change the decision for the current step.
+        conf.fill_(1)
+        spec.propose(batch)
+        self.assertEqual(da._STATE.verify_len.tolist(), [1] * 16)
+        rs = self.mods["vllm.v1.worker.gpu.spec_decode.rejection_sampler"]
+        draft = torch.zeros(32, dtype=torch.int32)
+        rs.rejection_sample("lg", None, draft, "cu", "pos", "idx", batch.expanded_idx_mapping,
+                            batch.expanded_local_pos, "t", "s", K)
+        self.assertEqual(self.calls["draft_sampled"].tolist(), [0, 0, 0, -1] * 8)
+        self.assertFalse(draft.any())
+        # Low confidence at wider tiers keeps the default minimum width of 1.
+        conf.zero_()
+        for n in (1, 4, 8):
+            spec.propose(synthetic_batch(torch, [(i, 2, 2) for i in range(n)]))
+            self.assertEqual(da._STATE.verify_len[:n].tolist(), [1] * n)
 
     def test_arms_with_a_tau_per_batch_size(self) -> None:
         self.env["DSV41_DSPARK_TAU"] = "0.15,0.15,0.3,0.3"
@@ -868,7 +944,8 @@ E2E_SCRIPT = textwrap.dedent(
     seen = Counter()
     for trial in range(int(sys.argv[3])):
         reqs = make_requests(rng)
-        widths = [int(rng.integers(1, K + 1)) for _ in range(2)]
+        # Trial 0 exercises a rejected first draft alongside a full-width peer.
+        widths = [0, K] if trial == 0 else [int(rng.integers(1, K + 1)) for _ in range(2)]
         av = AdaptiveVerify(0.15, K, K, MAX_REQS, MAX_TOKENS, "cpu")
         for r, m in zip(reqs, widths):
             av.verify_len[r["state"]] = m

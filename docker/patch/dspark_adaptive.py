@@ -13,6 +13,12 @@ request verifies only its confident prefix:
       holds for larger batches), e.g. 0.15,0.15,0.3,0.3: a larger batch pays
       more per verified row, so it can cut harder.
 
+  DSV41_DSPARK_ANCHOR_ONLY_TAU optionally allows m = 0 on a single-draft
+  tier above eight requests. Below this threshold, draft 1 reuses the
+  anchor's expert IDs with zero weight. The target still evaluates the
+  anchor and emits one token. Both proposal and verification
+  must use an eligible batch size. Zero (default) preserves the usual floor.
+
 Shapes never change: every request still runs k + 1 verify rows, so the
 captured CUDA graphs, the capture sizes and every kernel row contract stay as
 they are. Rows past m (local position j > m; j = 0 is the anchor, j = i is
@@ -72,6 +78,7 @@ ENV_FLAG = "DSV41_DSPARK_ADAPTIVE"
 ENV_TAU = "DSV41_DSPARK_TAU"
 ENV_TAU_MATRIX = "DSV41_DSPARK_TAU_MATRIX"
 ENV_VERIFY_MAX = "DSV41_DSPARK_VERIFY_MAX"
+ENV_ANCHOR_ONLY_TAU = "DSV41_DSPARK_ANCHOR_ONLY_TAU"
 DEFAULT_TAU = 0.15  # TensorFold C5 default (cut where the confidence product < 0.15)
 # Levers that change the drafts or their confidences behind this one's back.
 CONFLICTS = ("DSV41_DSPARK_CONF_GATE", "DSV41_DSPARK_TAIL_NGRAM")
@@ -146,6 +153,23 @@ def conflicts(env) -> list[str]:
     return [name for name in CONFLICTS if (env.get(name, "0") or "0").strip() not in ("", "0")]
 
 
+def anchor_only_policy(env, spec) -> tuple[float, frozenset[int]]:
+    """Resolve eligible real batch sizes from the active per-batch draft schedule."""
+    raw = (env.get(ENV_ANCHOR_ONLY_TAU, "") or "").strip()
+    try:
+        tau = float(raw or "0")
+    except ValueError:
+        tau = math.nan
+    if not 0.0 <= tau <= 1.0:
+        raise ValueError(f"{ENV_ANCHOR_ONLY_TAU}={raw!r}: want a float in [0, 1]")
+    # Per-batch draft restores num_speculative_steps to k_max after propose.
+    # A filter-only lookup changes graph selection but keeps stock drafting.
+    lookup = getattr(spec, "_dsv41_pbd_lookup", None)
+    if not tau or lookup is None or getattr(spec, "_dsv41_pbd_filter_only", True):
+        return tau, frozenset()
+    return tau, frozenset(b for b, width in enumerate(lookup) if b > 8 and width == 1)
+
+
 def verify_width(confidence, tau, cap: int):
     """[R, k] per-draft acceptance probabilities -> [R] int32 verify width in [1, cap].
 
@@ -166,12 +190,17 @@ def verify_width(confidence, tau, cap: int):
 class AdaptiveVerify:
     """Per-rank state. Buffers are persistent, so captured graphs read the current step's values."""
 
-    def __init__(self, tau, cap: int, k: int, max_num_reqs: int, max_num_tokens: int, device, tau_matrix=None):
+    def __init__(
+        self, tau, cap: int, k: int, max_num_reqs: int, max_num_tokens: int, device,
+        tau_matrix=None, *, anchor_only_tau: float = 0.0, anchor_only_batches: frozenset[int] = frozenset(),
+    ):
         import torch
 
         # tau: one float, or one per batch size (the last holds for larger batches).
         self.taus = (float(tau),) if isinstance(tau, (int, float)) else tuple(float(t) for t in tau)
         self.cap, self.k = cap, k
+        self.anchor_only_tau = anchor_only_tau
+        self.anchor_only_batches = anchor_only_batches if anchor_only_tau else frozenset()
         self.tau_matrix_spec = tau_matrix
         self.tau_table = None
         if tau_matrix:
@@ -217,7 +246,12 @@ class AdaptiveVerify:
         self.src[:n].copy_(self.iota[:n])
         if not input_batch.num_draft_tokens:
             return
-        self.step_len.copy_(self.verify_len)
+        if self.anchor_only_batches and input_batch.idx_mapping.shape[0] not in self.anchor_only_batches:
+            # A shrinking batch may verify drafts made at the previous tier.
+            # Restore its normal floor in the shared router/sampler snapshot.
+            torch.clamp_min(self.verify_len, 1, out=self.step_len)
+        else:
+            self.step_len.copy_(self.verify_len)
         rows = input_batch.logits_indices
         local = input_batch.expanded_local_pos
         # When SAM extends a request past k_base (local > self.k) and all k_base
@@ -280,6 +314,13 @@ class AdaptiveVerify:
         The TAU is this batch's: the scheduler sizes the next step from this step's batch too.
         """
         num_reqs = idx_mapping.shape[0]
+        if num_reqs in self.anchor_only_batches:
+            # Only column 0 is a proposal here. Ignore all padded columns,
+            # including when the regular tau or a tau-matrix entry is zero.
+            # -1 is introduced later by mask_drafts, never in input_ids.
+            verify_first = confidence[:num_reqs, 0] >= self.anchor_only_tau
+            self.verify_len[idx_mapping] = verify_first.to(self.verify_len.dtype)
+            return
         tau = self.tau_for(num_reqs)
         self.verify_len[idx_mapping] = verify_width(confidence[:num_reqs], tau, self.cap)
 
@@ -338,11 +379,13 @@ def arm(runner, env) -> str:
         k = int(runner.num_speculative_steps)
         taus, cap = settings(env, k)
         tau_matrix = parse_tau_matrix(env, k)
+        anchor_tau, anchor_batches = anchor_only_policy(env, runner.speculator)
         routers = _target_routers(runner.model)
         if not routers:
             raise RuntimeError("the target model has no MoE router")
         state = AdaptiveVerify(
-            taus, cap, k, runner.max_num_reqs, runner.max_num_tokens, runner.device, tau_matrix=tau_matrix
+            taus, cap, k, runner.max_num_reqs, runner.max_num_tokens, runner.device, tau_matrix=tau_matrix,
+            anchor_only_tau=anchor_tau, anchor_only_batches=anchor_batches,
         )
     except Exception as exc:  # noqa: BLE001 - a refusal leaves the stock serve
         print(f"dsv41: dspark adaptive verify DISABLED -> stock verify: {exc!r}", flush=True)
@@ -360,13 +403,21 @@ def arm(runner, env) -> str:
             state._fused_remap_for_fn = _mpf.should_fuse_remap_for
     except Exception:  # noqa: BLE001 - router remap stays cleanly if moe_prep_fused is absent
         pass
-    mode = "A/A, nothing masked" if not any(taus) and not tau_matrix and cap == k else "masking"
+    mode = "A/A, nothing masked" if not any(taus) and not tau_matrix and cap == k and not anchor_batches else "masking"
     mat_desc = f" tau_matrix={env.get(ENV_TAU_MATRIX, '').strip()}" if tau_matrix else ""
+    if anchor_tau:
+        mat_desc += f" anchor_only_tau={anchor_tau:g} eligible_batches={len(anchor_batches)}"
     print(
         f"dsv41: dspark adaptive verify armed (tau={','.join(f'{t:g}' for t in taus)}{mat_desc} verify_max={cap} k={k}, {mode}; "
         f"masked rows reuse their anchor's experts in {len(routers)} MoE layers)",
         flush=True,
     )
+    if env.get("DSV41_ROUTE_TRAFFIC", "0") not in ("", "0"):
+        try:
+            import route_traffic
+            route_traffic.install(runner, state, env)
+        except Exception as exc:
+            print(f"dsv41: target traffic audit disabled ({exc})", flush=True)
     return "armed"
 
 

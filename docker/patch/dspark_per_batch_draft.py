@@ -18,17 +18,23 @@ tokens per request:
   2. Runs prepare_dflash_inputs, attention metadata, and FULL graph dispatch at
      uniform_token_count = k_c for each batch size s.
   3. Runs _sample_sequential / _sample_sequential_topk for n_spec = k_c steps
-     using precomputed anchor indices for k_c, and zeroes trailing confidence
-     columns k_c..k_max-1 so dspark_adaptive.py stays exact.
+     using precomputed anchor indices for k_c. Clear unused token and confidence
+     columns and trim synchronous scheduler proposals to the active tier.
   4. Keeps k_max during dummy_run memory profiling so VRAM headroom stays conservative.
+
+DSV41_DSPARK_TIER_FAST=1 lets greedy tiers use the installed per-shard
+top-k and Markov fast path. A missing or disarmed hook, a reduced draft
+vocabulary or probabilistic drafting keeps this module's width-aware sampler.
 """
 
 from __future__ import annotations
 
+import functools
 import os
 from itertools import groupby
 
 ENV_FLAG = "DSV41_DSPARK_PER_BATCH_DRAFT"
+ENV_TIER_FAST = "DSV41_DSPARK_TIER_FAST"
 LOG_ENGAGED = "dsv41: dspark per-batch draft armed"
 LOG_DISARMED = "dsv41: dspark per-batch draft DISABLED ->"
 
@@ -87,10 +93,43 @@ def draft_lookup_plan(
             )
             if all(int(k) >= 1 for k in cand[1:]) and len(set(int(k) for k in cand[1:])) > 1:
                 return [int(k) for k in cand], False
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"{LOG_DISARMED} uniform draft after schedule lookup failed ({type(exc).__name__})", flush=True)
     k_uniform = int(num_query_per_req if num_query_per_req is not None else k_max)
     return [0] + [k_uniform] * int(max_num_reqs), True
+
+
+def _install_sync_tier_guard() -> None:
+    """Keep the V2 runner's fixed-width buffers private to the worker.
+
+    In sync mode DraftTokensHandler returns every column as either an ID
+    (structured batches) or a placeholder. The scheduler uses the whole
+    list as the next verify width. Trim using the proposing batch, before
+    requests can finish or be reordered. Only full tiers support wide tails.
+    """
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    take = GPUModelRunner.take_draft_token_ids
+    if getattr(take, "_dsv41_sync_tiers", False):
+        return
+
+    @functools.wraps(take)
+    def take_draft_token_ids(self):
+        result = take(self)
+        if result is None or self.scheduler_config.async_scheduling:
+            return result
+        spec = self.speculator
+        lookup = getattr(spec, "_dsv41_pbd_lookup", None)
+        count = len(result.req_ids)
+        if lookup is not None and not spec._dsv41_pbd_filter_only and 0 < count < len(lookup):
+            width = lookup[count]
+            if width < spec._dsv41_pbd_max_k:
+                for tokens in result.draft_token_ids:
+                    del tokens[width:]
+        return result
+
+    take_draft_token_ids._dsv41_sync_tiers = True
+    GPUModelRunner.take_draft_token_ids = take_draft_token_ids
 
 
 def install(env=None) -> str:
@@ -111,6 +150,8 @@ def install(env=None) -> str:
     stock_init_cg = DSparkSpeculator.init_cudagraph_manager
     stock_propose = DSparkSpeculator.propose
     stock_generate_draft = DSparkSpeculator._generate_draft
+    tier_fast = env.get(ENV_TIER_FAST, "0") == "1"
+    logged_widths: set[int] = set()
 
     def __init__(self, *args, **kwargs):
         stock_init(self, *args, **kwargs)
@@ -133,6 +174,9 @@ def install(env=None) -> str:
         if not filter_only:
             import torch
 
+            scheduler = getattr(getattr(self, "vllm_config", None), "scheduler_config", None)
+            if scheduler is not None and not scheduler.async_scheduling:
+                _install_sync_tier_guard()
             for k in sorted(set(lookup[1:])):
                 self._dsv41_pbd_anchors[k] = (
                     torch.arange(self.max_num_reqs, dtype=torch.int64, device=self.device) * k
@@ -201,6 +245,16 @@ def install(env=None) -> str:
     def _sample_with_k(self, num_reqs: int, head_hidden, n_spec: int) -> None:
         import torch
 
+        # Bypass the uniform _sample_sequential wrapper. Its fallback uses the
+        # configured k_max, which can exceed the rows of a captured descriptor.
+        if tier_fast and self.draft_logits is None and n_spec in self._dsv41_pbd_anchors:
+            try_sample = getattr(self, "_dsv41_try_sample_local_topk", None)
+            if try_sample is not None and try_sample(num_reqs, head_hidden, n_spec):
+                if n_spec not in logged_widths:
+                    logged_widths.add(n_spec)
+                    print(f"dsv41: dspark tier fast engaged (k={n_spec}, batch={num_reqs})", flush=True)
+                return
+
         num_sample = num_reqs * n_spec
         sample_hidden = head_hidden[self.sample_indices[:num_sample]]
         base_logits = self.model.compute_draft_logits(sample_hidden)
@@ -246,8 +300,6 @@ def install(env=None) -> str:
                 torch.stack(confidence_markov_embeds, dim=1).flatten(0, 1),
             )
             self.draft_token_confidence_probs[:num_reqs, :n_spec] = confidence.view(num_reqs, n_spec)
-            if n_spec < self._dsv41_pbd_max_k:
-                self.draft_token_confidence_probs[:num_reqs, n_spec:].zero_()
 
     def _generate_draft(
         self,
@@ -278,6 +330,12 @@ def install(env=None) -> str:
             cudagraph_runtime_mode,
         )
         _sample_with_k(self, num_reqs, head_hidden, n_spec)
+        # V2 copies full rows to request state, including mixed structured
+        # batches. Never expose a previous request's tokens or confidence.
+        if n_spec < self._dsv41_pbd_max_k:
+            self.draft_tokens[:num_reqs, n_spec:].zero_()
+            if self.enable_adaptive_verification:
+                self.draft_token_confidence_probs[:num_reqs, n_spec:].zero_()
 
     def propose(self, input_batch, *args, **kwargs):
         lookup = getattr(self, "_dsv41_pbd_lookup", None)

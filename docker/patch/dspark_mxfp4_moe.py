@@ -211,6 +211,12 @@ def install(env=None) -> str:
     verify_first = (env.get(ENV_VERIFY, "1") or "1") != "0"
     stock_apply = FusedMoEKernelModularImpl.apply
 
+    route_observer = None
+    if env.get("DSV41_DSPARK_ROUTE_AUDIT") == "1":
+        import dspark_route_audit
+
+        route_observer = dspark_route_audit.install(env)
+
     def apply(
         self,
         hidden_states,
@@ -253,6 +259,8 @@ def install(env=None) -> str:
             ):
                 _SKIP_LOGGED = True
                 print(f"dsv41: dspark mxfp4 moe bypass ({reason})", flush=True)
+            if route_observer is not None:
+                route_observer(w1, topk_ids, topk_weights, fast=False)
             return stock_apply(
                 self,
                 hidden_states=hidden_states,
@@ -322,6 +330,8 @@ def install(env=None) -> str:
                     f"{LOG_DISARMED} self-check failed (M={x.shape[0]} finite={finite} cos={cos:.5f})",
                     flush=True,
                 )
+                if route_observer is not None:
+                    route_observer(w1, tids, tw, fast=False)
                 return ref
             _VERIFIED = True
             print(
@@ -329,6 +339,8 @@ def install(env=None) -> str:
                 flush=True,
             )
 
+        if route_observer is not None:
+            route_observer(w1, tids, tw, fast=True)
         return out
 
     apply._dsv41_dspark_mxfp4 = True
