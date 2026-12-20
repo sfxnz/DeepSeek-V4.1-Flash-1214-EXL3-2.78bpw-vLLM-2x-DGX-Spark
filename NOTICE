@@ -131,6 +131,7 @@ Additional upstream vLLM changes, all Apache-2.0
 Victor Cruz, vllm-exl3 0.4.2
 https://github.com/vcruz305/vllm-exl3
 d3cfd394920360d69f820d2dc96f8292a9e10283, AGPL-3.0-only
+The direct scalar loader targets this revision's per-expert flag layout.
 The serve build patches the plugin's p2b MoE kernels using
 docker/patch/widen_p2b_*.py. The route and dispatch audits use the
 plugin's expert buffers and mixed-K dispatch interface. UMA pacing

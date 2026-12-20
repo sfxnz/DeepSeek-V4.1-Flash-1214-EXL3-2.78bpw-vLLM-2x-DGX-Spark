@@ -271,6 +271,13 @@ class DirectExl3ChunkScatter:
         s_tuple = tuple(int(d) for d in shape)
         if not 0 <= tp_rank < tp_size or local_id < 0:
             raise ValueError("Invalid EXL3 TP geometry or local expert index")
+        if slot.suffix in ("mcg", "mul1"):
+            # e23 keeps a trailing singleton after selecting one expert and projection.
+            # Validate the pair axis before indexing so w3 cannot spill into the next expert.
+            valid_tail = ((2,), (2, 1)) if shard_id in ("w1", "w3") else ((), (1,))
+            if (dt_str != "I32" or es != 4 or nbytes != 4 or s_tuple not in ((), (1,))
+                    or not slot.shape or slot.shape[1:] not in valid_tail):
+                return None, None, False
         is_pool = slot.suffix == "trellis" and len(slot.shape) == 1
         if is_pool:
             offset, dest_shape = _rmix_slot(slot.owner, slot.param, local_id, shard_id)
@@ -284,8 +291,6 @@ class DirectExl3ChunkScatter:
                 dst_byte_off = local_id * slot.strides_bytes[0] + shard_idx * slot.strides_bytes[1]
                 dest_shape = slot.shape[2:]
             if slot.suffix in ("mcg", "mul1"):
-                if es != 4 or nbytes < 4 or dest_shape != ():
-                    return None, None, False
                 shard_op, elem_bytes, dim0, dim1 = SHARD_OP_SCALAR_I32, 4, 1, 1
             elif slot.suffix == "trellis":
                 if (
@@ -328,8 +333,6 @@ class DirectExl3ChunkScatter:
                 dst_byte_off = local_id * slot.strides_bytes[0]
                 dest_shape = slot.shape[1:]
             if slot.suffix in ("mcg", "mul1"):
-                if es != 4 or nbytes < 4 or dest_shape != ():
-                    return None, None, False
                 shard_op, elem_bytes, dim0, dim1 = SHARD_OP_SCALAR_I32, 4, 1, 1
             elif slot.suffix == "trellis":
                 if (
