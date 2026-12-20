@@ -187,6 +187,22 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn(tiers.LOG_DISARMED, problems[0])
 
+    def test_runtime_rope_needs_both_tables_on_both_ranks(self) -> None:
+        env = dict(DEFAULT_ENV, DSV41_ROPE_RUNTIME="1")
+        lines = [f"dsv41: runtime RoPE engaged {kind} rows=65536 native=1048576\n"
+                 for kind in ("main", "compressed")]
+        good = ENGAGED + "".join(lines)
+        self.assertEqual(ea.audit({"head": good, "worker": good}, env), [])
+        for role in ("head", "worker"):
+            for missing in lines:
+                logs = {"head": good, "worker": good}
+                logs[role] = good.replace(missing, "")
+                marker = missing.split(" rows=")[0]
+                self.assertEqual(ea.audit(logs, env), [f"{role}: missing {marker!r} (rope_runtime.py)"])
+        disabled = "dsv41: runtime RoPE DISABLED unsupported configuration, using native table"
+        self.assertEqual(ea.audit({"head": good + disabled}, env), ["head: " + disabled])
+        self.assertEqual(ea.audit({"head": ENGAGED, "worker": ENGAGED}, DEFAULT_ENV), [])
+
     def test_priority_graphs_need_engagement_on_each_rank(self) -> None:
         env = dict(DEFAULT_ENV, DSV41_PRIORITY_GRAPHS="1")
         good = ENGAGED + "dsv41: priority graphs engaged (target FULL 16 to 2, draft FULL 6 to 2)\n"

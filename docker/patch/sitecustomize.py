@@ -665,6 +665,8 @@ def _p_attn_out_defer():
     return detail
 
 
+_on_import("vllm.models.deepseek_v4_1.common.rope", "rope_runtime",
+           lambda: __import__("rope_runtime").install(), required=True)
 _on_import("vllm.models.deepseek_v4_1.attention", "attn_out_defer", _p_attn_out_defer)
 
 

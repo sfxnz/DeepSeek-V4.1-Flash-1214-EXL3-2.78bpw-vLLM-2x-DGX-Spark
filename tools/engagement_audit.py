@@ -92,6 +92,7 @@ PATCHES = {
     "prefix_end_fallback.py": {"DSV41_PREFIX_END_FALLBACK": "1"},
     "prefix_reply_retain.py": {"DSV41_PREFIX_REPLY_RETAIN": "1"},
     "sched_prefill_cap.py": {"DSV41_SCHED_PREFILL_CAP": "2048"},  # every process; other caps: disarm markers only
+    "rope_runtime.py": {"DSV41_ROPE_RUNTIME": "1"},
     "priority_graphs.py": {"DSV41_PRIORITY_GRAPHS": "1"},
     "startup_fast_load.py": {"DSV41_FAST_LOAD": "1"},
     "startup_kv_planner_fast.py": {"DSV41_FAST_KV_PLANNER": "1"},

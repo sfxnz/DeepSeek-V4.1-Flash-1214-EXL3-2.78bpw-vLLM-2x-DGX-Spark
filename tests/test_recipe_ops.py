@@ -293,7 +293,7 @@ class EnvForwardingTests(unittest.TestCase):
     def test_1214_runtime_overrides_reach_both_ranks(self) -> None:
         container_env, dry_run, image_and_args = _harness()
         switches = dict(DSV41_CED_WAVEFRONT="1", DSV41_VISION_STREAM_BLOCKS="1",
-                        DSV41_DSPARK_TIER_FAST="1", DSV41_HEAD_INPROC="1")
+                        DSV41_ROPE_RUNTIME="1", DSV41_DSPARK_TIER_FAST="1", DSV41_HEAD_INPROC="1")
         res = dry_run(ASYNC_SCHEDULING="0", MAX_NUM_BATCHED_TOKENS="4096",
                       DSV41_PREFILL_EMPTY_CACHE_TOKENS="8192", **switches)
         self.assertEqual(res["returncode"], 0, res["stderr"])

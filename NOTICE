@@ -46,6 +46,10 @@ pinned image's implementation and interfaces.
   EOF protocol in vllm/v1/executor/multiproc_executor.py. Its local wakeup
   adapter follows the MessageQueue and SpinCondition shared-memory protocol
   in vllm/distributed/device_communicators/shm_broadcast.py.
+- rope_runtime.py uses the DeepSeek-V4.1 RoPE builder and
+  DeepseekV4ScalingRotaryEmbedding interfaces in vLLM 179dd0fa9.
+  tests/check_rope_native.py compares the pinned cache and key methods
+  from a user-supplied local vLLM source tree.
 - priority_graphs.py filters the target and DSpark FULL graph descriptors
   at GPUModelRunner.capture_model and preserves vLLM's dispatch fallback.
   dspark_alias.py uses load_dspark_model's shared embedding and LM head.
