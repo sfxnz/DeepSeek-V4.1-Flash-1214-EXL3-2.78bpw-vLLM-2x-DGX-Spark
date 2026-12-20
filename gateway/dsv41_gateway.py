@@ -255,10 +255,12 @@ def data_url_bytes(url: str) -> bytes:
     """The bytes of a data URL: base64 (whitespace and missing padding tolerated, as the API does) or
     percent-encoded. vLLM decodes strict base64 only, so the gateway re-encodes."""
     head, _, data = url.partition(",")
-    if head.lower().endswith(";base64"):
-        data = "".join(data.split())
-        return base64.b64decode(data + "=" * (-len(data) % 4))
-    return urllib.parse.unquote_to_bytes(data)
+    # The resolver strips URL fragments and unescapes before base64 decoding.
+    payload = urllib.parse.unquote_to_bytes(data.partition("#")[0])
+    if head.rpartition(";")[2].strip().lower() == "base64":
+        payload = payload.translate(None, b" \r\n\t\f")
+        return base64.b64decode(payload + b"=" * (-len(payload) % 4))
+    return payload
 
 
 def _grid_tokens_1214(width: int, height: int) -> int:
@@ -301,9 +303,10 @@ def _image_layout(blob: bytes) -> tuple[int, int, int]:
         with Image.open(BytesIO(blob)) as image:
             width, height = image.size
             orientation = 1
-            # vLLM normalizes EXIF orientation. A PNG's eXIf chunk can
-            # follow IDAT. Skip getexif() when absent to avoid a full decode.
-            if image.format != "PNG" or b"eXIf" in blob:
+            # Pillow also recognizes XMP and ImageMagick text profiles.
+            # These keys can follow IDAT. Avoid decoding untagged PNGs.
+            keys = (b"eXIf", b"XML:com.adobe.xmp", b"Raw profile type exif")
+            if image.format != "PNG" or any(key in blob for key in keys):
                 with contextlib.suppress(Exception):  # vLLM ignores malformed EXIF
                     value = image.getexif().get(274)
                     if type(value) is int and 2 <= value <= 8:

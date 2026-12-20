@@ -256,6 +256,34 @@ class CoreTests(unittest.TestCase):
                 with patch.object(gw, "max_model_len", expected):
                     self.assertEqual(self.prepare(case, gw).context_error.status, 400)
 
+    def test_data_url_variants_preserve_low_orientation_and_original_bytes(self):
+        from urllib.parse import quote
+
+        G = self.G
+        raw = self.oriented_image(6, mode="RGBA")
+        encoded = base64.b64encode(raw).decode()
+        escaped = quote(encoded, safe="").replace("i", "%69", 1)
+        variants = (";base64," + encoded, "; base64," + encoded, ";base64," + escaped,
+                    ";base64," + encoded.rstrip("=") + "#preview")
+        gw = G.Gateway(str(TOKENIZER), SERVED, strict=True, vision_no_pad=True)
+        for protocol in ("chat", "responses"):
+            for suffix in variants:
+                with self.subTest(protocol=protocol, index=variants.index(suffix)):
+                    url = "data:image/png" + suffix
+                    if protocol == "chat":
+                        parts = [{"type": "image_url", "image_url": {"url": url, "detail": detail}}
+                                 for detail in ("low", "high")]
+                        body = {"messages": [{"role": "user", "content": parts}], "max_tokens": 1}
+                    else:
+                        parts = [{"type": "input_image", "image_url": url, "detail": detail}
+                                 for detail in ("low", "high")]
+                        body = {"input": [{"role": "user", "content": parts}], "max_output_tokens": 1}
+                    prep = self.prepare({"protocol": protocol, "body": {"model": SERVED, **body}}, gw)
+                    low, high = [G.data_url_bytes(p["url"]) for p in prep.greq["content_parts"]]
+                    self.assertEqual(high, raw)
+                    self.assertEqual(G._image_layout(low), (322, 966, 1))
+                    self.assertEqual(prep.prompt_tokens, len(prep.greq["token_ids"]) + 2 * (209 - 1))
+
     def test_1214_context_uses_the_forwarded_image_grid(self):
         gw = self.G.Gateway(str(TOKENIZER), SERVED, strict=True, vision_no_pad=True)
         # High detail keeps the raw 42 x 1722 PNG. The resolver's copy uses
@@ -394,6 +422,46 @@ class CoreTests(unittest.TestCase):
                 self.assertIsNone(self.prepare(case, gw).context_error)
             with patch.object(gw, "max_model_len", tokens):
                 self.assertEqual(self.prepare(case, gw).context_error.status, 400)
+
+    def test_png_text_orientation_for_repeated_low_and_high(self):
+        from PIL import Image, PngImagePlugin
+
+        G, d = self.G, self.G.d
+        gw = G.Gateway(str(TOKENIZER), SERVED, strict=True, vision_no_pad=True)
+        with Image.open(io.BytesIO(self.oriented_image(1, mode="RGBA"))) as source:
+            image = source.copy()
+            image.info.clear()
+        for key, chunk, turn in (("XML:com.adobe.xmp", b"iTXt", 6), ("Raw profile type exif", b"zTXt", 2)):
+            info = PngImagePlugin.PngInfo()
+            if turn == 6:
+                info.add_itxt(key, '<rdf:Description xmlns:tiff="http://ns.adobe.com/tiff/1.0/" tiff:Orientation="6"/>')
+                transform, positions = Image.Transpose.ROTATE_270, 209
+            else:
+                exif = Image.Exif()
+                exif[274] = turn
+                data = exif.tobytes()
+                info.add_text(key, f"\nexif\n{len(data)}\n{data.hex()}", zip=True)
+                transform, positions = Image.Transpose.FLIP_LEFT_RIGHT, 194
+            out = io.BytesIO()
+            image.save(out, "PNG", pnginfo=info)
+            blob = out.getvalue()
+            self.assertNotIn(b"eXIf", blob)
+            start = blob.index(chunk) - 4
+            end = start + 12 + int.from_bytes(blob[start:start + 4], "big")
+            late = blob[:start] + blob[end:-12] + blob[start:end] + blob[-12:]
+            for raw in (blob, late):
+                with self.subTest(key=key, late=raw == late):
+                    sources = [d.BytesImageSource(raw, detail) for detail in ("low", "high", "low")]
+                    adjust, parts = gw.images(sources)
+                    low, high, again = [G.data_url_bytes(p["url"]) for p in parts]
+                    self.assertEqual((high, again), (raw, low))
+                    self.assertEqual(adjust + 3, 3 * positions)
+                    direct = gw.resolver.resolve(sources[:1], d.ImageQuota()).images[0]
+                    with Image.open(io.BytesIO(direct.data)) as before, Image.open(io.BytesIO(low)) as after:
+                        want = before.transpose(transform)
+                        self.assertEqual((after.size, after.mode), (want.size, want.mode))
+                        self.assertEqual(after.tobytes(), want.tobytes())
+                        self.assertIsNone(after.getexif().get(274))
 
     def test_low_detail_exif_guards(self):
         G, d = self.G, self.G.d
