@@ -214,7 +214,7 @@ python3 benches/residency.py --run --port 8001 --concurrency 8 \
   --prompt-tokens 12288 --output-tokens 512 --out c8.json
 ```
 
-Use port 8000 if the gateway is disabled. Run a separate wave and choose a fresh output file for each concurrency. The client uses the local vLLM endpoint and needs no additional packages. Each input length includes the chat template. The test keeps generating after the first end-of-sequence token to sustain overlap. It grades the complete first answer after trimming whitespace. Keep these forced generations out of normal throughput results.
+Use port 8000 if the gateway is disabled. Run a separate wave and choose a fresh output file for each concurrency. The client uses the local vLLM endpoint and needs no additional packages. Each input length includes the chat template. The client tokenizes each complete conversation, trims away from the answer and checks that decoding and encoding reproduces the same token IDs. The default `--seed 180800` selects the first document. Each stream increments the seed. Repeat the same document panel with fresh cache salts or select a different panel with `--seed`. The test keeps generating after the first end-of-sequence token to sustain overlap. It grades the complete first answer after trimming whitespace. Keep these forced generations out of normal throughput results.
 
 Read the `RESIDENCY` summary and the JSON receipt together.
 

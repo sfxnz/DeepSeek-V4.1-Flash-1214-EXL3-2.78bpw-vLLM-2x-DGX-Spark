@@ -30,9 +30,9 @@ import contextlib
 import hashlib
 import http.client
 import importlib.util
+from itertools import chain
 import json
 import math
-import os
 from pathlib import Path
 import re
 import signal
@@ -43,7 +43,7 @@ import uuid
 
 EOS_ID = 1  # 1214 control ID, also pinned in tools/api_gateway_fixtures.py.
 PAGE_BYTES = 46080  # e23 packed FP8 on each rank
-FILLER_BYTES = 64 * 1024  # ASCII transport chunk size, independent of prompt length.
+DEFAULT_SEED = 180800
 COUNTERS = {
     "preemptions": "num_preemptions_total",
     "hits": "prefix_cache_hits_total",
@@ -189,41 +189,65 @@ def make_prompt(fetch, qa, model, length, generation, seed, depth):
               "invalid tokenization")
         return ids
 
-    # Determine the insertion point in the engine's actual non-thinking chat
-    # template. Preserve both ends verbatim and trim only the synthetic body.
-    a, b = [tokens(messages=[{"role": "user", "content": f"{header}\n\n{x}\n\n{question}"}],
-                   chat_template_kwargs=qa.CHAT_KWARGS, add_generation_prompt=True)
-            for x in ("X", "Y")]
-    left = os.path.commonprefix([a, b])
-    right = os.path.commonprefix([a[::-1], b[::-1]])[::-1]
-    check(a != b and left and right, "cannot identify chat template boundaries")
-    middle = tokens(prompt=f"\n\n{note}\n\n", add_special_tokens=False)
-    size = length - len(left) - len(middle) - len(right)
-    check(size >= 0, "prompt too short for the needle and chat template")
-    # The e23 tokenizer has no total-token limit. Keep each ASCII body
-    # below the requested length anyway. Avoid holding the whole document
-    # as text or repeatedly tokenizing its prefix near the context limit.
-    filler = []
-    chunk = 0
-    while len(filler) < size:
-        remaining = size - len(filler)
-        budget = min(FILLER_BYTES, length, 4 * remaining)
-        paragraphs = math.ceil(budget / 400)
-        chunk_seed = int(digest([seed, chunk]), 16)
-        text = "\n\n".join(qa.filler_paragraphs(chunk_seed, paragraphs))[:budget]
-        check(text.isascii() and "-" not in text, "unexpected filler alphabet")
-        filler.extend(tokens(prompt=text, add_special_tokens=False)[:remaining])
-        chunk += 1
-    pos = int(size * depth)
-    ids = left + filler[:pos] + middle + filler[pos:] + right
-    # Only the protected frame can contain the hyphenated code. Check the
-    # exact frame on the server without sending it another copy of the body.
-    rendered = fetch("/detokenize", {"model": model, "tokens": left + middle + right})["prompt"]
-    check(len(ids) == length and rendered.count(code) == 1 and rendered.count(note) == 1
-          and rendered.count(header) == 1 and rendered.count(question) == 1
-          and rendered.index(header) < rendered.index(note) < rendered.index(question),
-          "needle or chat boundaries lost during tokenization")
-    return ids, code, len(left) + pos
+    # Prepare one complete chat turn with the same seeded paragraph generator
+    # used by the recipe's needle suite. The server accepts oversized inputs
+    # to /tokenize. Only the final exact-length prompt is submitted for inference.
+    n = max(4, length // 98)
+    low, high = 0, None
+    while True:
+        paragraphs = qa.filler_paragraphs(seed, n)
+        text = qa.needle_doc(paragraphs, depth, name, code, header) + "\n\n" + question
+        full = tokens(messages=[{"role": "user", "content": text}],
+                      add_generation_prompt=True, chat_template_kwargs=qa.CHAT_KWARGS)
+        if len(full) >= length:
+            if len(full) <= length * 1.08 or n == low + 1:
+                break
+            high = n
+            n = min(high - 1, max(low + 1, math.ceil(n * length / len(full))))
+        else:
+            low = n
+            n = max(low + 1, math.ceil(n * length / len(full)))
+            if high is not None:
+                n = min(n, high)
+    # Recover the actual control-token frame rather than spelling special
+    # tokens into the user message or stitching together tokenized fragments.
+    rendered = fetch("/detokenize", {"model": model, "tokens": full})["prompt"]
+    begin, body, end = rendered.partition(text)
+    check(begin and body and end, "chat template did not preserve the document")
+    del paragraphs, text, body, rendered
+    start_text, end_text = begin + header, question + end
+    first = len(tokens(prompt=start_text, add_special_tokens=False))
+    last = length - len(tokens(prompt=end_text, add_special_tokens=False))
+    check(first < last, "prompt too short for chat boundaries")
+    # Find the protected token span once. Terminal punctuation may be
+    # joined to the paragraph separator, so match up to the last word.
+    needle = tokens(prompt=note.removesuffix("."), add_special_tokens=False)
+    offset = next((i for i, token in enumerate(full)
+                   if token == needle[0] and full[i:i + len(needle)] == needle), None)
+    check(offset is not None, "cannot locate the original needle tokens")
+
+    # Trim away from the needle. Prefer keeping a full 128-token compressed
+    # page at each end when there is room. If a join changes BPE segmentation,
+    # move the cut within the same document, keeping the seed and length fixed.
+    excess = len(full) - length
+    if depth <= .5:
+        pos = min(last, max(first, length - 128)) if length >= 256 else last
+        cuts = chain(range(pos, first - 1, -1), range(pos + 1, last + 1))
+    else:
+        pos = max(first, min(last, 128)) if length >= 256 else first
+        cuts = chain(range(pos, last + 1), range(pos - 1, first - 1, -1))
+    for cut in cuts:
+        if excess and cut < offset + len(needle) and cut + excess > offset:
+            continue
+        ids = full[:cut] + full[cut + excess:]
+        rendered = fetch("/detokenize", {"model": model, "tokens": ids})["prompt"]
+        if (rendered.startswith(start_text) and rendered.endswith(end_text)
+                and rendered.count(code) == rendered.count(note) == 1
+                and tokens(prompt=rendered, add_special_tokens=False) == ids):
+            return ids, code, offset - excess if cut < offset else offset
+        if not excess:
+            break
+    raise ProbeError("no canonical prompt preserving the needle and chat boundaries")
 
 
 def parse_stream(lines, prompt_sha, length, generation, now):
@@ -451,7 +475,8 @@ def main(argv=None):
     p.add_argument("--concurrency", type=int, required=True, help="simultaneous clients, e.g. 1, 4, 8 or 16")
     p.add_argument("--prompt-tokens", type=int, required=True, help="input per client including template")
     p.add_argument("--output-tokens", type=int, default=512, help="forced generation per client")
-    p.add_argument("--seed", type=int, default=1214)
+    p.add_argument("--seed", type=int, default=DEFAULT_SEED,
+                   help="first document seed, incremented per client (default %(default)s)")
     p.add_argument("--timeout", type=float, default=900., help="whole run deadline in seconds")
     p.add_argument("--poll", type=float, default=.25, help="seconds between metric scrapes")
     p.add_argument("--out", type=Path, help="new JSON file with sanitized stream and metric evidence")
