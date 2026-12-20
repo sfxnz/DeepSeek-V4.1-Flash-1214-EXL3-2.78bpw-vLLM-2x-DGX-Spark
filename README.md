@@ -138,6 +138,18 @@ The [campaign history](docs/BASELINE_1214.md#campaign-variants) includes gateway
 
 `PREFIX_CACHE_RETENTION_INTERVAL` has no effect on these planner counts. Optional NVMe offload is excluded from the resident capacity figures.
 
+### Test optional DSpark expert residency
+
+[Draft expert residency](docs/DSPARK_RESIDENCY.md) uses a calibrated subset of MXFP4 experts on both ranks. It is disabled by default. Only the proposal changes. Run the CPU regressions with PyTorch installed.
+
+```bash
+CUDA_VISIBLE_DEVICES='' python3 -B -m unittest discover -s tests -p 'test_dspark_resident*.py'
+```
+
+1. Collect full-residency route counters and freeze the selection before evaluating new inputs.
+2. On both TP ranks, compare the selected packed weights and scales byte for byte against the full load. Exercise retained, mixed and all-missing routes in the M16 GEMV and M33 DeepGEMM paths.
+3. Disable instrumentation and bracket throughput, acceptance and memory tests at C1, C4, C8 and C16 with full-residency controls. Check numerical quality, long-context retrieval, tool calls, structured responses and vision before using the setting.
+
 ## Reference & Advanced Usage
 
 <details>
@@ -284,6 +296,7 @@ The base image is `vllm/vllm-openai:deepseekv41-flash-0909@sha256:d84a123255b822
 - `asymmetric_embedding.py` targets the [vLLM vocabulary embedding](https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/model_executor/layers/vocab_parallel_embedding.py) and DSpark sharing interfaces at `179dd0fa9` (Apache-2.0). `tests/check_asymmetric_native.py` executes selected methods from that local source with CPU stand-ins.
 - `rope_runtime.py` uses the [vLLM DeepSeek-V4.1 RoPE builder](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/models/deepseek_v4_1/common) and `DeepseekV4ScalingRotaryEmbedding` from `179dd0fa9` (Apache-2.0). `tests/check_rope_native.py` reads those methods from a local copy of the same source.
 - `priority_graphs.py` uses the target and DSpark capture and dispatch interfaces. `dspark_alias.py` uses the shared vocabulary loader. The fused prefill adapters use the math in `fused_inv_rope_fp8_quant.py`.
+- `dspark_resident.py` uses the pinned DSpark loader and DeepGEMM FP4 interfaces. The selector consumes anonymous draft route counters.
 - `dspark_route_audit.py` relies on vLLM's draft query layout. `vision_rank0_only.py` uses its DeepSeek-V4.1 vision modules and `AutoWeightsLoader`.
 - The e23-1214 gateway reads image dimensions with [Pillow 12.3.0](https://github.com/python-pillow/Pillow/tree/12.3.0) (MIT-CMU). CPU tests also covered [Pillow 10.2.0](https://github.com/python-pillow/Pillow/tree/10.2.0) (HPND) and [Pillow 13.0.0](https://github.com/python-pillow/Pillow/tree/13.0.0) (MIT-CMU). Its token calculation follows the DeepSeek 1214 reference below and the EXIF orientation handling in vLLM `179dd0fa9` (Apache-2.0).
 - `vision_1214.py` follows DeepSeek's [1214 image processor](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/8108c1f477ea07125394e8be834696f6f9b13cfe/inference/image_processor.py) and [causal attention](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/8108c1f477ea07125394e8be834696f6f9b13cfe/inference/model.py) (MIT). It configures `vllm/models/deepseek_v4_1/common/mm_preprocess.py` from the pinned vLLM `179dd0fa9` image (Apache-2.0).

@@ -206,6 +206,23 @@ def _harness():
 class EnvForwardingTests(unittest.TestCase):
     """Other packages extend FORWARD_ENVS in run.sh; these keep it honest."""
 
+    def test_resident_masks_forward_and_conflicts_fail_before_launch(self) -> None:
+        container_env, dry_run, _ = _harness()
+        mask = ":".join(["f" * 32] * 3)
+        result = dry_run(DSV41_DSPARK_RESIDENT=mask)
+        self.assertEqual(result["returncode"], 0, result["stderr"])
+        for rank in ("head", "worker"):
+            self.assertEqual(container_env(result[rank])["DSV41_DSPARK_RESIDENT"], mask)
+        for bad in (dict(DSV41_DSPARK_RESIDENT="bad"), dict(DSV41_DSPARK_ROUTE_AUDIT="1"),
+                    dict(TP="1"), dict(NNODES="1"), dict(DSV41_PATCH_STRICT="0"),
+                    dict(ROLE="worker"), dict(ORCHESTRATE="0"), dict(ROLE="worker", ORCHESTRATE="0")):
+            with self.subTest(env=bad):
+                failed = dry_run(**{"DSV41_DSPARK_RESIDENT": mask, **bad})
+                self.assertNotEqual(failed["returncode"], 0)
+                self.assertIn("DSV41_DSPARK_RESIDENT", failed["stderr"])
+                self.assertIsNone(failed["head"])
+                self.assertIsNone(failed["worker"])
+
     def test_every_patch_env_read_is_forwarded(self) -> None:
         reads = _patch_env_reads()
         self.assertIn("DSV41_ENGRAM_WILLNEED", reads)

@@ -2062,6 +2062,9 @@ def _p_dspark_fast_draft_wkv():
 
 _on_import("vllm.v1.worker.gpu.spec_decode.dspark.speculator", "dspark_fast_draft_topk", _p_dspark_fast_draft_topk)
 _on_import("vllm.v1.worker.gpu.spec_decode.dspark.speculator", "dspark_alias", lambda: __import__("dspark_alias").install(), required=True)
+if os.environ.get("DSV41_DSPARK_RESIDENT", "0") not in ("", "0"):
+    _on_import("vllm.v1.worker.gpu.spec_decode.dspark.speculator", "dspark_resident",
+               lambda: __import__("dspark_resident").install(), required=True)
 def _p_uma_draft_pacing():
     import uma_pool_pacing
     return uma_pool_pacing.install_draft()

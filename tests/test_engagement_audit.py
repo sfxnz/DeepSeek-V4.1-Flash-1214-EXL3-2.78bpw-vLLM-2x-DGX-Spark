@@ -44,6 +44,26 @@ dsv41: chat encoder 1214 parity engaged (encoding rewritten, tokenizer rewritten
 
 
 class MarkerSourceTests(unittest.TestCase):
+    def test_resident_receipt_required_only_when_configured(self) -> None:
+        name = "dspark_resident.py"
+        marker = ea.markers(ea.PATCH_DIR / name)["LOG_ENGAGED"][0]
+        expected, _ = ea.expectations({"DSV41_DSPARK_RESIDENT": "0"})
+        self.assertNotIn((name, marker), expected)
+        expected, _ = ea.expectations({"DSV41_DSPARK_RESIDENT": ":".join(["f" * 32] * 3)})
+        self.assertIn((name, marker), expected)
+
+    def test_resident_receipts_bound_to_both_tp_ranks_and_mask_counts(self) -> None:
+        mask = ":".join(f"{(1 << n) - 1:032x}" for n in (96, 64, 48))
+        env = dict(DEFAULT_ENV, DSV41_DSPARK_RESIDENT=mask)
+        good = {name: ENGAGED + f"dsv41: DSpark direct resident rank={rank} keep=(96, 64, 48) "
+                "payload_saved_bytes=1654456320 matrices=1248\n"
+                for rank, name in enumerate(("head", "worker"))}
+        self.assertEqual(ea.audit(good, env), [])
+        self.assertTrue(ea.audit({"head": good["head"]}, env))
+        for bad in (good["head"], good["worker"] * 2, good["worker"].replace("96, 64", "64, 96"),
+                    good["worker"].replace("1654456320", "0"), good["worker"].replace("1248", "1247")):
+            self.assertTrue(ea.audit(dict(good, worker=bad), env))
+
     def test_every_marker_is_printed_by_its_patch(self) -> None:
         for name in ea.PATCHES:
             src = (ea.PATCH_DIR / name).read_text()

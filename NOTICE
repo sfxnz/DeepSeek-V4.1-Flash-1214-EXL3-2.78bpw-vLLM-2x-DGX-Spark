@@ -72,6 +72,9 @@ pinned image's implementation and interfaces.
 - priority_graphs.py filters the target and DSpark FULL graph descriptors
   at GPUModelRunner.capture_model and preserves vLLM's dispatch fallback.
   dspark_alias.py uses load_dspark_model's shared embedding and LM head.
+- dspark_resident.py and its tests use the DSpark loader, MXFP4
+  quantization method and DeepGEMM FP4 expert interfaces. The selector
+  reads the anonymous route audit format.
 - dspark_route_audit.py uses the DSpark query and padding layout.
   vision_rank0_only.py uses AutoWeightsLoader and the DeepSeek-V4.1
   vl_model interfaces for deferred and streamed vision weights.

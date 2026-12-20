@@ -381,6 +381,7 @@ FORWARD_ENVS=(
   DSV41_UMA_POOL_PACING=0
   DSV41_ROUTE_TRAFFIC=0
   DSV41_DSPARK_ROUTE_AUDIT=0
+  DSV41_DSPARK_RESIDENT=0
   DSV41_ENGRAM_DECODE_DIRECT=0
   DSV41_POST_LOAD_PINNED_TRIM=0
   DSV41_DSPARK_ANCHOR_ONLY_TAU=0
@@ -572,6 +573,32 @@ if [[ -z "${SPEC_CONFIG:-}" ]]; then
       exit 1
       ;;
   esac
+fi
+
+if [[ "$DSV41_DSPARK_RESIDENT" != 0 ]]; then
+  if [[ "$SPEC" != dspark || "$TP" != 2 || "$NNODES" != 2 || "$DSV41_PATCH_STRICT" != 1 || "$DSV41_DSPARK_ROUTE_AUDIT" != 0 ]]; then
+    echo "DSV41_DSPARK_RESIDENT requires SPEC=dspark, TP=2, NNODES=2, DSV41_PATCH_STRICT=1 and DSV41_DSPARK_ROUTE_AUDIT=0." >&2
+    exit 1
+  fi
+  # Both ranks must enter the same optional CPU mask agreement at draft load.
+  if [[ "$ORCHESTRATE" != auto && ! ( "$ORCHESTRATE" == 0 && "${ROLE:-}" == worker &&
+        -n "${DSV41_LAUNCH_ID:-}" && -n "${DSV41_PATCH_SHA:-}" ) ]]; then
+    echo "DSV41_DSPARK_RESIDENT requires a paired launch from the head with ORCHESTRATE=auto." >&2
+    exit 1
+  fi
+  python3 -B - "$DSV41_DSPARK_RESIDENT" "$SPEC_CONFIG" <<'PY_RESIDENT'
+import json
+import re
+import sys
+
+# Worker preflight can run before the patch directory exists.
+parts = sys.argv[1].split(":")
+if len(parts) != 3 or any(not re.fullmatch(r"[0-9a-fA-F]{32}", p) or not int(p, 16) for p in parts):
+    raise SystemExit("DSV41_DSPARK_RESIDENT needs three nonzero 128-bit hex masks")
+spec = json.loads(sys.argv[2])
+if not isinstance(spec, dict) or spec.get("method") != "dspark":
+    raise SystemExit("DSV41_DSPARK_RESIDENT requires the DSpark speculator")
+PY_RESIDENT
 fi
 
 # Engram host snapshot capacities: each snapshot holds one decode step, so its request bound is
@@ -1548,6 +1575,10 @@ if [[ "$ROLE" == worker && "${SKIP_LOCAL_PREFLIGHT:-0}" == 1 && -n "${DSV41_LAUN
 else
   if [[ "$DSV41_ASYM_EMBED" == 1 && "$ROLE" != head ]]; then
     echo "DSV41_ASYM_EMBED=1 requires the worker staged by the head." >&2
+    exit 1
+  fi
+  if [[ "$DSV41_DSPARK_RESIDENT" != 0 && "$ROLE" != head ]]; then
+    echo "DSV41_DSPARK_RESIDENT requires the worker staged by the head." >&2
     exit 1
   fi
   mkdir -p "$RUN_STATE"
