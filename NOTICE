@@ -9,6 +9,8 @@ their respective terms. The paths below are relative to this repository.
 DeepSeek, DeepSeek-V4.1-Flash-1214, source weights and encoding reference
 https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214
 8108c1f477ea07125394e8be834696f6f9b13cfe, MIT
+tools/prose_gate.py uses this checkpoint's tokenizer, reference configuration
+and inference/engram.py with the fixed prose corpus described in section 5.
 
 sfxnz, DeepSeek-V4.1-Flash-1214-EXL3, mixed-K 2.780 bpw expert pack
 https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3
@@ -19,6 +21,11 @@ https://github.com/deepseek-ai/deepseek-recipe
 93b0fd229cc9ffa6b1a8c63d42b0bf741bbec170, MIT
 deepseek_recipe-0.2.0-cp310-abi3-manylinux_2_28_aarch64.whl
 SHA-256 7c31fa6ed6ff8319670fa6efdf682e724f4e78f76218f6d08dfc4c0d6f47a071
+The gateway fixtures under tests/fixtures/api_eval and api_gateway record
+the library's encoding and streaming behavior for local test requests.
+tools/api_gateway_fixtures.py uses static/tokenizers/v41/tokenizer.json
+at 935817c66f5d6e64838f419692545f06787e485f, identical to the release.
+SHA-256 81f64d1248a68ce3663e07ab3ee48b851e5df0e32d27cb98e4c9a268151e8d99
 
 2. vLLM base image, interfaces and backports
 
@@ -39,6 +46,11 @@ pinned image's implementation and interfaces.
 - priority_graphs.py filters the target and DSpark FULL graph descriptors
   at GPUModelRunner.capture_model and preserves vLLM's dispatch fallback.
   dspark_alias.py uses load_dspark_model's shared embedding and LM head.
+- dspark_route_audit.py uses the DSpark query and padding layout.
+  vision_rank0_only.py uses AutoWeightsLoader and the DeepSeek-V4.1
+  vl_model interfaces for deferred and streamed vision weights.
+- tests/api_gateway_constraints_image_check.py uses the image's vLLM
+  StructuredOutputManager and XgrammarBackend to replay request constraints.
 - compression_ring.py adapts the ratio-2 state allocation and fused kernel
   from vllm/models/deepseek_v4_1/compressor.py and
   vllm/models/deepseek_v4_1/common/ops/fused_compress_quant_cache.py in
@@ -73,7 +85,12 @@ Additional upstream vLLM changes, all Apache-2.0
   It also adapts the orphan DSML token guard with retryable HTTP 503,
   RedHeartSecretMan, PR #73873, issue #73872
   base 324d14dd3d6292bfeffeb6e955b38fc1a4cc5389
+  main fix f33849b180ae86df42d4ac764048617108253cdc
   head 5cce60f84f11e296cc4c435eddca97a7338c63e7
+  tests/test_parser_toolcalls.py adapts both PRs' test_deepseek_v41.py
+  cases under tests/parser/engine and the shared replay_harness.py
+  helpers (Git blob c283bbcaf4ae304c0e48f6fc129ad0741abbb27f).
+  See docs/TOOL_PARSER_PORT.md for the source links and test procedure.
 
 3. EXL3 plugin, kernels and quantization
 
@@ -81,15 +98,31 @@ Victor Cruz, vllm-exl3 0.4.2
 https://github.com/vcruz305/vllm-exl3
 d3cfd394920360d69f820d2dc96f8292a9e10283, AGPL-3.0-only
 The serve build patches the plugin's p2b MoE kernels using
-docker/patch/widen_p2b_*.py. Preserve the plugin's LICENSE,
-LICENSE.APACHE-2.0, NOTICE and THIRD_PARTY_NOTICES.md with redistribution.
+docker/patch/widen_p2b_*.py. The route and dispatch audits use the
+plugin's expert buffers and mixed-K dispatch interface. UMA pacing
+wraps Exl3MoEMethod.create_weights.
+
+tests/p2b_chain.py exercises these changes against tests/fixtures.
+p2b_moe.pin.cu is the unmodified csrc/p2b_moe.cu at the revision above.
+exl3_e14.pin.py is the recipe's patched src/vllm_exl3/exl3.py.
+exl3_apply_native_e13.pin.py, exl3_native_moe.pin.py and exl3_fused_e15.pin.py
+contain excerpts of the plugin's Python dispatch paths.
+
+The plugin as a whole is AGPL-3.0-only. Individual file headers and
+third-party notices also apply. The plugin credits Mia's AI Lab and
+plotarmordev for the MIT EXL3 overlay and prefill kernels in
+https://github.com/MiaAI-Lab/GLM-5.3-Flash-EXL3-2x-DGX-Sparks
+4b8d3c76c00cb7008a3b7e329351a993096c1f4f, and Turboderp for ExLlamaV3.
+Preserve the plugin's LICENSE, LICENSE.APACHE-2.0, NOTICE and
+THIRD_PARTY_NOTICES.md in LICENSES/vllm-exl3/ with redistribution.
 When serving the modified software over a network, offer remote users its
 Corresponding Source under section 13 of the AGPL.
 
 Turboderp, ExLlamaV3, trellis quantization, MoE kernels and headers
 https://github.com/turboderp-org/exllamav3
 MIT, Copyright (c) 2025 Turboderp, see docker/cooperative/native/LICENSE.exllamav3
-5be886578ec80324c2c715269387be2058724b6e, serve
+5be886578ec80324c2c715269387be2058724b6e, serve and unmodified
+tests/fixtures/exl3_moe_kernel_e14.pin.cuh (quant/exl3_moe_kernel.cuh)
 813d9d3f13379770e260b9178a465fcb75ddf6fc, v1.7.4 quant174
 958ec933361b24eb8426ec7222e5b0062a679dcd, v1.5.1 quant151
 
@@ -100,8 +133,10 @@ flashinfer_python-0.6.18-py3-none-any.whl
 SHA-256 d5d26edb48f8def0bf28b2c94415aef7f0754e2cd9e3cb3d6e7081262d068aad
 prefill_mxfp8_cudnn.py calls mm_mxfp8 with the cuDNN backend. The fused
 MLA extension adapts the sparse_mla_sm120/prefill_kernel.cuh epilogue.
-The NVIDIA BSD-3-Clause notice is retained in
-docker/patch/mla_prefill_fused_f8.cuh.
+The decode tests use the NVIDIA sparse MLA kernel and launch code from
+this release in tests/fixtures/decode_dsv4_kernel.pin.cuh and
+tests/fixtures/sparse_mla_sm120_decode_dsv4.pin.cu. The NVIDIA
+BSD-3-Clause notice is retained in docker/patch/mla_prefill_fused_f8.cuh.
 
 4. Recipe sources and historical experiments
 
