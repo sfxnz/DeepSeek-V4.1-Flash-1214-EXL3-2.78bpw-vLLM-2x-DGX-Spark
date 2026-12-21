@@ -14,14 +14,15 @@
 namespace dsv41_tc_rmix {
 
 constexpr int kMt1Fp8 = 64;
+constexpr int kMt1Fp8_128 = 128;
 constexpr int kMt2Fp8 = 128;
 
 // One block of 1024 threads, n_exp <= 1024.
 // Splits local experts into 3 K buckets (K in {2, 3, 4} -> bucket index b = K - 2):
-//   - items1[b][]: (expert, first_sorted_row, nrows, 0) for gu_kernel_fp8<b+2>
+//   - items1[b][]: (expert, first_sorted_row, nrows, 0) for gu_kernel_fp8(_128)<b+2>
 //   - items2[b][]: (expert, first_sorted_row, nrows, 0) for dn_kernel_fp8<b+2>
 //   - ctrl[b][4]:  {n_items1_b, n_items2_b, 0, 0}
-template <int DN_ROWS>
+template <int DN_ROWS, int GU_ROWS = kMt1Fp8>
 __global__ void __launch_bounds__(1024) worklist_kernel_rmix(
     const int64_t* __restrict__ counts,
     const uint8_t* __restrict__ k_gu,
@@ -42,7 +43,7 @@ __global__ void __launch_bounds__(1024) worklist_kernel_rmix(
     const int n = e < n_exp ? (int) counts[e] : 0;
     const int bg = (e < n_exp) ? ((int) k_gu[e] - 2) : -1;
     const int bd = (e < n_exp) ? ((int) k_d[e] - 2) : -1;
-    const int c1 = (n + kMt1Fp8 - 1) / kMt1Fp8;
+    const int c1 = (n + GU_ROWS - 1) / GU_ROWS;
     const int c2 = (n + DN_ROWS - 1) / DN_ROWS;
 
     int v[7] = {
@@ -101,8 +102,8 @@ __global__ void __launch_bounds__(1024) worklist_kernel_rmix(
         if (bg >= 0 && bg < 3) {
             int4* dst1 = (bg == 0) ? items1_2 : ((bg == 1) ? items1_3 : items1_4);
             int p1 = exc[1 + bg];
-            for (int r = 0; r < n; r += kMt1Fp8) {
-                dst1[p1++] = make_int4(e, row0 + r, min(kMt1Fp8, n - r), 0);
+            for (int r = 0; r < n; r += GU_ROWS) {
+                dst1[p1++] = make_int4(e, row0 + r, min(GU_ROWS, n - r), 0);
             }
         }
         if (bd >= 0 && bd < 3) {

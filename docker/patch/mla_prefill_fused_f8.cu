@@ -11,6 +11,8 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/extension.h>
 
+#include <cstdlib>
+
 #include "mla_prefill_fused_f8.cuh"
 
 namespace dsv41_mla_f8 {
@@ -25,7 +27,15 @@ static constexpr int kNumGroups = 4;
 static constexpr int kGroupDim = 4096;
 static constexpr int kNumKTiles = 32;  // 4096 / 128
 
-template <bool DUAL_CACHE, typename PosT>
+static inline bool resolve_fast_mode(int64_t fast_mode) {
+  if (fast_mode == 0) return false;
+  if (fast_mode > 0) return true;
+  const char* env = std::getenv("DSV41_MLA_PREFILL_F8_FAST");
+  if (env == nullptr || env[0] == '\0') return true;
+  return env[0] != '0';
+}
+
+template <bool DUAL_CACHE, bool FAST_MODE, typename PosT>
 __global__ void __launch_bounds__(BLOCK_THREADS, 1)
 mla_prefill_mg_fused_f8_kernel(
     const bf16* __restrict__ Q,
@@ -37,11 +47,11 @@ mla_prefill_mg_fused_f8_kernel(
     PrefillColdParams cold,
     FusedF8Params<PosT> f8p) {
   prefill_mg_fused_f8_impl<ModelType::DSV4, ComputeMode::BF16, kNumHeads, kSwaTopK, kPageBlockSize,
-                           DUAL_CACHE, kPageBlockSize, 2, false, PosT>(
+                           DUAL_CACHE, kPageBlockSize, 2, false, PosT, FAST_MODE>(
       Q, KV_cache, indices, KV_cache_extra, indices_extra, nullptr, nullptr, attn_sink, cold, f8p);
 }
 
-template <bool DUAL_CACHE, typename PosT>
+template <bool DUAL_CACHE, bool FAST_MODE, typename PosT>
 static void dispatch_fused_f8(
     const torch::Tensor& Q,
     const torch::Tensor& kv_swa,
@@ -62,13 +72,13 @@ static void dispatch_fused_f8(
   static bool smem_set[16] = {false};
   if (dev_idx >= 0 && dev_idx < 16 && !smem_set[dev_idx]) {
     C10_CUDA_CHECK(cudaFuncSetAttribute(
-        mla_prefill_mg_fused_f8_kernel<DUAL_CACHE, PosT>,
+        mla_prefill_mg_fused_f8_kernel<DUAL_CACHE, FAST_MODE, PosT>,
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         static_cast<int>(SMEM_BYTES)));
     smem_set[dev_idx] = true;
   } else if (dev_idx < 0 || dev_idx >= 16) {
     C10_CUDA_CHECK(cudaFuncSetAttribute(
-        mla_prefill_mg_fused_f8_kernel<DUAL_CACHE, PosT>,
+        mla_prefill_mg_fused_f8_kernel<DUAL_CACHE, FAST_MODE, PosT>,
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         static_cast<int>(SMEM_BYTES)));
   }
@@ -97,7 +107,7 @@ static void dispatch_fused_f8(
   f8p.sf_stride_g = static_cast<size_t>(scale_i32.stride(0));
 
   cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev_idx).stream();
-  mla_prefill_mg_fused_f8_kernel<DUAL_CACHE, PosT><<<T, BLOCK_THREADS, SMEM_BYTES, stream>>>(
+  mla_prefill_mg_fused_f8_kernel<DUAL_CACHE, FAST_MODE, PosT><<<T, BLOCK_THREADS, SMEM_BYTES, stream>>>(
       reinterpret_cast<const bf16*>(Q.data_ptr()),
       kv_swa.data_ptr<uint8_t>(),
       swa_idx.data_ptr<int32_t>(),
@@ -124,7 +134,8 @@ static void launch_common(
     const torch::Tensor& out_f8,
     const torch::Tensor& scale_i32,
     double sm_scale,
-    int64_t tok_offset) {
+    int64_t tok_offset,
+    int64_t fast_mode) {
   c10::cuda::CUDAGuard device_guard(Q.device());
 
   TORCH_CHECK(Q.is_cuda() && Q.is_contiguous(), "Q must be contiguous CUDA tensor");
@@ -206,14 +217,27 @@ static void launch_common(
                   scale_i32.size(1) == need_sf_i32,
               "scale_i32 must have shape [4, (M_bucket/128)*32*128]");
 
+  const bool use_fast = resolve_fast_mode(fast_mode);
   if (positions.scalar_type() == torch::kInt64) {
-    dispatch_fused_f8<DUAL_CACHE, int64_t>(
-        Q, kv_swa, swa_idx, swa_len, kv_extra, extra_idx, extra_len, sink,
-        positions, cos_sin, out_f8, scale_i32, sm_scale, tok_offset);
+    if (use_fast) {
+      dispatch_fused_f8<DUAL_CACHE, true, int64_t>(
+          Q, kv_swa, swa_idx, swa_len, kv_extra, extra_idx, extra_len, sink,
+          positions, cos_sin, out_f8, scale_i32, sm_scale, tok_offset);
+    } else {
+      dispatch_fused_f8<DUAL_CACHE, false, int64_t>(
+          Q, kv_swa, swa_idx, swa_len, kv_extra, extra_idx, extra_len, sink,
+          positions, cos_sin, out_f8, scale_i32, sm_scale, tok_offset);
+    }
   } else {
-    dispatch_fused_f8<DUAL_CACHE, int32_t>(
-        Q, kv_swa, swa_idx, swa_len, kv_extra, extra_idx, extra_len, sink,
-        positions, cos_sin, out_f8, scale_i32, sm_scale, tok_offset);
+    if (use_fast) {
+      dispatch_fused_f8<DUAL_CACHE, true, int32_t>(
+          Q, kv_swa, swa_idx, swa_len, kv_extra, extra_idx, extra_len, sink,
+          positions, cos_sin, out_f8, scale_i32, sm_scale, tok_offset);
+    } else {
+      dispatch_fused_f8<DUAL_CACHE, false, int32_t>(
+          Q, kv_swa, swa_idx, swa_len, kv_extra, extra_idx, extra_len, sink,
+          positions, cos_sin, out_f8, scale_i32, sm_scale, tok_offset);
+    }
   }
 }
 
@@ -231,10 +255,11 @@ void launch_dual_fused_f8(
     torch::Tensor out_f8,
     torch::Tensor scale_i32,
     double sm_scale,
-    int64_t tok_offset) {
+    int64_t tok_offset,
+    int64_t fast_mode) {
   launch_common<true>(
       Q, kv_swa, swa_idx, swa_len, kv_extra, extra_idx, extra_len, sink,
-      positions, cos_sin, out_f8, scale_i32, sm_scale, tok_offset);
+      positions, cos_sin, out_f8, scale_i32, sm_scale, tok_offset, fast_mode);
 }
 
 void launch_swa_fused_f8(
@@ -248,10 +273,11 @@ void launch_swa_fused_f8(
     torch::Tensor out_f8,
     torch::Tensor scale_i32,
     double sm_scale,
-    int64_t tok_offset) {
+    int64_t tok_offset,
+    int64_t fast_mode) {
   launch_common<false>(
       Q, kv_swa, swa_idx, swa_len, c10::nullopt, c10::nullopt, c10::nullopt, sink,
-      positions, cos_sin, out_f8, scale_i32, sm_scale, tok_offset);
+      positions, cos_sin, out_f8, scale_i32, sm_scale, tok_offset, fast_mode);
 }
 
 }  // namespace dsv41_mla_f8
@@ -264,11 +290,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("kv_extra"), py::arg("extra_idx"), py::arg("extra_len"),
         py::arg("sink"), py::arg("positions"), py::arg("cos_sin"),
         py::arg("out_f8"), py::arg("scale_i32"), py::arg("sm_scale"),
-        py::arg("tok_offset") = 0);
+        py::arg("tok_offset") = 0, py::arg("fast_mode") = -1);
   m.def("launch_swa_fused_f8", &dsv41_mla_f8::launch_swa_fused_f8,
         "SM120 SWA-only sparse MLA prefill with fused inv-RoPE + F8_128x4 output",
         py::arg("Q"), py::arg("kv_swa"), py::arg("swa_idx"), py::arg("swa_len"),
         py::arg("sink"), py::arg("positions"), py::arg("cos_sin"),
         py::arg("out_f8"), py::arg("scale_i32"), py::arg("sm_scale"),
-        py::arg("tok_offset") = 0);
+        py::arg("tok_offset") = 0, py::arg("fast_mode") = -1);
 }

@@ -3,9 +3,10 @@
 Wave 1 falsification on GB10 sm_121a (perf7/microbench/mxfp8_backends.json) proved:
   1. FlashInfer mm_mxfp8 backend="cudnn" beats b12x by up to 3.27x at large prefill M
      (qkv_a 3.27x 166.9 TF, shared_gu 3.15x 174.9 TF = 90.2% FP8 SOL, wo_b 1.12-1.20x,
-     wq_b 1.08-1.11x, shared_dn 1.10x) with max_abs=0.0 bit-exact parity using identical
-     F8_128x4 swizzled scales (+108.16 ms / 8K chunk). b12x remains faster on engram_wkv
-     (K=6144, N=12800) and small M (<512), and dense_gemv handles decode M <= 32.
+     wq_b 1.08-1.11x, shared_dn 1.10x, and engram_wkv 6144x12800 ~3.9x faster than b12x
+     at 6K prefill) with bit-exact/near-exact parity using identical F8_128x4 swizzled
+     scales. Small M (<512, including engram_wkv_tp self-check at M=1,4,8,64) stays on
+     b12x, and dense_gemv handles decode M <= 32.
   2. For wo_a grouped MXFP8 ([4, M, 4096] x [4, 1024, 4096], recipe=(1,1,32)),
      4x flashinfer.mm_mxfp8(..., backend="cudnn") runs in 1.694 ms (162.2 TF, 3.30x)
      vs DeepGEMM fp8_einsum 5.597 ms (49.1 TF) -> +78.05 ms / 8K chunk.
@@ -63,20 +64,28 @@ ENV = "DSV41_PREFILL_MXFP8_CUDNN"
 ENV_WOA = "DSV41_PREFILL_WOA_CUDNN"
 ENV_MIN_M = "DSV41_PREFILL_MXFP8_CUDNN_MIN_M"
 ENV_PREWARM = "DSV41_PREFILL_MXFP8_PREWARM"
+ENV_SUBTILE = "DSV41_PREFILL_CUDNN_SUBTILE"
 
 DEFAULT_MIN_M = 512
+SUBTILE_M = 2048
 # Fixed 128-aligned M buckets so F8_128x4 scales align cleanly without repacking and
 # unseen remainder M (e.g. 7867, 7963, 8094, 7715, 2670, 8188) never triggers runtime
 # cuDNN plan rebuilds. 4352 = 4096 + 256 avoids padding 4K+chat prompts (~4120 tokens)
 # all the way to 6144 (+49% wasted compute). M > 8192 rounds up to 512-row increments.
 CUDNN_M_BUCKETS: tuple[int, ...] = (512, 1024, 2048, 2688, 4096, 4352, 6144, 8192)
 PREWARM_BUCKETS: tuple[int, ...] = CUDNN_M_BUCKETS
+SUBTILE_POW2_BUCKETS: tuple[int, ...] = (512, 1024, 2048)
 
-# Shapes where b12x beat cudnn in Wave 1 empirical measurements (engram.wkv):
-KEEP_B12X_SHAPES: frozenset[tuple[int, int]] = frozenset({
-    (6144, 12800),
-    (6144, 25600),
+# Shapes where cuDNN SM120 MXFP8 hits a slow fallback on non-power-of-2 M > 2048
+# (e.g. M=6144: engram_wkv 51 TF vs 3x2048 171 TF; wo_b 92 TF vs 3x2048 167 TF).
+SUBTILE_SHAPES: frozenset[tuple[int, int]] = frozenset({
+    (6144, 12800),  # engram_wkv (TP=2)
+    (4096, 5120),   # wo_b
 })
+
+# Shapes forced to stay on b12x even at M >= min_m (empty: engram_wkv 6144x12800 and
+# 6144x25600 route to cuDNN at M >= min_m while staying on b12x for M < min_m).
+KEEP_B12X_SHAPES: frozenset[tuple[int, int]] = frozenset()
 
 _FUSED_WOA_TLS = threading.local()
 
@@ -112,6 +121,89 @@ def prewarm_enabled(env=None) -> bool:
     return raw == "1"
 
 
+def subtile_enabled(env=None) -> bool:
+    """Default ON: split non-power-of-2 M > 2048 into 2048-row power-of-2 subtiles for SUBTILE_SHAPES."""
+    env = os.environ if env is None else env
+    raw = env.get(ENV_SUBTILE, "")
+    if raw == "":
+        return True
+    return raw == "1"
+
+
+def should_subtile_m(
+    m: int,
+    m_bucket: int,
+    k: int,
+    n: int,
+    *,
+    is_enabled: bool | None = None,
+) -> bool:
+    """True when (k, n) hits a slow non-power-of-2 cuDNN fallback at m_bucket > SUBTILE_M."""
+    if is_enabled is None:
+        is_enabled = subtile_enabled()
+    if not is_enabled:
+        return False
+    if (k, n) not in SUBTILE_SHAPES:
+        return False
+    return m > SUBTILE_M and m_bucket > SUBTILE_M
+
+
+def plan_m_subtiles(m: int, subtile_m: int = SUBTILE_M) -> list[tuple[int, int, int]]:
+    """Split m rows into (r0, r1, chunk_bucket) with power-of-2 chunk_bucket in (512, 1024, 2048)."""
+    if m <= 0:
+        raise ValueError(f"m must be >= 1, got {m}")
+    if subtile_m <= 0 or (subtile_m & (subtile_m - 1)) != 0 or subtile_m % 128 != 0:
+        raise ValueError(f"subtile_m={subtile_m} must be a power-of-2 multiple of 128")
+    plan: list[tuple[int, int, int]] = []
+    r0 = 0
+    while r0 < m:
+        r1 = min(r0 + subtile_m, m)
+        chunk_m = r1 - r0
+        if chunk_m == subtile_m:
+            chunk_bucket = subtile_m
+        else:
+            chunk_bucket = select_cudnn_bucket(chunk_m, SUBTILE_POW2_BUCKETS)
+        plan.append((r0, r1, chunk_bucket))
+        r0 = r1
+    return plan
+
+
+def slice_mxfp8_subtile(
+    a_pad,
+    sf_pad,
+    r0: int,
+    r1: int,
+    chunk_bucket: int,
+    m_bucket: int,
+    k: int,
+    *,
+    pad_fn=None,
+):
+    """Return (a_chunk [chunk_bucket, k], sf_chunk [chunk_bucket * k_padded]) for rows [r0, r1).
+
+    Because F8_128x4 swizzling is independent across 128-row macro-tiles, slicing on any
+    128-row boundary (such as 2048 = 16 * 128) is zero-copy and bit-exact whenever
+    r0 + chunk_bucket <= m_bucket (including all 3 chunks of M=6144). Only a tail chunk
+    whose power-of-2 bucket exceeds m_bucket copies into a zero-padded buffer.
+    """
+    if r0 % 128 != 0 or chunk_bucket % 128 != 0 or m_bucket % 128 != 0:
+        raise ValueError(
+            f"r0={r0}, chunk_bucket={chunk_bucket}, m_bucket={m_bucket} must be multiples of 128"
+        )
+    k_padded = ((k // 32 + 3) // 4) * 4
+    sf_flat = sf_pad.reshape(-1)
+    sf_start = r0 * k_padded
+    if r0 + chunk_bucket <= m_bucket:
+        a_chunk = a_pad[r0 : r0 + chunk_bucket]
+        sf_chunk = sf_flat[sf_start : sf_start + chunk_bucket * k_padded]
+        return a_chunk, sf_chunk
+    avail = m_bucket - r0
+    a_rem = a_pad[r0:m_bucket]
+    sf_rem = sf_flat[sf_start : m_bucket * k_padded]
+    pfn = pad_mxfp8_for_cudnn if pad_fn is None else pad_fn
+    return pfn(a_rem, sf_rem, avail, chunk_bucket, k)
+
+
 def min_m(env=None) -> int:
     env = os.environ if env is None else env
     val = int(env.get(ENV_MIN_M, "") or DEFAULT_MIN_M)
@@ -142,7 +234,13 @@ def prewarm_buckets(runner) -> tuple[int, ...]:
         return ()
     # A non-bucket chunk (e.g. 4097) uses the next padded shape (4352).
     largest = select_cudnn_bucket(limit)
-    return tuple(b for b in PREWARM_BUCKETS if threshold <= b <= largest)
+    chosen = [b for b in PREWARM_BUCKETS if threshold <= b <= largest]
+    if subtile_enabled() and largest > SUBTILE_M:
+        for sb in SUBTILE_POW2_BUCKETS:
+            if sb not in chosen:
+                chosen.append(sb)
+        chosen.sort()
+    return tuple(chosen)
 
 
 def select_mm_backend(
@@ -541,12 +639,24 @@ def fused_inv_rope_mxfp8_swizzled(
 
 def _get_woa_swizzled_weights(wo_a, n_groups: int, o_lora_rank: int):
     """Cache per-group column-major weight views and F8_128x4 swizzled UE8M0 scales on wo_a."""
+    import torch
+
+    mx6_st = getattr(wo_a, "_dsv41_mxfp6", None)
+    w = wo_a.weight  # [n_groups, o_lora_rank, k] float8_e4m3fn
+    if w.numel() == 0 and mx6_st is not None:
+        k = int(mx6_st.k)
+        if k % 128 != 0 or o_lora_rank % 128 != 0 or int(mx6_st.n) != n_groups * o_lora_rank:
+            return None
+        w_f8, w_sf_swz = mx6_st.materialize_mxfp8(swizzle_128x4=True)
+        w_3d = w_f8.view(n_groups, o_lora_rank, k)
+        sf_group_bytes = (o_lora_rank // 128) * (k // 128) * 512
+        w_cols = [w_3d[g].transpose(0, 1) for g in range(n_groups)]
+        w_sfs = [w_sf_swz[g * sf_group_bytes : (g + 1) * sf_group_bytes] for g in range(n_groups)]
+        return (w_cols, w_sfs)
+
     cached = getattr(wo_a, "_dsv41_woa_cudnn_cache", None)
     if cached is not None:
         return cached
-    import torch
-
-    w = wo_a.weight  # [n_groups, o_lora_rank, k] float8_e4m3fn
     ws = wo_a.weight_scale if hasattr(wo_a, "weight_scale") else wo_a.weight_scale_inv
     if w.dim() != 3 or int(w.shape[0]) != n_groups or int(w.shape[1]) != o_lora_rank:
         return None
@@ -581,32 +691,49 @@ def _get_woa_swizzled_weights(wo_a, n_groups: int, o_lora_rank: int):
 def collect_prewarm_shapes(model, *, include_woa: bool = True) -> list[tuple[int, int]]:
     """Collect unique prefill MXFP8 (K, N) shapes from model modules for cuDNN plan prewarm.
 
-    Skips KEEP_B12X_SHAPES, lm_head (N > 32768), and dspark_main_proj (K > 8192) which never
-    execute at large prefill M (lm_head runs on logits_indices; dspark_main_proj is sliced to M<=128).
+    Inspects both live FP8 weights (including engram_wkv_tp 6144x12800 / 6144x25600) and
+    dense_gemv_mxfp6 layers whose original FP8 weights were freed (`weight.numel() == 0`)
+    before capture_model so cuDNN plan prewarm covers every active prefill GEMM.
+    Skips KEEP_B12X_SHAPES, draft-only MXFP4 layers, lm_head (N > 32768), and
+    dspark_main_proj (K > 8192) which never execute at large prefill M.
     """
     import torch
 
+    def _add_if_valid(k: int, n: int) -> None:
+        if (
+            k >= 128
+            and n >= 32
+            and k % 32 == 0
+            and k <= 8192
+            and n <= 32768
+            and (k, n) not in KEEP_B12X_SHAPES
+        ):
+            shapes.add((k, n))
+
     shapes: set[tuple[int, int]] = set()
     for mod in model.modules():
+        mx6_st = getattr(mod, "_dsv41_mxfp6", None)
+        if mx6_st is not None and mx6_st is not False:
+            if getattr(mx6_st, "is_mx4", False):
+                continue
+            k_mx = int(getattr(mx6_st, "k", 0))
+            n_mx = int(getattr(mx6_st, "n", 0))
+            is_woa = getattr(mx6_st, "key", None) == ("wo_a",) or getattr(mx6_st, "name", None) == "wo_a"
+            if is_woa:
+                if include_woa and n_mx % 4 == 0:
+                    _add_if_valid(k_mx, n_mx // 4)
+            else:
+                _add_if_valid(k_mx, n_mx)
+            continue
+
         w = getattr(mod, "weight", None)
         if w is None or not isinstance(w, torch.Tensor):
             continue
         if w.ndim == 2 and w.dtype == torch.float8_e4m3fn and hasattr(mod, "weight_scale"):
-            n, k = int(w.shape[0]), int(w.shape[1])
-            if (
-                k >= 128
-                and n >= 32
-                and k % 32 == 0
-                and k <= 8192
-                and n <= 32768
-                and (k, n) not in KEEP_B12X_SHAPES
-            ):
-                shapes.add((k, n))
+            _add_if_valid(int(w.shape[1]), int(w.shape[0]))
         elif include_woa and w.ndim == 3 and int(w.shape[0]) == 4:
             # wo_a grouped projection [4, o_lora_rank=1024, k=4096] (may still be bf16 before first call)
-            n, k = int(w.shape[1]), int(w.shape[2])
-            if k >= 128 and n >= 32 and k % 32 == 0 and k <= 8192 and n <= 32768:
-                shapes.add((k, n))
+            _add_if_valid(int(w.shape[2]), int(w.shape[1]))
     return sorted(shapes)
 
 
@@ -718,7 +845,11 @@ def _install_dense() -> str:
             return orig_apply(self, layer, x, bias)
 
         weight = layer.weight
-        n, k = int(weight.shape[0]), int(weight.shape[1])
+        mx6_st = getattr(layer, "_dsv41_mxfp6", None)
+        if weight.numel() == 0 and mx6_st is not None:
+            n, k = int(mx6_st.n), int(mx6_st.k)
+        else:
+            n, k = int(weight.shape[0]), int(weight.shape[1])
         qa = as_quantized_activation(x, self.input_quant_key())
         if qa is not None:
             input_mxfp8, input_scale = qa.data, qa.scale
@@ -735,23 +866,70 @@ def _install_dense() -> str:
             return orig_apply(self, layer, x, bias)
 
         try:
-            if qa is None:
-                input_mxfp8, input_scale = mxfp8_e4m3_quantize(
-                    x.view(-1, k), is_sf_swizzled_layout=True
-                )
             m_bucket = select_cudnn_bucket(m)
-            a_pad, sf_pad = pad_mxfp8_for_cudnn(input_mxfp8, input_scale, m, m_bucket, k)
-            w_contig = weight if weight.is_contiguous() else weight.contiguous()
-            w_scale = layer.weight_scale
-            output_pad = vllm_flashinfer.mm_mxfp8(
-                a_pad,
-                w_contig.t(),
-                sf_pad,
-                w_scale,
-                out_dtype=out_dtype,
-                backend="cudnn",
-            )
-            output = output_pad[:m]
+            if weight.numel() == 0 and mx6_st is not None:
+                w_contig, w_scale = mx6_st.materialize_mxfp8(swizzle_128x4=True)
+            else:
+                w_contig = weight if weight.is_contiguous() else weight.contiguous()
+                w_scale = layer.weight_scale
+
+            if should_subtile_m(m, m_bucket, k, n):
+                import flashinfer
+
+                w_t = w_contig.t()
+                output = torch.empty((m, n), dtype=out_dtype, device=x.device if qa is None else input_mxfp8.device)
+                if qa is None:
+                    x2d = x.view(-1, k)
+                    for r0, r1, chunk_bucket in plan_m_subtiles(m):
+                        c_mx, c_sf = mxfp8_e4m3_quantize(x2d[r0:r1], is_sf_swizzled_layout=True)
+                        a_chunk, sf_chunk = pad_mxfp8_for_cudnn(c_mx, c_sf, r1 - r0, chunk_bucket, k)
+                        if r1 - r0 == chunk_bucket:
+                            flashinfer.mm_mxfp8(
+                                a_chunk, w_t, sf_chunk, w_scale,
+                                out=output[r0:r1], out_dtype=out_dtype, backend="cudnn",
+                            )
+                        else:
+                            out_chunk = flashinfer.mm_mxfp8(
+                                a_chunk, w_t, sf_chunk, w_scale,
+                                out_dtype=out_dtype, backend="cudnn",
+                            )
+                            output[r0:r1].copy_(out_chunk[: r1 - r0])
+                else:
+                    a_pad, sf_pad = pad_mxfp8_for_cudnn(input_mxfp8, input_scale, m, m_bucket, k)
+                    for r0, r1, chunk_bucket in plan_m_subtiles(m):
+                        a_chunk, sf_chunk = slice_mxfp8_subtile(
+                            a_pad, sf_pad, r0, r1, chunk_bucket, m_bucket, k
+                        )
+                        if r1 - r0 == chunk_bucket:
+                            flashinfer.mm_mxfp8(
+                                a_chunk, w_t, sf_chunk, w_scale,
+                                out=output[r0:r1], out_dtype=out_dtype, backend="cudnn",
+                            )
+                        else:
+                            out_chunk = flashinfer.mm_mxfp8(
+                                a_chunk, w_t, sf_chunk, w_scale,
+                                out_dtype=out_dtype, backend="cudnn",
+                            )
+                            output[r0:r1].copy_(out_chunk[: r1 - r0])
+                if not _STATE["dense_checked"] and qa is None:
+                    input_mxfp8, input_scale = mxfp8_e4m3_quantize(
+                        x.view(-1, k), is_sf_swizzled_layout=True
+                    )
+            else:
+                if qa is None:
+                    input_mxfp8, input_scale = mxfp8_e4m3_quantize(
+                        x.view(-1, k), is_sf_swizzled_layout=True
+                    )
+                a_pad, sf_pad = pad_mxfp8_for_cudnn(input_mxfp8, input_scale, m, m_bucket, k)
+                output_pad = vllm_flashinfer.mm_mxfp8(
+                    a_pad,
+                    w_contig.t(),
+                    sf_pad,
+                    w_scale,
+                    out_dtype=out_dtype,
+                    backend="cudnn",
+                )
+                output = output_pad[:m]
             if not _STATE["dense_checked"]:
                 ref = vllm_flashinfer.mm_mxfp8(
                     input_mxfp8,

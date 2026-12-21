@@ -287,7 +287,12 @@ def _local_lmhead_topk_allgather(spec, sample_hidden, k_local: int):
     lm_head = spec.model.lm_head
     lp = spec.model.logits_processor
     normed = spec.model.model.norm(sample_hidden)
-    local_logits = lm_head.quant_method.apply(lm_head, normed, None)
+    local_logits = None
+    if os.environ.get("DSV41_DRAFT_MXFP4", "0") == "1":
+        import dense_gemv_mxfp6 as _dg_mx6
+        local_logits = _dg_mx6.apply_draft_lmhead_local(spec.model, normed)
+    if local_logits is None:
+        local_logits = lm_head.quant_method.apply(lm_head, normed, None)
     if lp.scale != 1.0:
         local_logits = local_logits * lp.scale
 

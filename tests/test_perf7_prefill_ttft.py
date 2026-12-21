@@ -163,9 +163,9 @@ class TrackA1PrefillMxfp8CudnnTests(unittest.TestCase):
             self.assertEqual(pmc.select_mm_backend(m, 5120, 1856), "auto")
         # CUDA graph capture -> never cudnn
         self.assertEqual(pmc.select_mm_backend(8188, 5120, 1856, is_capturing=True), "auto")
-        # engram_wkv stays on b12x (empirically faster at M=8188/4096)
-        self.assertEqual(pmc.select_mm_backend(8188, 6144, 12800), "auto")
-        self.assertEqual(pmc.select_mm_backend(8188, 6144, 25600), "auto")
+        # engram_wkv routes to cuDNN at M>=512 (20.5ms b12x -> ~5.2ms cuDNN on 1214 64K prefill)
+        self.assertEqual(pmc.select_mm_backend(8188, 6144, 12800), "cudnn")
+        self.assertEqual(pmc.select_mm_backend(8188, 6144, 25600), "cudnn")
         # Disarmed -> auto
         self.assertEqual(pmc.select_mm_backend(8188, 5120, 1856, armed=False), "auto")
 
@@ -267,9 +267,9 @@ class TrackC1MlaPrefillFusedF8Tests(unittest.TestCase):
             txt = (PATCH / fname).read_text(encoding="utf-8")
             self.assertIn("NVIDIA CORPORATION & AFFILIATES", txt)
             self.assertIn("BSD-3-Clause", txt)
-        # Production Cand B MUST preserve USE_L2_HINT=true (evict_first)
+        # SWA main cache uses L2 cache-normal (false) for adjacent-token reuse; sparse extra keeps evict_first (true)
         cuh_txt = (PATCH / "mla_prefill_fused_f8.cuh").read_text(encoding="utf-8")
-        self.assertIn("io_bulk_gather_tile<MT, PAGE_BLOCK_SIZE, true>", cuh_txt)
+        self.assertIn("io_bulk_gather_tile<MT, PAGE_BLOCK_SIZE, false>", cuh_txt)
         self.assertIn("io_bulk_gather_tile<MT, PAGE_BLOCK_SIZE_EXTRA, true>", cuh_txt)
         # Production launcher MUST use current CUDA stream and reinterpret_cast for float8_e4m3fn
         cu_txt = (PATCH / "mla_prefill_fused_f8.cu").read_text(encoding="utf-8")

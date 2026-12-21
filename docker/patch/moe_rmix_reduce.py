@@ -69,6 +69,45 @@ def _check_layout(layer, experts):
         raise ValueError("unsupported per-expert mixed-K layout")
     layer._dsv41_rmix_layout = gu, dn, a, b, experts
     layer._dsv41_rmix_pairs = None
+    layer._dsv41_rmix_k_masks = None
+    layer._dsv41_rmix_k_masks_src = None
+    layer._dsv41_rmix_k_masks_reg = None
+
+
+def _k_masks(layer):
+    # Compute and cache 3-bit K-bucket masks (gu_mask, dn_mask) from CPU metadata.
+    gu, dn = layer._exl3_k_gu_list, layer._exl3_k_d_list
+    src = getattr(layer, "_dsv41_rmix_k_masks_src", None)
+    cached = getattr(layer, "_dsv41_rmix_k_masks", None)
+    if cached is not None and src is not None and src[0] is gu and src[1] is dn:
+        return cached
+    gu_mask = 0
+    for k in gu:
+        ki = int(k)
+        if ki not in (2, 3, 4):
+            raise ValueError(f"unsupported mixed-K gu value {k!r}")
+        gu_mask |= 1 << (ki - 2)
+    dn_mask = 0
+    for k in dn:
+        ki = int(k)
+        if ki not in (2, 3, 4):
+            raise ValueError(f"unsupported mixed-K d value {k!r}")
+        dn_mask |= 1 << (ki - 2)
+    masks = (gu_mask, dn_mask)
+    layer._dsv41_rmix_k_masks = masks
+    layer._dsv41_rmix_k_masks_src = (gu, dn)
+    return masks
+
+
+def _ensure_registered(mod, layer, gu_mask, dn_mask):
+    # moe_prefill_tc_rmix_split preserves its 25-arg ABI and reads masks from the C++ registry.
+    a, b = layer._exl3_k_gu_arr, layer._exl3_k_d_arr
+    reg = getattr(layer, "_dsv41_rmix_k_masks_reg", None)
+    if (reg is not None and reg[0] is mod and reg[1] is a and reg[2] is b
+            and reg[3] == gu_mask and reg[4] == dn_mask):
+        return
+    mod.register_rmix_k_mask(a, b, gu_mask, dn_mask)
+    layer._dsv41_rmix_k_masks_reg = (mod, a, b, gu_mask, dn_mask)
 
 
 def _pairs(layer):
@@ -137,6 +176,8 @@ def _dispatch(mod, x, ids, weights, layer, experts, ptrs, lim, fixed, half, spli
                 a2, scales, work1, work2, ctrl, int(gu), int(dn), lim, 2,
             )
     else:
+        gu_mask, dn_mask = _k_masks(layer)
+        has_masks = callable(getattr(mod, "register_rmix_k_mask", None))
         order = torch.argsort(flat, stable=True)
         counts.zero_().scatter_add_(0, flat, ones)
         dn_rows = 64 if half else 128
@@ -147,12 +188,21 @@ def _dispatch(mod, x, ids, weights, layer, experts, ptrs, lim, fixed, half, spli
         if split:
             token = torch.div(order, topk, rounding_mode="floor").int()
             if target is not None:
-                mod.moe_prefill_tc_rmix_stripes(x, y, token, order.int(), *common, True, target)
+                if has_masks:
+                    mod.moe_prefill_tc_rmix_stripes(
+                        x, y, token, order.int(), *common, True, target, gu_mask, dn_mask)
+                else:
+                    mod.moe_prefill_tc_rmix_stripes(x, y, token, order.int(), *common, True, target)
                 return None
+            if has_masks:
+                _ensure_registered(mod, layer, gu_mask, dn_mask)
             mod.moe_prefill_tc_rmix_split(x, y, token, order.int() if fixed else token, *common, fixed)
         else:
             token = order if fixed else torch.div(order, topk, rounding_mode="floor")
-            mod.moe_prefill_tc_fp8_rmix(x, y, token.int(), *common)
+            if has_masks:
+                mod.moe_prefill_tc_fp8_rmix(x, y, token.int(), *common, gu_mask, dn_mask)
+            else:
+                mod.moe_prefill_tc_fp8_rmix(x, y, token.int(), *common)
     return y
 
 

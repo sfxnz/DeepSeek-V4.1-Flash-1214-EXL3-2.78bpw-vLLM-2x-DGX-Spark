@@ -46,6 +46,7 @@ LOG_ENGAGED = "dsv41: mla prefill fused f8 self-check ok"
 LOG_DISARMED = "dsv41: mla prefill fused f8 DISABLED ->"
 
 ENV = "DSV41_MLA_PREFILL_FUSED_F8"
+ENV_FAST = "DSV41_MLA_PREFILL_F8_FAST"
 ENV_MIN_M = "DSV41_MLA_PREFILL_FUSED_F8_MIN_M"
 DEFAULT_MIN_M = 512
 
@@ -70,6 +71,12 @@ _STATE: dict[str, Any] = {
 def enabled(env=None) -> bool:
     env = os.environ if env is None else env
     return (env.get(ENV, "0") or "0") == "1"
+
+
+def fast_enabled(env=None) -> bool:
+    env = os.environ if env is None else env
+    val = env.get(ENV_FAST, "1")
+    return (val or "1") != "0"
 
 
 def min_m(env=None) -> int:
@@ -463,6 +470,7 @@ def install() -> str:
                 swa_len_c = swa_lens_all[q_start:q_end].contiguous()
                 pos_c = positions[q_start:q_end].contiguous()
 
+                fast_flag = 1 if fast_enabled() else 0
                 if swa_only:
                     mod.launch_swa_fused_f8(
                         q_chunk,
@@ -476,6 +484,7 @@ def install() -> str:
                         scale_i32,
                         float(self.scale),
                         q_start,
+                        fast_flag,
                     )
                     _STATE["calls_swa"] += 1
                 else:
@@ -496,6 +505,7 @@ def install() -> str:
                         scale_i32,
                         float(self.scale),
                         q_start,
+                        fast_flag,
                     )
                     _STATE["calls_dual"] += 1
 
@@ -525,7 +535,8 @@ def install() -> str:
                 _STATE["checked"] = True
                 print(
                     f"dsv41: mla prefill fused f8 self-check ok (mode={'swa' if swa_only else 'dual'}, "
-                    f"M={m}, M_b={m_bucket}, f8_eq={f8_eq:.6f}, sf_eq={sf_eq:.6f}, min_m={_STATE['min_m']})",
+                    f"fast={1 if fast_enabled() else 0}, M={m}, M_b={m_bucket}, "
+                    f"f8_eq={f8_eq:.6f}, sf_eq={sf_eq:.6f}, min_m={_STATE['min_m']})",
                     flush=True,
                 )
 
@@ -551,19 +562,375 @@ def install() -> str:
     return f"SM120 sparse MLA fused inv-RoPE F8_128x4 armed (min_m={_STATE['min_m']}, tag={source_tag()})"
 
 
+def _pack_dsv4_kv_pages(torch, num_blocks: int, device, generator):
+    """Pack synthetic DSV4 footer-layout KV pages [num_blocks, 64, 1, 584] uint8 + FP32 truth."""
+    pbs = 64
+    total_toks = num_blocks * pbs
+    nope_raw = torch.randn((total_toks, 7, 64), dtype=torch.float32, device=device, generator=generator) * 0.8
+    amax = nope_raw.abs().amax(dim=-1, keepdim=True).clamp(min=1e-10)
+    raw_sc = amax / 448.0
+    bits = raw_sc.view(torch.int32)
+    exp = ((bits >> 23) & 0xFF)
+    exp = torch.where((bits & 0x7FFFFF) != 0, exp + 1, exp).clamp(max=254)
+    sc_fp32 = (exp << 23).view(torch.float32)
+    nope_q_f8 = (nope_raw / sc_fp32).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    nope_true = (nope_q_f8.float() * sc_fp32).reshape(total_toks, 448)
+
+    rope_bf16 = (
+        torch.randn((total_toks, 64), dtype=torch.float32, device=device, generator=generator) * 0.8
+    ).to(torch.bfloat16)
+
+    pages = torch.zeros((num_blocks, pbs * 584), dtype=torch.uint8, device=device)
+    data_region = pages[:, : pbs * 576].unflatten(1, (pbs, 576))
+    data_region[:, :, :448] = nope_q_f8.view(torch.uint8).reshape(num_blocks, pbs, 448)
+    data_region[:, :, 448:576] = rope_bf16.contiguous().view(torch.uint8).reshape(num_blocks, pbs, 128)
+
+    scale_region = pages[:, pbs * 576 :].unflatten(1, (pbs, 8))
+    scale_region[:, :, :7] = exp.squeeze(-1).to(torch.uint8).reshape(num_blocks, pbs, 7)
+
+    kv_paged = pages.view(num_blocks, pbs, 1, 584)
+    return kv_paged, nope_true, rope_bf16.float()
+
+
+def _dequant_f8_128x4_slice(torch, out_f8, scale_i32, row_start: int, row_end: int):
+    """Dequantize rows [row_start:row_end] of [4, M_bucket, 4096] FP8 + F8_128x4 scales to FP32."""
+    rows = torch.arange(row_start, row_end, device=out_f8.device, dtype=torch.int64)
+    m_tile = rows >> 7
+    m_quad = (rows >> 5) & 3
+    m_lane = rows & 31
+    k_tiles = torch.arange(32, device=out_f8.device, dtype=torch.int64)
+    idx = (
+        m_tile[:, None] * (32 * 128)
+        + k_tiles[None, :] * 128
+        + m_lane[:, None] * 4
+        + m_quad[:, None]
+    )  # [R, 32]
+    packed = scale_i32[:, idx]  # [4, R, 32] int32
+    sf_u8 = packed.view(torch.uint8).reshape(4, row_end - row_start, 128)  # 128 blocks of 32 dims
+    sf_f32 = (sf_u8.to(torch.int32) << 23).view(torch.float32)  # [4, R, 128]
+    vals = out_f8[:, row_start:row_end, :].float().reshape(4, row_end - row_start, 128, 32)
+    return (vals * sf_f32.unsqueeze(-1)).reshape(4, row_end - row_start, 4096)
+
+
+def _compare_dequant_metrics(torch, out_a, sf_a, out_b, sf_b, m: int, tile_rows: int = 256):
+    """Compute tiled FP32 cosine similarity and relative RMS between two fused F8 outputs."""
+    dot = 0.0
+    na2 = 0.0
+    nb2 = 0.0
+    diff2 = 0.0
+    for r0 in range(0, m, tile_rows):
+        r1 = min(r0 + tile_rows, m)
+        a = _dequant_f8_128x4_slice(torch, out_a, sf_a, r0, r1).double()
+        b = _dequant_f8_128x4_slice(torch, out_b, sf_b, r0, r1).double()
+        dot += float((a * b).sum().item())
+        na2 += float((a * a).sum().item())
+        nb2 += float((b * b).sum().item())
+        d = a - b
+        diff2 += float((d * d).sum().item())
+    cos = dot / max((na2 * nb2) ** 0.5, 1e-30)
+    rel_rms = (diff2 ** 0.5) / max(nb2 ** 0.5, 1e-30)
+    return cos, rel_rms
+
+
+def _pytorch_ref_mla_inv_rope(
+    torch,
+    q_bf16,
+    swa_nope_true,
+    swa_rope_true,
+    swa_idx,
+    swa_len,
+    extra_nope_true,
+    extra_rope_true,
+    extra_idx,
+    extra_len,
+    sink,
+    positions,
+    cos_sin,
+    sm_scale: float,
+):
+    """Independent FP32 PyTorch reference for SWA / Dual MLA + inverse-RoPE -> [4, M, 4096]."""
+    m = int(q_bf16.shape[0])
+    q_f = q_bf16.float()  # [M, 32, 512]
+    q_n = q_f[:, :, :448]
+    q_r = q_f[:, :, 448:]
+    out_list = []
+
+    for i in range(m):
+        sl = int(swa_len[i].item())
+        s_idx = swa_idx[i, :sl]
+        s_idx = s_idx[s_idx >= 0]
+        k_n_parts = [swa_nope_true[s_idx]]
+        k_r_parts = [swa_rope_true[s_idx]]
+        if extra_nope_true is not None and extra_idx is not None and extra_len is not None:
+            el = int(extra_len[i].item())
+            e_idx = extra_idx[i, :el]
+            e_idx = e_idx[e_idx >= 0]
+            k_n_parts.append(extra_nope_true[e_idx])
+            k_r_parts.append(extra_rope_true[e_idx])
+        k_n = torch.cat(k_n_parts, dim=0)  # [K, 448]
+        k_r = torch.cat(k_r_parts, dim=0)  # [K, 64]
+        logits = (q_n[i] @ k_n.T + q_r[i] @ k_r.T) * sm_scale  # [32, K]
+        if sink is not None:
+            m_val = torch.maximum(logits.amax(dim=-1, keepdim=True), sink[:, None])
+            w = torch.exp(logits - m_val)
+            denom = w.sum(dim=-1, keepdim=True) + torch.exp(sink[:, None] - m_val)
+        else:
+            m_val = logits.amax(dim=-1, keepdim=True)
+            w = torch.exp(logits - m_val)
+            denom = w.sum(dim=-1, keepdim=True)
+        p = w / denom.clamp(min=1e-30)
+        o_n = p @ k_n  # [32, 448]
+        o_r = p @ k_r  # [32, 64]
+        pos = int(positions[i].item())
+        cs = cos_sin[pos]
+        cos_v = cs[:32]
+        sin_v = cs[32:]
+        even = o_r[:, 0::2]
+        odd = o_r[:, 1::2]
+        r_even = even * cos_v + odd * sin_v
+        r_odd = odd * cos_v - even * sin_v
+        o_r_inv = torch.stack((r_even, r_odd), dim=-1).reshape(32, 64)
+        out_list.append(torch.cat((o_n, o_r_inv), dim=-1))
+
+    o_all = torch.stack(out_list, dim=0)  # [M, 32, 512]
+    return o_all.reshape(m, 4, 8, 512).permute(1, 0, 2, 3).reshape(4, m, 4096)
+
+
+def bench_mla_prefill(
+    m: int = 6144,
+    kv_len: int = 2048,
+    warmup: int = 5,
+    iters: int = 20,
+    ref_m: int = 64,
+    seed: int = 2026,
+) -> dict[str, Any]:
+    """Standalone GPU self-test and latency microbenchmark for SWA + Dual MLA fused F8.
+
+    Compares fast_mode=1 (FP16 hoisted-scale QK + SMEM XV rope) against fast_mode=0 (stock BF16)
+    at (M, kv_len) and verifies end-to-end numerical accuracy against a pure PyTorch FP32 reference.
+    """
+    import statistics
+    import torch
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("bench_mla_prefill requires a CUDA GPU")
+
+    device = torch.device("cuda")
+    mod = ext()
+    gen = torch.Generator(device=device)
+    gen.manual_seed(seed)
+
+    swa_topk = 128
+    sm_scale = 512.0 ** -0.5
+    m_bucket = ((m + 127) // 128) * 128
+    sf_cols = (m_bucket // 128) * 32 * 128
+
+    num_swa_blocks = max(64, (m + 63) // 64 + 4)
+    num_extra_blocks = max(64, (kv_len + 63) // 64 + 16)
+    swa_kv_paged, swa_nope_true, swa_rope_true = _pack_dsv4_kv_pages(torch, num_swa_blocks, device, gen)
+    extra_kv_paged, extra_nope_true, extra_rope_true = _pack_dsv4_kv_pages(
+        torch, num_extra_blocks, device, gen
+    )
+
+    q = (torch.randn((m, 32, 512), dtype=torch.float32, device=device, generator=gen) * 0.8).to(
+        torch.bfloat16
+    )
+    max_swa_tok = num_swa_blocks * 64
+    max_extra_tok = num_extra_blocks * 64
+    swa_idx = torch.randint(0, max_swa_tok, (m, swa_topk), dtype=torch.int32, device=device, generator=gen)
+    swa_len = torch.full((m,), swa_topk, dtype=torch.int32, device=device)
+    # Exercise tail masking + negative indices on the first few rows.
+    if m >= 8:
+        swa_len[:8] = torch.tensor([1, 7, 31, 64, 65, 96, 127, 128], dtype=torch.int32, device=device)
+        swa_idx[1, 3] = -1
+
+    extra_idx = torch.randint(
+        0, max_extra_tok, (m, kv_len), dtype=torch.int32, device=device, generator=gen
+    )
+    extra_len = torch.full((m,), kv_len, dtype=torch.int32, device=device)
+    if m >= 4 and kv_len >= 16:
+        extra_len[:4] = torch.tensor(
+            [16, min(64, kv_len), min(129, kv_len), min(512, kv_len)],
+            dtype=torch.int32,
+            device=device,
+        )
+        extra_idx[2, 5] = -1
+
+    sink = torch.randn((32,), dtype=torch.float32, device=device, generator=gen) * 0.5
+    positions = torch.arange(m, dtype=torch.int64, device=device)
+    angles = torch.randn((m + 16, 32), dtype=torch.float32, device=device, generator=gen)
+    cos_sin = torch.cat((torch.cos(angles), torch.sin(angles)), dim=-1).contiguous()
+
+    def _run_once(dual: bool, fast_mode: int):
+        out_f8 = torch.zeros((4, m_bucket, 4096), dtype=torch.float8_e4m3fn, device=device)
+        scale_i32 = torch.zeros((4, sf_cols), dtype=torch.int32, device=device)
+        if dual:
+            mod.launch_dual_fused_f8(
+                q, swa_kv_paged, swa_idx, swa_len,
+                extra_kv_paged, extra_idx, extra_len,
+                sink, positions, cos_sin, out_f8, scale_i32, sm_scale, 0, fast_mode,
+            )
+        else:
+            mod.launch_swa_fused_f8(
+                q, swa_kv_paged, swa_idx, swa_len,
+                sink, positions, cos_sin, out_f8, scale_i32, sm_scale, 0, fast_mode,
+            )
+        return out_f8, scale_i32
+
+    def _time_mode(dual: bool, fast_mode: int) -> float:
+        out_f8 = torch.zeros((4, m_bucket, 4096), dtype=torch.float8_e4m3fn, device=device)
+        scale_i32 = torch.zeros((4, sf_cols), dtype=torch.int32, device=device)
+        for _ in range(warmup):
+            if dual:
+                mod.launch_dual_fused_f8(
+                    q, swa_kv_paged, swa_idx, swa_len,
+                    extra_kv_paged, extra_idx, extra_len,
+                    sink, positions, cos_sin, out_f8, scale_i32, sm_scale, 0, fast_mode,
+                )
+            else:
+                mod.launch_swa_fused_f8(
+                    q, swa_kv_paged, swa_idx, swa_len,
+                    sink, positions, cos_sin, out_f8, scale_i32, sm_scale, 0, fast_mode,
+                )
+        torch.cuda.synchronize()
+        times = []
+        for _ in range(iters):
+            s_ev = torch.cuda.Event(enable_timing=True)
+            e_ev = torch.cuda.Event(enable_timing=True)
+            s_ev.record()
+            if dual:
+                mod.launch_dual_fused_f8(
+                    q, swa_kv_paged, swa_idx, swa_len,
+                    extra_kv_paged, extra_idx, extra_len,
+                    sink, positions, cos_sin, out_f8, scale_i32, sm_scale, 0, fast_mode,
+                )
+            else:
+                mod.launch_swa_fused_f8(
+                    q, swa_kv_paged, swa_idx, swa_len,
+                    sink, positions, cos_sin, out_f8, scale_i32, sm_scale, 0, fast_mode,
+                )
+            e_ev.record()
+            torch.cuda.synchronize()
+            times.append(float(s_ev.elapsed_time(e_ev)))
+        return statistics.median(times)
+
+    results: dict[str, Any] = {"tag": source_tag(), "m": m, "kv_len": kv_len}
+
+    for mode_name, is_dual in (("swa", False), ("dual", True)):
+        out0, sf0 = _run_once(is_dual, 0)
+        out1, sf1 = _run_once(is_dual, 1)
+        torch.cuda.synchronize()
+
+        f8_eq, sf_eq, finite = _check_fused_bytes(
+            torch, out1, out0, sf1.view(torch.uint8).reshape(4, -1), sf0.view(torch.uint8).reshape(4, -1)
+        )
+        cos_01, rms_01 = _compare_dequant_metrics(torch, out1, sf1, out0, sf0, m)
+
+        # Independent PyTorch FP32 reference check on first ref_m rows.
+        r_m = min(ref_m, m)
+        ref_o = _pytorch_ref_mla_inv_rope(
+            torch,
+            q[:r_m],
+            swa_nope_true,
+            swa_rope_true,
+            swa_idx[:r_m],
+            swa_len[:r_m],
+            extra_nope_true if is_dual else None,
+            extra_rope_true if is_dual else None,
+            extra_idx[:r_m] if is_dual else None,
+            extra_len[:r_m] if is_dual else None,
+            sink,
+            positions[:r_m],
+            cos_sin,
+            sm_scale,
+        )
+        fast_deq = _dequant_f8_128x4_slice(torch, out1, sf1, 0, r_m).double()
+        orig_deq = _dequant_f8_128x4_slice(torch, out0, sf0, 0, r_m).double()
+        ref_d = ref_o.double()
+        cos_ref_fast = float(
+            (fast_deq * ref_d).sum().item()
+            / max(((fast_deq * fast_deq).sum() * (ref_d * ref_d).sum()).sqrt().item(), 1e-30)
+        )
+        rms_ref_fast = float(
+            (fast_deq - ref_d).pow(2).sum().sqrt().item()
+            / max(ref_d.pow(2).sum().sqrt().item(), 1e-30)
+        )
+        cos_ref_orig = float(
+            (orig_deq * ref_d).sum().item()
+            / max(((orig_deq * orig_deq).sum() * (ref_d * ref_d).sum()).sqrt().item(), 1e-30)
+        )
+        rms_ref_orig = float(
+            (orig_deq - ref_d).pow(2).sum().sqrt().item()
+            / max(ref_d.pow(2).sum().sqrt().item(), 1e-30)
+        )
+
+        ms_orig = _time_mode(is_dual, 0)
+        ms_fast = _time_mode(is_dual, 1)
+        speedup = ms_orig / max(ms_fast, 1e-9)
+        pct_cut = (1.0 - ms_fast / max(ms_orig, 1e-9)) * 100.0
+
+        results[mode_name] = {
+            "finite": finite,
+            "f8_eq": f8_eq,
+            "sf_eq": sf_eq,
+            "cos_vs_orig": cos_01,
+            "rms_vs_orig": rms_01,
+            "cos_vs_fp32_ref_fast": cos_ref_fast,
+            "rms_vs_fp32_ref_fast": rms_ref_fast,
+            "cos_vs_fp32_ref_orig": cos_ref_orig,
+            "rms_vs_fp32_ref_orig": rms_ref_orig,
+            "ms_orig": ms_orig,
+            "ms_fast": ms_fast,
+            "speedup": speedup,
+            "pct_cut": pct_cut,
+        }
+        print(
+            f"[bench_mla_prefill] {mode_name.upper():4s} M={m} kv={kv_len if is_dual else swa_topk}: "
+            f"orig={ms_orig:.3f} ms  fast={ms_fast:.3f} ms  "
+            f"speedup={speedup:.3f}x ({pct_cut:+.1f}%) | "
+            f"vs_orig: finite={finite} f8_eq={f8_eq:.6f} sf_eq={sf_eq:.6f} "
+            f"cos={cos_01:.7f} rms={rms_01:.6f} | "
+            f"vs_fp32_ref: fast_cos={cos_ref_fast:.6f} fast_rms={rms_ref_fast:.5f} "
+            f"(orig_cos={cos_ref_orig:.6f} orig_rms={rms_ref_orig:.5f})",
+            flush=True,
+        )
+        assert finite, f"{mode_name}: non-finite FP8 output in fast_mode=1"
+        assert cos_01 >= 0.9999, f"{mode_name}: cos_vs_orig={cos_01} < 0.9999"
+        assert cos_ref_fast >= 0.996 and rms_ref_fast <= 0.08, (
+            f"{mode_name}: FP32 ref parity failed cos={cos_ref_fast} rms={rms_ref_fast}"
+        )
+
+    return results
+
+
 def _main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Prebuild SM120 sparse MLA fused inv-RoPE F8 extension")
-    ap.add_argument("--prebuild", type=str, required=True, help="Root directory for prebuilt .so (<dir>/<tag>/)")
+    ap = argparse.ArgumentParser(
+        description="Prebuild or benchmark SM120 sparse MLA fused inv-RoPE F8 extension"
+    )
+    ap.add_argument("--prebuild", type=str, default="", help="Root directory for prebuilt .so (<dir>/<tag>/)")
     ap.add_argument("--arch", type=str, default="121a", help="CUDA arch suffix (default 121a)")
+    ap.add_argument("--bench", action="store_true", help="Run standalone GPU parity + latency benchmark")
+    ap.add_argument("--m", type=int, default=6144, help="Token count M for --bench (default 6144)")
+    ap.add_argument("--kv-len", type=int, default=2048, help="Extra KV top-k length for Dual --bench (default 2048)")
+    ap.add_argument("--warmup", type=int, default=5, help="Warmup iterations for --bench")
+    ap.add_argument("--iters", type=int, default=20, help="Timed iterations for --bench")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args(argv)
 
-    tag = source_tag()
-    out_dir = Path(args.prebuild) / tag
-    mod = build(out_dir, MODULE_PREFIX + tag, arch=args.arch, verbose=args.verbose)
-    assert int(mod.ABI) == 1, f"unexpected ABI={mod.ABI}"
-    assert hasattr(mod, "launch_dual_fused_f8") and hasattr(mod, "launch_swa_fused_f8")
-    print(f"mla_prefill_fused_f8 prebuilt ok: tag={tag} dir={out_dir}", flush=True)
+    if not args.prebuild and not args.bench:
+        ap.error("must specify --prebuild <dir> and/or --bench")
+
+    if args.prebuild:
+        tag = source_tag()
+        out_dir = Path(args.prebuild) / tag
+        mod = build(out_dir, MODULE_PREFIX + tag, arch=args.arch, verbose=args.verbose)
+        assert int(mod.ABI) == 1, f"unexpected ABI={mod.ABI}"
+        assert hasattr(mod, "launch_dual_fused_f8") and hasattr(mod, "launch_swa_fused_f8")
+        print(f"mla_prefill_fused_f8 prebuilt ok: tag={tag} dir={out_dir}", flush=True)
+
+    if args.bench:
+        bench_mla_prefill(m=args.m, kv_len=args.kv_len, warmup=args.warmup, iters=args.iters)
+
     return 0
 
 

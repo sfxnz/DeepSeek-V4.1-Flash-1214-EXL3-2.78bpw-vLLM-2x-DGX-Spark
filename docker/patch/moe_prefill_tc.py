@@ -163,6 +163,24 @@ def fp8_mode(env=None) -> int:
     return val
 
 
+def gu128_mode(env=None) -> int:
+    """DSV41_MOE_PREFILL_GU128: 0=pure gu64, 1=hybrid gu64+gu128 (default), 2=pure gu128."""
+    env = os.environ if env is None else env
+    raw = (env.get("DSV41_MOE_PREFILL_GU128", "") or "").strip()
+    if raw == "":
+        return 1
+    if raw == "0":
+        return 0
+    if raw == "2":
+        return 2
+    return 1
+
+
+def gu128_enabled(env=None) -> bool:
+    """True when DSV41_MOE_PREFILL_GU128 is non-zero (1=hybrid default, 2=pure gu128)."""
+    return gu128_mode(env) != 0
+
+
 def min_rows(env=None) -> int:
     env = os.environ if env is None else env
     return max(9, int(env.get("DSV41_MOE_PREFILL_TC_MIN_ROWS", "") or DEFAULT_MIN_ROWS))
@@ -332,6 +350,34 @@ def fuse_shared_enabled(env=None) -> bool:
     return raw == "1"
 
 
+def rmix_k_masks(layer) -> tuple[int, int]:
+    """Compute and cache 3-bit K-bucket masks (gu_mask, dn_mask) from CPU expert K lists."""
+    gu = getattr(layer, "_exl3_k_gu_list", None)
+    dn = getattr(layer, "_exl3_k_d_list", None)
+    if gu is None or dn is None:
+        return 7, 7
+    src = getattr(layer, "_dsv41_rmix_k_masks_src", None)
+    cached = getattr(layer, "_dsv41_rmix_k_masks", None)
+    if cached is not None and src is not None and src[0] is gu and src[1] is dn:
+        return cached
+    gu_mask = 0
+    for k in gu:
+        ki = int(k)
+        if ki not in (2, 3, 4):
+            raise ValueError(f"unsupported mixed-K gu value {k!r}")
+        gu_mask |= 1 << (ki - 2)
+    dn_mask = 0
+    for k in dn:
+        ki = int(k)
+        if ki not in (2, 3, 4):
+            raise ValueError(f"unsupported mixed-K d value {k!r}")
+        dn_mask |= 1 << (ki - 2)
+    masks = (gu_mask, dn_mask)
+    layer._dsv41_rmix_k_masks = masks
+    layer._dsv41_rmix_k_masks_src = (gu, dn)
+    return masks
+
+
 def run(mod, x2d, ids, weights, layer, inners, expert_map, limit, map_topk_to_local, acc_out=None):
     """fp32 or bf16 [T, hidden] routed output (accumulating into acc_out when safe and BF16)."""
     import torch
@@ -372,16 +418,26 @@ def run(mod, x2d, ids, weights, layer, inners, expert_map, limit, map_topk_to_lo
     lim = float(limit) if (limit is not None and limit > 0) else 0.0
     mode = int(_STATE["fp8_mode"])
     if getattr(layer, "_exl3_is_rmix", False):
+        gu_mask, dn_mask = rmix_k_masks(layer)
+        gu_rows = 128 if (gu128_enabled() and callable(getattr(mod, "gu128_enabled", None))) else 64
         a2 = torch.empty(slots, inter, dtype=torch.uint8, device=dev)
         a2_scale = torch.empty(inter // 128, slots, dtype=torch.float32, device=dev)
-        items1_rmix = torch.empty(3 * 4 * (-(-slots // 64) + n_exp), dtype=torch.int32, device=dev)
+        items1_rmix = torch.empty(3 * 4 * (-(-slots // gu_rows) + n_exp), dtype=torch.int32, device=dev)
         items2_rmix = torch.empty(3 * 4 * (-(-slots // 128) + n_exp), dtype=torch.int32, device=dev)
         ctrl_rmix = torch.empty(12, dtype=torch.int32, device=dev)
-        mod.moe_prefill_tc_fp8_rmix(
-            x2d.contiguous(), out, token_sorted, weight_sorted.contiguous(), counts,
-            *(p[n] for n in PTR_NAMES), layer._exl3_k_gu_arr, layer._exl3_k_d_arr,
-            a2, a2_scale, items1_rmix, items2_rmix, ctrl_rmix, lim, mode,
-        )
+        if callable(getattr(mod, "register_rmix_k_mask", None)):
+            mod.moe_prefill_tc_fp8_rmix(
+                x2d.contiguous(), out, token_sorted, weight_sorted.contiguous(), counts,
+                *(p[n] for n in PTR_NAMES), layer._exl3_k_gu_arr, layer._exl3_k_d_arr,
+                a2, a2_scale, items1_rmix, items2_rmix, ctrl_rmix, lim, mode,
+                gu_mask, dn_mask,
+            )
+        else:
+            mod.moe_prefill_tc_fp8_rmix(
+                x2d.contiguous(), out, token_sorted, weight_sorted.contiguous(), counts,
+                *(p[n] for n in PTR_NAMES), layer._exl3_k_gu_arr, layer._exl3_k_d_arr,
+                a2, a2_scale, items1_rmix, items2_rmix, ctrl_rmix, lim, mode,
+            )
         return out
     if mode in (1, 2):
         if mode == 1:
@@ -585,7 +641,11 @@ def install() -> str:
                 _disarm("rmix self-check produced non-finite values")
                 return False
             _STATE["verify_left"] = 0
-            print("dsv41: moe prefill tc self-check ok (rmix 3-bucket fp8=1 finite check)", flush=True)
+            if callable(getattr(mod, "gu128_mode", None)):
+                gu128_tag = gu128_mode()
+            else:
+                gu128_tag = int(gu128_enabled() and callable(getattr(mod, "gu128_enabled", None)))
+            print(f"dsv41: moe prefill tc self-check ok (rmix 3-bucket fp8=1 gu128={gu128_tag} finite check)", flush=True)
             return True
         x, ids, w = synthetic_case(len(inners), int(x2d.shape[1]), x2d.dtype, x2d.device)
         out = run(mod, x, ids, w, layer, inners, None, limit, map_local)
@@ -594,7 +654,7 @@ def install() -> str:
         if not ok:
             _disarm(f"self-check vs stock failed ({detail})")
             return False
-        fp8_tag = f", fp8={_STATE['fp8_mode']}" if _STATE["fp8_mode"] else ""
+        fp8_tag = f", fp8={_STATE['fp8_mode']}, gu128={gu128_mode()}" if _STATE["fp8_mode"] else ""
         print(f"dsv41: moe prefill tc self-check ok (synthetic 256 rows vs stock: {detail}; "
               f"K_gu/K_d {layer._exl3_k}/{layer._exl3_k_d}; min rows {_STATE['min_rows']}, "
               f"verify {_STATE['verify_left']}, out={'bf16' if _STATE['bf16_out'] else 'fp32'}{fp8_tag})", flush=True)
@@ -804,14 +864,257 @@ def _install_fuse_shared_hooks(exl3) -> str:
     return "; fuse_shared armed"
 
 
+def bench_gu128(
+    tokens: int = 6144,
+    hidden: int = 5120,
+    inter: int = 1152,
+    n_exp: int = 384,
+    topk: int = 6,
+    zipf_alpha: float = 0.70,
+    warmup: int = 3,
+    iters: int = 10,
+    limit: float = 0.0,
+    device: str = "cuda",
+) -> dict:
+    """Standalone GPU parity and timing A/B across GU128=0 (pure 64), GU128=2 (pure 128), and GU128=1 (hybrid)."""
+    import torch
+
+    mod = ext()
+    if not callable(getattr(mod, "gu128_mode", None)):
+        raise RuntimeError("compiled extension does not export gu128_mode (rebuild required)")
+    dev = torch.device(device)
+    g = torch.Generator(device="cpu")
+    g.manual_seed(1214)
+    g_dev = torch.Generator(device=dev)
+    g_dev.manual_seed(1214)
+
+    k_gu_list = [2 + (e % 3) for e in range(n_exp)]
+    k_d_list = [2 + ((e + 1) % 3) for e in range(n_exp)]
+    k_gu_arr = torch.tensor(k_gu_list, dtype=torch.uint8, device=dev)
+    k_d_arr = torch.tensor(k_d_list, dtype=torch.uint8, device=dev)
+    gu_mask = 0
+    for k in k_gu_list:
+        gu_mask |= 1 << (k - 2)
+    dn_mask = 0
+    for k in k_d_list:
+        dn_mask |= 1 << (k - 2)
+
+    # Synthetic EXL3 MCG trellis weights and Hadamard sign/scale vectors per expert.
+    h16, i16 = hidden // 16, inter // 16
+    gate_t_l, gate_suh_l, gate_svh_l = [], [], []
+    up_t_l, up_suh_l, up_svh_l = [], [], []
+    dn_t_l, dn_suh_l, dn_svh_l = [], [], []
+    for e in range(n_exp):
+        kg, kd = k_gu_list[e], k_d_list[e]
+        gate_t_l.append(torch.randint(-32768, 32768, (h16, i16, 16 * kg), generator=g_dev, dtype=torch.int16, device=dev))
+        up_t_l.append(torch.randint(-32768, 32768, (h16, i16, 16 * kg), generator=g_dev, dtype=torch.int16, device=dev))
+        dn_t_l.append(torch.randint(-32768, 32768, (i16, h16, 16 * kd), generator=g_dev, dtype=torch.int16, device=dev))
+        gate_suh_l.append((torch.randint(0, 2, (hidden,), generator=g_dev, device=dev) * 2 - 1).to(torch.float16))
+        up_suh_l.append((torch.randint(0, 2, (hidden,), generator=g_dev, device=dev) * 2 - 1).to(torch.float16))
+        dn_suh_l.append((torch.randint(0, 2, (inter,), generator=g_dev, device=dev) * 2 - 1).to(torch.float16))
+        gate_svh_l.append((torch.randn(inter, generator=g_dev, device=dev) * 0.05).to(torch.float16))
+        up_svh_l.append((torch.randn(inter, generator=g_dev, device=dev) * 0.05).to(torch.float16))
+        dn_svh_l.append((torch.randn(hidden, generator=g_dev, device=dev) * 0.05).to(torch.float16))
+
+    def _ptrs(tensors):
+        return torch.tensor([t.data_ptr() for t in tensors], dtype=torch.int64, device=dev)
+
+    ptrs = (
+        _ptrs(gate_t_l), _ptrs(gate_suh_l), _ptrs(gate_svh_l),
+        _ptrs(up_t_l), _ptrs(up_suh_l), _ptrs(up_svh_l),
+        _ptrs(dn_t_l), _ptrs(dn_suh_l), _ptrs(dn_svh_l),
+    )
+
+    def _run_once(x, local, weights, gmode: int, lim: float):
+        prev = os.environ.get("DSV41_MOE_PREFILL_GU128")
+        os.environ["DSV41_MOE_PREFILL_GU128"] = str(gmode)
+        try:
+            t_rows = int(x.shape[0])
+            slots = int(local.numel())
+            order = torch.argsort(local, stable=True)
+            counts = torch.zeros(n_exp + 1, dtype=torch.long, device=dev)
+            counts.scatter_add_(0, local, torch.ones_like(local))
+            tok_s = torch.div(order, topk, rounding_mode="floor").to(torch.int32)
+            w_s = weights.reshape(-1).to(torch.float16)[order].contiguous()
+            out = torch.zeros(t_rows, hidden, dtype=torch.float32, device=dev)
+            a2 = torch.zeros(slots, inter, dtype=torch.uint8, device=dev)
+            a2_scale = torch.zeros(inter // 128, slots, dtype=torch.float32, device=dev)
+            gu_rows = 128 if gmode != 0 else 64
+            it1 = torch.empty(3 * 4 * (-(-slots // gu_rows) + n_exp), dtype=torch.int32, device=dev)
+            it2 = torch.empty(3 * 4 * (-(-slots // 128) + n_exp), dtype=torch.int32, device=dev)
+            ctrl = torch.empty(12, dtype=torch.int32, device=dev)
+            mod.moe_prefill_tc_fp8_rmix(
+                x, out, tok_s, w_s, counts, *ptrs, k_gu_arr, k_d_arr,
+                a2, a2_scale, it1, it2, ctrl, lim, 1, gu_mask, dn_mask,
+            )
+            return out, a2, a2_scale
+        finally:
+            if prev is None:
+                os.environ.pop("DSV41_MOE_PREFILL_GU128", None)
+            else:
+                os.environ["DSV41_MOE_PREFILL_GU128"] = prev
+
+    def _make_edge(edge_counts):
+        edge_ids = []
+        for idx, cnt in enumerate(edge_counts):
+            edge_ids.extend([idx % n_exp] * cnt)
+        edge_ids.extend([n_exp] * 7)  # invalid sentinel routes
+        pad = (-len(edge_ids)) % topk
+        edge_ids.extend([n_exp] * pad)
+        edge_t = len(edge_ids) // topk
+        edge_local = torch.tensor(edge_ids, dtype=torch.long, device=dev)
+        edge_x = (torch.randn(edge_t, hidden, generator=g) * 0.5).to(torch.bfloat16).to(dev).contiguous()
+        edge_w = (torch.rand(edge_t, topk, generator=g) + 0.05).to(dev)
+        return edge_x, edge_local, edge_w
+
+    # 1a. Mixed edge-case parity: 1, 63, 64, 65, 127, 128, 129, 192, 193, 256, 257 row chunks + invalid routes.
+    edge_x, edge_local, edge_w = _make_edge([1, 63, 64, 65, 127, 128, 129, 192, 193, 256, 257])
+    parity = {}
+    for lim_v in (0.0, 10.0):
+        out64, _, _ = _run_once(edge_x, edge_local, edge_w, 0, lim_v)
+        out_hyb, _, _ = _run_once(edge_x, edge_local, edge_w, 1, lim_v)
+        out128, _, _ = _run_once(edge_x, edge_local, edge_w, 2, lim_v)
+        ok_h, cos_h, rms_h = compare_fp8(out_hyb, out64)
+        ok_128, cos_128, rms_128 = compare_fp8(out128, out64)
+        parity[lim_v] = {
+            "hybrid_vs_64": {"ok": ok_h, "cos": cos_h, "rms_rel": rms_h},
+            "gu128_vs_64": {"ok": ok_128, "cos": cos_128, "rms_rel": rms_128},
+        }
+        if not ok_h or cos_h < 0.999:
+            raise RuntimeError(f"bench_gu128 hybrid parity failed (limit={lim_v}): cos={cos_h:.6f} rms_rel={rms_h:.6f}")
+        if not ok_128 or cos_128 < 0.999:
+            raise RuntimeError(f"bench_gu128 gu128 parity failed (limit={lim_v}): cos={cos_128:.6f} rms_rel={rms_128:.6f}")
+
+    # 1b. Exact boundary parity: all <=64 (empty it128 -> bit-exact to GU128=0) and all >64 (empty it64 -> bit-exact to GU128=2).
+    sm_x, sm_local, sm_w = _make_edge([1, 7, 16, 33, 63, 64])
+    _, a2_sm_0, sc_sm_0 = _run_once(sm_x, sm_local, sm_w, 0, 0.0)
+    _, a2_sm_1, sc_sm_1 = _run_once(sm_x, sm_local, sm_w, 1, 0.0)
+    if not torch.equal(a2_sm_1, a2_sm_0) or not torch.equal(sc_sm_1, sc_sm_0):
+        raise RuntimeError("bench_gu128 all-small (<=64) hybrid vs gu64 a2/scale mismatch")
+
+    lg_x, lg_local, lg_w = _make_edge([65, 96, 127, 128, 193, 256])
+    _, a2_lg_2, sc_lg_2 = _run_once(lg_x, lg_local, lg_w, 2, 0.0)
+    _, a2_lg_1, sc_lg_1 = _run_once(lg_x, lg_local, lg_w, 1, 0.0)
+    if not torch.equal(a2_lg_1, a2_lg_2) or not torch.equal(sc_lg_1, sc_lg_2):
+        raise RuntimeError("bench_gu128 all-large (>64) hybrid vs gu128 a2/scale mismatch")
+
+    # 2. Full-size timing A/B at realistic skewed Zipf E=384, T=6144, topk=6 routing.
+    x_bench = (torch.randn(tokens, hidden, generator=g) * 0.5).to(torch.bfloat16).to(dev).contiguous()
+    slots = tokens * topk
+    if zipf_alpha > 0.0:
+        ranks = torch.arange(1, n_exp + 1, dtype=torch.float64)
+        probs = ranks.pow(-zipf_alpha)
+        probs = probs / probs.sum()
+        # Shuffle expert ranks deterministically so hot experts span all K buckets (K=2, 3, 4).
+        perm = torch.randperm(n_exp, generator=g)
+        sampled = torch.multinomial(probs, slots, replacement=True, generator=g)
+        ids_bench = perm[sampled].to(torch.long).to(dev)
+    else:
+        ids_bench = torch.randint(0, n_exp, (slots,), generator=g, dtype=torch.long).to(dev)
+    w_bench = (torch.rand(tokens, topk, generator=g) + 0.05).to(dev)
+    order = torch.argsort(ids_bench, stable=True)
+    counts = torch.zeros(n_exp + 1, dtype=torch.long, device=dev)
+    counts.scatter_add_(0, ids_bench, torch.ones_like(ids_bench))
+    tok_s = torch.div(order, topk, rounding_mode="floor").to(torch.int32)
+    w_s = w_bench.reshape(-1).to(torch.float16)[order].contiguous()
+
+    cnt_cpu = counts[:n_exp].cpu().tolist()
+    exp_le64 = sum(1 for c in cnt_cpu if 0 < c <= 64)
+    exp_gt64 = sum(1 for c in cnt_cpu if c > 64)
+    items128_cnt = sum((c + 63) >> 7 for c in cnt_cpu)
+    items64_cnt = sum(1 for c in cnt_cpu if 0 < (c & 127) <= 64)
+    tok_in_128 = sum((c // 128) * 128 + (c % 128 if (c % 128) > 64 else 0) for c in cnt_cpu)
+
+    out_buf = torch.zeros(tokens, hidden, dtype=torch.bfloat16, device=dev)
+    a2_buf = torch.empty(slots, inter, dtype=torch.uint8, device=dev)
+    a2_sc_buf = torch.empty(inter // 128, slots, dtype=torch.float32, device=dev)
+    it1_64 = torch.empty(3 * 4 * (-(-slots // 64) + n_exp), dtype=torch.int32, device=dev)
+    it1_128 = torch.empty(3 * 4 * (-(-slots // 128) + n_exp), dtype=torch.int32, device=dev)
+    it2_buf = torch.empty(3 * 4 * (-(-slots // 128) + n_exp), dtype=torch.int32, device=dev)
+    ctrl_buf = torch.empty(12, dtype=torch.int32, device=dev)
+
+    def _time_mode(gmode: int) -> float:
+        prev = os.environ.get("DSV41_MOE_PREFILL_GU128")
+        os.environ["DSV41_MOE_PREFILL_GU128"] = str(gmode)
+        it1 = it1_128 if gmode != 0 else it1_64
+        try:
+            for _ in range(warmup):
+                out_buf.zero_()
+                mod.moe_prefill_tc_fp8_rmix(
+                    x_bench, out_buf, tok_s, w_s, counts, *ptrs, k_gu_arr, k_d_arr,
+                    a2_buf, a2_sc_buf, it1, it2_buf, ctrl_buf, limit, 1, gu_mask, dn_mask,
+                )
+            torch.cuda.synchronize()
+            t0 = torch.cuda.Event(enable_timing=True)
+            t1 = torch.cuda.Event(enable_timing=True)
+            t0.record()
+            for _ in range(iters):
+                out_buf.zero_()
+                mod.moe_prefill_tc_fp8_rmix(
+                    x_bench, out_buf, tok_s, w_s, counts, *ptrs, k_gu_arr, k_d_arr,
+                    a2_buf, a2_sc_buf, it1, it2_buf, ctrl_buf, limit, 1, gu_mask, dn_mask,
+                )
+            t1.record()
+            torch.cuda.synchronize()
+            return t0.elapsed_time(t1) / iters
+        finally:
+            if prev is None:
+                os.environ.pop("DSV41_MOE_PREFILL_GU128", None)
+            else:
+                os.environ["DSV41_MOE_PREFILL_GU128"] = prev
+
+    ms64 = _time_mode(0)
+    ms128 = _time_mode(2)
+    ms_hyb = _time_mode(1)
+    res = {
+        "tokens": tokens,
+        "hidden": hidden,
+        "inter": inter,
+        "n_exp": n_exp,
+        "topk": topk,
+        "zipf_alpha": zipf_alpha,
+        "exp_le64": exp_le64,
+        "exp_gt64": exp_gt64,
+        "items64": items64_cnt,
+        "items128": items128_cnt,
+        "tok_in_128_pct": 100.0 * tok_in_128 / max(slots, 1),
+        "gu64_total_ms": ms64,
+        "gu128_total_ms": ms128,
+        "hybrid_total_ms": ms_hyb,
+        "hybrid_vs_gu64": ms64 / max(ms_hyb, 1e-9),
+        "hybrid_vs_gu128": ms128 / max(ms_hyb, 1e-9),
+        "parity": parity,
+    }
+    print(
+        f"bench_gu128 (T={tokens}, H={hidden}, I={inter}, E={n_exp}, topk={topk}, zipf={zipf_alpha:.2f}; "
+        f"exp<=64={exp_le64}/{n_exp}, items64={items64_cnt}, items128={items128_cnt}, tok_in_128={res['tok_in_128_pct']:.1f}%): "
+        f"gu64(0)={ms64:.2f} ms, gu128(2)={ms128:.2f} ms, hybrid(1)={ms_hyb:.2f} ms "
+        f"(hybrid vs gu64={res['hybrid_vs_gu64']:.3f}x, vs gu128={res['hybrid_vs_gu128']:.3f}x); "
+        f"parity lim=0 hyb_cos={parity[0.0]['hybrid_vs_64']['cos']:.6f} rms={parity[0.0]['hybrid_vs_64']['rms_rel']:.5f}; "
+        f"lim=10 hyb_cos={parity[10.0]['hybrid_vs_64']['cos']:.6f} rms={parity[10.0]['hybrid_vs_64']['rms_rel']:.5f}; "
+        f"boundary exact ok",
+        flush=True,
+    )
+    return res
+
+
 def main(argv: list[str] | None = None) -> int:
     """Image build (docker/Dockerfile, docker/Dockerfile.e16): compile into <prebuild>/<source tag>/ without a GPU."""
     import argparse
 
     ap = argparse.ArgumentParser()
-    ap.add_argument("--prebuild", type=Path, required=True)
+    ap.add_argument("--prebuild", type=Path, default=None)
     ap.add_argument("--arch", default="121a")
+    ap.add_argument("--bench-gu128", action="store_true")
+    ap.add_argument("--tokens", type=int, default=6144)
+    ap.add_argument("--n-exp", type=int, default=384)
+    ap.add_argument("--zipf", type=float, default=0.70)
     args = ap.parse_args(argv)
+    if args.bench_gu128:
+        bench_gu128(tokens=args.tokens, n_exp=args.n_exp, zipf_alpha=args.zipf)
+        return 0
+    if args.prebuild is None:
+        ap.error("--prebuild is required unless --bench-gu128 is set")
     tag = source_tag()
     build(args.prebuild / tag, MODULE_PREFIX + tag, arch=args.arch, verbose=True)
     print(f"moe_prefill_tc prebuilt {args.prebuild / tag}")

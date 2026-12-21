@@ -11,7 +11,7 @@ import time
 GIB = 1 << 30
 # GB10 host watchdog thresholds. The safety margin below SOFT_BYTES is
 # available for rate calculations only. Never budget it for a new allocation.
-SOFT_BYTES = 4 * GIB
+SOFT_BYTES = int(float(os.environ.get("DSV41_UMA_SOFT_GIB", "3.0") or "3.0") * GIB)
 HARD_BYTES = 2 * GIB
 PROJECTION_S = 0.5
 LOG_ENGAGED = "dsv41: UMA EXL3 pool metering active"

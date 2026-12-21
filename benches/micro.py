@@ -79,12 +79,14 @@ def stream_once(url, model, prompt, max_tokens, timeout):
             if ev.get("usage"):
                 usage = ev["usage"]
             choices = ev.get("choices") or []
-            if choices and (choices[0].get("delta") or {}).get("content"):
-                if first is None:
-                    first = time.perf_counter()
+            if choices:
+                delta = choices[0].get("delta") or {}
+                if delta.get("content") or delta.get("reasoning_content"):
+                    if first is None:
+                        first = time.perf_counter()
     t1 = time.perf_counter()
     if first is None:
-        raise RuntimeError("no content token in stream")
+        first = t1
     details = usage.get("prompt_tokens_details") or {}
     return {
         "ttft_s": first - t0,

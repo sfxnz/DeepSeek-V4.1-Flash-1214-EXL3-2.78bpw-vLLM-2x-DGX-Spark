@@ -251,6 +251,17 @@ def _p_indexer_expanded_lazy():
 _patch("indexer_expanded_lazy", _p_indexer_expanded_lazy, required=True)
 
 
+def _p_indexer_grouped_splits():
+    import indexer_grouped_splits
+
+    if not indexer_grouped_splits.requested(_VLLM, os.environ):
+        raise _PatchSkip("DSV41_INDEXER_GROUPED_SPLITS is not 1")
+    return indexer_grouped_splits.install(_VLLM, _rewrite)
+
+
+_patch("indexer_grouped_splits", _p_indexer_grouped_splits, required=True)
+
+
 # 16-bit grayscale images (docker/patch/image_16bit_gray.py): Pillow clamps I;16 to 255 when it converts to an
 # 8-bit mode, so a 16-bit grayscale PNG reached the model almost white. DSV41_IMAGE_16BIT_GRAY=1 (run.sh default)
 # rewrites multimodal/image.py convert_image_mode and the V4.1 processor's load_image here, before anything
@@ -2145,6 +2156,35 @@ def _p_mla_prefill_fused_f8():
 
 _on_import("vllm.v1.worker.gpu.model_runner", "prefill_mxfp8_cudnn_prewarm", _p_prefill_mxfp8_cudnn_prewarm)
 _on_import("vllm.models.deepseek_v4_1.nvidia.flashinfer_sparse", "mla_prefill_fused_f8", _p_mla_prefill_fused_f8)
+
+
+def _p_dense_gemv_mxfp6():
+    import dense_gemv_mxfp6
+
+    if not (dense_gemv_mxfp6.enabled_from_env() or dense_gemv_mxfp6.draft_mxfp4_from_env()):
+        raise _PatchSkip("DSV41_DENSE_MXFP6 and DSV41_DRAFT_MXFP4 are 0")
+    return dense_gemv_mxfp6.install()
+
+
+def _p_mhc_prefill_rs2():
+    import mhc_prefill_rs2
+
+    if not mhc_prefill_rs2.enabled():
+        raise _PatchSkip("DSV41_PREFILL_RS2 is not 1")
+    return mhc_prefill_rs2.install()
+
+
+def _p_prefill_cudnn_fast():
+    import prefill_cudnn_fast
+
+    if not prefill_cudnn_fast.enabled():
+        raise _PatchSkip("DSV41_PREFILL_FAST_PAD is not 1")
+    return prefill_cudnn_fast.install()
+
+
+_on_import("vllm.v1.worker.gpu_worker", "dense_gemv_mxfp6_worker", _p_dense_gemv_mxfp6)
+_on_import("vllm.v1.worker.gpu_worker", "mhc_prefill_rs2", _p_mhc_prefill_rs2)
+_on_import("vllm.v1.worker.gpu_worker", "prefill_cudnn_fast", _p_prefill_cudnn_fast)
 
 
 # Perf7 Wave 2 Decode/Spec Track C1: Chained 2-block DSpark (mode1_b1_self_kv).

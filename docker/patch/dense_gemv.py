@@ -476,6 +476,10 @@ def _arm(ref_bf16, ref_quant, layer, scale_2d) -> None:
 def prepare(kernel, layer, scale_2d) -> None:
     """Hook at the end of FlashInferCutlassMxfp8LinearKernel.process_weights_after_loading."""
     layer._dsv41_gemv = None
+    if os.environ.get("DSV41_DENSE_MXFP6", "0") == "1" or os.environ.get("DSV41_DRAFT_MXFP4", "0") == "1":
+        import dense_gemv_mxfp6 as _dg_mx6
+        if _dg_mx6.prepare_from_dg(kernel, layer, scale_2d):
+            return
     if not enabled_from_env():
         return
 
@@ -495,6 +499,10 @@ def prepare(kernel, layer, scale_2d) -> None:
 def prepare_lmhead(method, layer, scale_2d) -> None:
     """Hook at the end of lmhead_mxfp8.Mxfp8LMHeadMethod.process_weights_after_loading."""
     layer._dsv41_gemv = None
+    if os.environ.get("DSV41_DENSE_MXFP6", "0") == "1":
+        import dense_gemv_mxfp6 as _dg_mx6
+        if _dg_mx6.prepare_lmhead_from_dg(method, layer, scale_2d):
+            return
     if not enabled_from_env():
         return
     _arm(lambda x: method.apply(layer, x), None, layer, scale_2d)
@@ -530,6 +538,11 @@ def _check_preq(armed: _Armed, layer, qa) -> bool:
 
 def maybe_apply(layer, x, bias):
     """Hook at the top of apply_weights / the lm_head apply: output, or None for b12x."""
+    if getattr(layer, "_dsv41_mxfp6", None) is not None:
+        import dense_gemv_mxfp6 as _dg_mx6
+        out = _dg_mx6.maybe_apply(layer, x, bias)
+        if out is not None:
+            return out
     armed = getattr(layer, "_dsv41_gemv", None)
     if armed is None:
         return None
@@ -670,6 +683,10 @@ def _woa_arm(wo_a, x8, xs, weight_scale, z, recipe):
 
 def woa_apply(wo_a, x8, xs, weight_scale, z, recipe) -> bool:
     """Hook before o_proj's fp8_einsum: True when z was filled (bit-identical), else False."""
+    if os.environ.get("DSV41_DENSE_MXFP6", "0") == "1":
+        import dense_gemv_mxfp6 as _dg_mx6
+        if _dg_mx6.woa_apply(wo_a, x8, xs, weight_scale, z, recipe):
+            return True
     st = getattr(wo_a, "_dsv41_gemv", None)
     if st is False:
         return False

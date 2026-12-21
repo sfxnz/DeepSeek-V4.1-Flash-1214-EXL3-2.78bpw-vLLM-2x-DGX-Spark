@@ -57,8 +57,17 @@ def _drop_page_cache(worker) -> None:
                 n += 1
             except OSError as exc:
                 print(f"[{MARK}] fadvise {f}: {exc!r}", flush=True)
+    try:
+        import gc
+        import torch
+
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
     print(
-        f"[{MARK}] dropped page cache of {n} shard files: "
+        f"[{MARK}] dropped page cache of {n} shard files (+cuda empty_cache): "
         f"MemFree {before:.2f}GiB -> {_mem_free_gib():.2f}GiB",
         flush=True,
     )
@@ -102,9 +111,27 @@ def install() -> bool:
         setattr(Worker, name, wrapped)
 
     # Before graph capture / warm-up is where the big KV + NCCL allocs land,
-    # and after load_model for the eager path. Idempotent by marker flags.
+    # and after load_model / after compile_or_warm_up_model to return freed FP8 slabs to UMA.
     _wrap("compile_or_warm_up_model", drop_before=True)
     _wrap("load_model", drop_before=False)
+    orig_compile = Worker.compile_or_warm_up_model
+
+    @functools.wraps(orig_compile)
+    def compile_with_post_trim(self, *args, **kwargs):
+        try:
+            return orig_compile(self, *args, **kwargs)
+        finally:
+            try:
+                import gc
+                import torch
+
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+    Worker.compile_or_warm_up_model = compile_with_post_trim
     Worker._dsv41_drop_page_cache = True
     print(f"[{MARK}] armed (fadvise DONTNEED on shards after weight load)", flush=True)
     return True

@@ -124,7 +124,11 @@ def layer_plans(layers, budget: int) -> list:
         if proj is None or getattr(nxt, "engram", None) is not None:
             out.append(None)
             continue
-        tensors = [t for t in (getattr(proj, "weight", None), getattr(proj, "weight_scale", None)) if t is not None]
+        mx = getattr(proj, "_dsv41_mxfp6", None)
+        if mx is not None and getattr(mx, "w_tile", None) is not None:
+            tensors = [mx.w_tile]
+        else:
+            tensors = [t for t in (getattr(proj, "weight", None), getattr(proj, "weight_scale", None)) if t is not None and t.numel() > 0]
         sizes = [t.numel() * t.element_size() for t in tensors]
         out.append([(t, n) for t, n in zip(tensors, split_budget(sizes, budget)) if n > 0] or None)
     return out

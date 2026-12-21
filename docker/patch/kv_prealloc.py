@@ -27,6 +27,7 @@ import math
 import os
 
 ENV_BYTES = "DSV41_KV_PREALLOC_BYTES"
+ENV_PACED_ZERO = "DSV41_KV_PACED_ZERO"
 LOG_ARMED = "dsv41: kv prealloc armed"
 LOG_REUSED = "dsv41: kv prealloc reused"
 LOG_DISABLED = "dsv41: kv prealloc DISABLED ->"
@@ -190,7 +191,6 @@ def _wrap_worker() -> None:
                 _STATE["buf"] = buf
                 _STATE["bytes"] = nbytes
                 _STATE["allocated"] = True
-                _wrap_zeros()
                 print(f"{LOG_ARMED} ({nbytes} B at {device})", flush=True)
             except Exception as exc:
                 print(f"{LOG_DISABLED} allocation ({exc!r})", flush=True)
@@ -199,6 +199,7 @@ def _wrap_worker() -> None:
             out = orig_load(self, *args, **kwargs)
         finally:
             if _STATE.get("buf") is not None:
+                _wrap_zeros()
                 _STATE["armed"] = True
         return out
 
@@ -206,10 +207,69 @@ def _wrap_worker() -> None:
     _STATE["installed"] = True
 
 
+def _install_paced_zero() -> str:
+    """Pace large int8 CUDA torch.zeros inside Worker.initialize_from_config.
+
+    Allocating 3-6 GiB via one torch.zeros faults physical UMA pages at >10 GiB/s,
+    which can trigger dgxgb10-memory-watchdog's rate*horizon projection even with
+    >4 GiB free. Zeroing in 256 MiB slices keeps peak fault rate <= 1.3 GiB/s.
+    """
+    import time
+    import torch
+    from vllm.v1.worker import gpu_worker as gw
+
+    Worker = getattr(gw, "Worker", None)
+    if Worker is None or not hasattr(Worker, "initialize_from_config"):
+        return "off"
+    orig_init = Worker.initialize_from_config
+    if getattr(orig_init, "_dsv41_kv_paced_zero", False):
+        return "already installed"
+
+    step_bytes = 256 * 1024 * 1024
+    min_bytes = 512 * 1024 * 1024
+
+    @wraps(orig_init)
+    def initialize_from_config(self, *args, **kwargs):
+        orig_zeros = torch.zeros
+
+        def paced_zeros(*z_args, **z_kwargs):
+            size = z_kwargs.get("size", z_args[0] if z_args else None)
+            dtype = z_kwargs.get("dtype")
+            device = z_kwargs.get("device")
+            numel = _numel(size)
+            if dtype is torch.int8 and _is_cuda(device) and numel >= min_bytes:
+                buf = torch.empty(size, dtype=dtype, device=device)
+                flat = buf.view(-1)
+                for off in range(0, numel, step_bytes):
+                    end = min(off + step_bytes, numel)
+                    flat[off:end].zero_()
+                    torch.cuda.synchronize()
+                    if end < numel:
+                        time.sleep(0.20)
+                print(
+                    f"dsv41: kv paced zero done ({numel} B in {(numel + step_bytes - 1) // step_bytes} slices)",
+                    flush=True,
+                )
+                return buf
+            return orig_zeros(*z_args, **z_kwargs)
+
+        torch.zeros = paced_zeros
+        try:
+            return orig_init(self, *args, **kwargs)
+        finally:
+            torch.zeros = orig_zeros
+
+    initialize_from_config._dsv41_kv_paced_zero = True
+    Worker.initialize_from_config = initialize_from_config
+    return "paced-zero armed"
+
+
 def install() -> str:
-    if not enabled():
-        return "off"
-    _wrap_worker()
-    if not _STATE["installed"]:
-        return "off"
-    return "armed"
+    if enabled():
+        _wrap_worker()
+        if not _STATE["installed"]:
+            return "off"
+        return "armed"
+    if (os.environ.get(ENV_PACED_ZERO, "0") or "0").strip() == "1":
+        return _install_paced_zero()
+    return "off"
