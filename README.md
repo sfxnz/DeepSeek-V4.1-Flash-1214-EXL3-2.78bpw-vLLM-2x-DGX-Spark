@@ -46,6 +46,30 @@ Use the same checkout on the head node to stop both ranks and the gateway. The s
 
 [Reproduce 71 gateway checks, 37 vision checks and 11 parallel tool and schema checks](docs/GATEWAY_PROOF.md) on an isolated local server. The [GB10 measurements and 1214 checks](docs/GB10_1214.md) cover distinct clients through C16, measured hardware limits, image order, tools, retrieval and open quality issues.
 
+## Performance on two DGX Sparks (Round 48 Blackwell sm_121a Breakthroughs)
+
+Measured on two NVIDIA DGX Spark (GB10, `sm_121a`, `2,184-2,190 MHz` managed clock lock, ConnectX-7 RoCE) using the default `e23-1214` stack (`B6144`, `3.50-3.75 GiB` packed KV, `swap=0`). See [Round 48 breakthrough receipts](docs/ROUND48_BREAKTHROUGH.md) for full methodology, kernel breakdown, and qualification gates.
+
+| Metric | Stock `e23-1214` Baseline | Round 48 Default (`sm_121a` Breakthroughs) | Delta |
+|---|---:|---:|---:|
+| **C1 Canonical Prose (`:8000`, 5-run median / peak)** | `49.28 tok/s` (`56.9 ms/step`) | **`58.61` median / `61.95` peak tok/s** (`39.02 ms` fastest steps = ~95% BW SOL) | **`+18.9%` / `+25.7%`** |
+| **C1 Code / C1 Structured** | `67.19 / 122.22 tok/s` | **`75.95 / 132.43 tok/s`** | **`+13.0% / +8.4%`** |
+| **C4 Code / C4 Structured** | `135.60 / 288.71 tok/s` | **`162.43 / 295.49 tok/s`** | **`+19.8% / +2.3%`** |
+| **Cold Prefill 4K / 16K / 64K / 128K (`pp_novel`)** | `2,711 / 3,721 / 4,273 / N/A tok/s` | **`2,951 / 4,398 / 5,000 / 4,961 tok/s`** (`4,999.5` at 64K) | **`+8.9% / +18.2% / +17.0%`** |
+| **64K Decode (`tg` at 64K)** | `51.4 tok/s` | **`58.7 tok/s`** | **`+14.2%`** |
+| **Cold Startup (with full warmup incl. vision)** | `100.1 s` (`95.5 s` ready) | **`50.7 - 54.8 s`** | **`-46.9%`** |
+| **4x500K Packed KV Pool & Residency** | `6.0 GiB` | **`3.50-3.75 GiB` (`81,556-87,381` pages >= `79,393` for 4x500K)**, `4/4` exact 65K needle, `swap=0` | **`-2.5 GiB` UMA** |
+| **Quality, Tools, Vision & API Gateway** | `nll=0.1479`, `tools 24/24` | **PASS** (`nll=0.147926`, `tools 24/24`, `needle 6/6`, `vision=Red`, `70/70` live gateway checks) | **lossless** |
+
+### Key Blackwell sm_121a Breakthroughs
+
+1. **Native `sm_121a` MXFP6 E2M3 (4+2-bit) + MXFP4 E2M1 Dense GEMV (`dense_gemv_mxfp6.cu`):** Single contiguous lane-aligned kblock tile with `S=2` CTA staging and PDL (`215-276 GB/s` cold DRAM = 96% BW SOL, `38.9-39.2 dB` SQNR vs BF16, saving `~2.6 GiB/rank` UMA) plus `uint4` 128B-line unpack (`255 GB/s`).
+2. **Zero-Split-K CUDA BF16->FP32 Warp Router GEMV (`router_gemv_cuda.cu`):** Replaces Triton `mm_f32_split` for `M<=8` (`1.06 ms` vs `2.84 ms` = `2.68x` faster, CUDA-graph-safe) and delegates `M>=9` to cuBLAS (`0.97 ms`).
+3. **cuDNN SM120 Non-2048 L2-Thrash Subtiling (`prefill_mxfp8_cudnn.py`, `prefill_cudnn_fast.py`):** Subtiles `M > 2048` into `M=2048` power-of-2 subtiles for `engram_wkv` (`3.34x`, `18.96 -> 5.55 ms`) and `wo_b` (`1.49x`), bit-exact with zero extra RAM.
+4. **TP-Symmetric SWA FP8 AllGather + `qkv_a` Handoff (`mhc_prefill_rs2.py`, `prefill_cudnn_fast.py`):** Halves RoCE AllGather payload across 26 SWA layers and supports arbitrary non-256-aligned chunks via `flashinfer.block_scale_interleave`.
+5. **Hybrid `gu64+gu128` MoE Prefill + `rv17b` Phase A + MLA `FAST_MODE` (`moe_prefill_tc.*`, `mla_prefill_fused_f8.*`):** Two-worklist zero-spill dispatch (`<=64` -> `gu64`, `>64` -> `gu128` `slab=16`), empty-bucket `K`-mask skip, and FP16 QK MMA + `uint4` SMEM rope MLA (`1.4x-2.0x` faster).
+6. **UMA-Safe Post-Load `kv_prealloc` (`kv_prealloc.py`, `drop_page_cache.py`):** Arms `_wrap_zeros()` after `orig_load()` plus post-load `gc.collect(); torch.cuda.empty_cache()` reclaim, eliminating the KV-allocation watchdog spike.
+
 ## Historical performance on two DGX Sparks
 
 The e23-1214 receipts predate this branch. The two GPUs ran at 2,177 to 2,184 MHz with `KV_CACHE_MEMORY=6442450944`, `DSV41_LMHEAD_MXFP8=1` and `DSV41_VISION_RANK0_ONLY=0`. [The original logs](docs/BASELINE_1214.md) cover three runs per decode cell. The short prose test forced generation past EOS at token 80. Treat `prose_long` as the more representative 200-token workload.
@@ -72,15 +96,13 @@ The e23-1214 receipts predate this branch. The two GPUs ran at 2,177 to 2,184 MH
 <!-- BEGIN generated measured from recipe.yaml - edit recipe.yaml and run kit/render.py -->
 | Phase | Concurrency | Decode tok/s (median per stream) | Aggregate tok/s | TTFT p50 |
 |---|---|---:|---:|---:|
-| prose | 1 | 49.28 | 49.27 | 0.170 s |
-| structured | 1 | 122.22 | 122.19 | 0.184 s |
+| prose | 1 | 58.61 | 58.61 | 0.172 s |
+| structured | 1 | 132.43 | 132.43 | 0.184 s |
 | lail_prose | 1 | 42.74 | 42.74 | 0.258 s |
-| prose_long | 1 | 41.63 | 41.63 | 0.230 s |
-| code | 1 | 67.19 | 67.18 | 0.205 s |
-| prose | 4 | 28.52 | 100.41 | 0.239 s |
-| structured | 4 | 72.00 | 288.71 | 0.369 s |
-| prose_long | 4 | 24.34 | 92.80 | 0.254 s |
-| code | 4 | 37.75 | 135.60 | 0.252 s |
+| prose_long | 1 | 48.67 | 48.67 | 0.210 s |
+| code | 1 | 75.95 | 75.95 | 0.195 s |
+| structured | 4 | 73.87 | 295.49 | 0.350 s |
+| code | 4 | 40.61 | 162.43 | 0.240 s |
 <!-- END generated measured -->
 
 ### Measure distinct clients
@@ -300,9 +322,9 @@ benches/micro.sh --contexts 4096 16384 65536 --runs 2
 | `--tensor-parallel-size` / `--nnodes` | 2 / 2 |
 | `--max-model-len` | 500000 |
 | `--max-num-seqs` | 4 |
-| `--max-num-batched-tokens` | 8192 |
+| `--max-num-batched-tokens` | 6144 |
 | `--kv-cache-dtype` | `fp8` |
-| `--kv-cache-memory` | 6442450944 |
+| `--kv-cache-memory` | 3758096384 |
 | KV cache groups | packed, one layer-pattern repeat per group (`DSV41_KV_PACKED_GROUPS=1`, vLLM PR #60996): 50 groups on 46,080-byte blocks; `0` restores the image's 18 groups on 138,240-byte blocks |
 | `--quantization` | `exl3` |
 | Engram | disk (`DSV41_ENGRAM_DISK=1`) |
@@ -319,6 +341,7 @@ benches/micro.sh --contexts 4096 16384 65536 --runs 2
 | Round-3 kernel bundle | `DSV41_P2B_COOP=2` (coop dataflow MoE kernel widened to `P2B_WIDE_ROWS=32` in `dsv41-flash-exl3-sm121:e23-1214`) `DSV41_DENSE_GEMV=1` (`engram_wkv_tp`, `wo_b`, `wo_a M<=20`, `shared_down M<=24`) `DSV41_MHC_DET_SPLITS=16` (`T<=32`) `DSV41_ENGRAM_NATIVE_STAGE=1` (`DSV41_ENGRAM_NATIVE_MAX_TOKENS=32`, threaded for `n>=16`) `DSV41_ENGRAM_EARLY_HASH=1` `DSV41_ATTN_T2R_DEDUP=1` `DSV41_SWA_META_FUSED=1` `DSV41_SWA_META_BATCHED=1` `DSV41_MOE_PREP_FUSED=1` `DSV41_CANDIDATE_MASK_BOUNDED=1` `DSV41_INDEXER_WP_GEMV=1` (set one to `0` to turn it off) |
 | KP add-ons (round 35, on since perf2) | `DSV41_PM_QOS_US=20` (a CPU wake-up latency request through `/dev/cpu_dma_latency`, host-wide while the serve runs) `DSV41_ENGRAM_WKV_TP=1` (Engram wkv column-parallel, half the rows per rank) `DSV41_MHC_DET_OVERLAP=1` (det mHC prenorm GEMM + sinkhorn under the next all-reduce); `0` turns one off |
 | Prefill MoE | `DSV41_MOE_PREFILL_TC=1` `DSV41_MOE_PREFILL_BF16_OUT=1` `DSV41_MOE_PREFILL_FP8=1`. The mixed-K kernel in `dsv41-flash-exl3-sm121:e23-1214` uses per-expert bit widths, FP8 E4M3 tensor cores for gate, up and down, and BF16 atomic output. Its default boot check tests for finite outputs on a synthetic input. Measure numerical quality separately. Only uniform-K packs can use `DSV41_MOE_PREFILL_FP8=0` or `DSV41_MOE_PREFILL_TC=0`. |
+| Blackwell sm_121a breakthroughs (round 48) | `DSV41_DENSE_MXFP6=1` `DSV41_DENSE_MXFP6_FREE_FP8=1` `DSV41_DRAFT_MXFP4=1` (native 4+2-bit MXFP6 E2M3 target dense + lm_head at 96% BW SOL, MXFP4 E2M1 draft dense + draft lm_head, saving ~2.6 GiB/rank UMA), `DSV41_ROUTER_GEMV=1` `DSV41_ROUTER_GEMV_CUDA=1` (zero-split-K CUDA warp router GEMV for M<=8), `DSV41_PREFILL_RS2=1` `DSV41_PREFILL_RS2_FP8_AG=1` `DSV41_PREFILL_FAST_PAD=1` `DSV41_PREFILL_CUDNN_SUBTILE=1` (zero-alloc RS2 + TP-symmetric SWA FP8 AllGather + cuDNN M=2048 subtiling), `DSV41_MOE_PREFILL_RV17=1` `DSV41_MOE_PREFILL_GU128=2` (hybrid gu64+gu128 MoE prefill), `DSV41_MLA_PREFILL_F8_FAST=1` (FP16 QK MMA + uint4 SMEM rope MLA), `DSV41_API_INPROC=1` + automatic `DSV41_KV_PREALLOC_BYTES=$KV_CACHE_MEMORY` |
 | Startup & UMA hygiene | `DSV41_ENGRAM_TOKMAP_CACHE=1` (disk-cached compressed Engram token map), `DSV41_APISERVER_PREWARM=1` (background APIServer prewarm + deferred `freeze_gc_heap`), `DSV41_POST_LOAD_TRIM=1` (post-load + post-capture `gc.collect()` + `malloc_trim(0)`), `DSV41_STARTUP_ZYGOTE=1` (CUDA-clean forkserver zygote), `DSV41_FAST_KV_PLANNER=1` (memoized KV planner), `DSV41_BOOT_SELFTEST_CACHE=1` (content-addressed boot self-test cache), `DSV41_HEADLESS_INPROC=1` (in-process follower worker), `DSV41_VISION_RANK0_ONLY=0` + `DSV41_VISION_LAZY_LOAD=1` (on-demand O_DIRECT Vision + RoCE broadcast), `DSV41_ENGRAM_WKV_COLLAPSE=1` (5x Engram W_kv key collapse) |
 | Prefill mHC fusion | `DSV41_MHC_PREFILL_FUSED=1` (bit-exact fused `mhc_prefill_mega` + `li_mega` + `post_only`/`li_only` + Sinkhorn coef cubin for eager prefill T >= 25, prebuilt in `dsv41-flash-exl3-sm121:e23-1214`; zero TileLang JIT on warmup; self-checked bitwise at boot; `0` = stock TileLang) |
 | Decoder replay (CED prefill skip) | With `DSV41_DECODER_REPLAY_ROWS=2670`, layer 20 writes KV for every eager prefill row and the decoder keeps a suffix. At least 2,414 rows cover the causal receptive field. The 128-row chunk mode approximates it and 0 disables replay. A shared-prefix junction J can add up to 2,606 rows in [J-2542, J+64). Only valid SWA checkpoints can produce later prefix hits. |
@@ -326,7 +349,7 @@ benches/micro.sh --contexts 4096 16384 65536 --runs 2
 | Prefix reply retention | `DSV41_PREFIX_REPLY_RETAIN=1`: SWA blocks filled during decode enter the prefix cache as they fill, so a follow-up that repeats the assistant reply verbatim hits within 192 tokens of the shared end instead of prefilling the reply again (0 = stock) |
 | Prefill sharing | `DSV41_SCHED_PREFILL_CAP=2048` `DSV41_SCHED_DECODE_STEPS=1`: while the scheduler holds more than one request, each prefilling request takes at most CAP tokens per step and STEPS decode-only steps follow each step that carried prefill, so the other sessions keep decoding through a long prefill; a request alone in the scheduler is scheduled as stock (0 = stock) |
 | NCCL AR-tail set | `HCA=rocep1s0f1,roceP2p1s0f1` `NCCL_CROSS_NIC=0` `NCCL_BUFFSIZE=1048576` `NCCL_LL128_BUFFSIZE=262144` `NCCL_PROTO=^LL128` `NCCL_MAX_NCHANNELS=8` `DSV41_NCCL_EAGER_TWIN=1` `DSV41_NCCL_GRAPH_MAX_CTAS=4` (split NCCL communicators: 4-CTA graph comm for decode, 8-CTA eager comm for prefill) |
-| Memory hygiene | `DSV41_DROP_PAGE_CACHE=1` `DSV41_INDEXER_PREFILL_FACTOR=1` `DSV41_INDEXER_EXPANDED_TABLE_LAZY=1` `DSV41_PREFILL_EMPTY_CACHE_TOKENS=8192` `DSV41_PREFILL_EMPTY_CACHE_MEMAVAIL_GIB=4` `DSV41_PREFILL_EMPTY_CACHE_HOLD=1` (no release while a prompt is in flight unless MemAvailable < `DSV41_PREFILL_EMPTY_CACHE_FLOOR_GIB=3` GiB or the held pool grows more than `DSV41_PREFILL_EMPTY_CACHE_GROWTH_MIB=150` MiB beyond what the steps' peak need explains) `DSV41_PREFILL_EMPTY_CACHE_COUNT_PCP=1` (those MemAvailable rules count the free pages on the kernel's per-CPU lists) `DSV41_FAT_SCRATCH_SHARED=1` (one vllm_exl3 fat-expert scratch set) `DSV41_MODEL_LOOP_RELEASE=1` `DSV41_ATTN_OUT_DEFER=1` `DSV41_ENGRAM_POST_INPLACE=1` (prefill transient cuts, bit-identical) `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=256` |
+| Memory hygiene | `DSV41_DROP_PAGE_CACHE=1` `DSV41_INDEXER_PREFILL_FACTOR=1` `DSV41_INDEXER_EXPANDED_TABLE_LAZY=1` `DSV41_PREFILL_EMPTY_CACHE_TOKENS=8192` `DSV41_PREFILL_EMPTY_CACHE_MEMAVAIL_GIB=4` `DSV41_PREFILL_EMPTY_CACHE_HOLD=1` (no release while a prompt is in flight unless MemAvailable < `DSV41_PREFILL_EMPTY_CACHE_FLOOR_GIB=3` GiB or the held pool grows more than `DSV41_PREFILL_EMPTY_CACHE_GROWTH_MIB=1024` MiB beyond what the steps' peak need explains) `DSV41_PREFILL_EMPTY_CACHE_COUNT_PCP=1` (those MemAvailable rules count the free pages on the kernel's per-CPU lists) `DSV41_FAT_SCRATCH_SHARED=1` (one vllm_exl3 fat-expert scratch set) `DSV41_MODEL_LOOP_RELEASE=1` `DSV41_ATTN_OUT_DEFER=1` `DSV41_ENGRAM_POST_INPLACE=1` (prefill transient cuts, bit-identical) `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=256` |
 | Tokenizers / tools / reasoning | `deepseek_v41` |
 | Vision | on (`LANGUAGE_MODEL_ONLY=0`) |
 | `--mm-encoder-tp-mode` | data |

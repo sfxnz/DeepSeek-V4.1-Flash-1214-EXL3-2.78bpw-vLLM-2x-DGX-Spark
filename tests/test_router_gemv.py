@@ -359,9 +359,10 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(calls, [1])
         self.assertIn("router gemv: armed", out.getvalue())
 
-    def test_forwarded_default_off(self):
+    def test_forwarded_default_on(self):
         run = (ROOT / "run.sh").read_text()
-        self.assertIn("  DSV41_ROUTER_GEMV=0\n", run)
+        self.assertIn("  DSV41_ROUTER_GEMV=1\n", run)
+        self.assertIn("  DSV41_ROUTER_GEMV_CUDA=1\n", run)
         self.assertIn("  DSV41_ROUTER_GEMV_VERIFY=\n", run)
         self.assertIn("  DSV41_ROUTER_GEMV_N=\n", run)
 

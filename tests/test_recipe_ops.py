@@ -77,7 +77,7 @@ HUB_MODEL = "sfxnz/DeepSeek-V4.1-Flash-1214-EXL3"
 HUB_REV = "72eafca558ce82ae241ee81e9937a64e843ce26c"
 SERVED_NAME = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
 IMAGE_TAG = "dsv41-flash-exl3-sm121:e23-1214"
-RELEASE_KV_CACHE_MEMORY = "6442450944"  # 6 GiB, 2,278,965 planned tokens at 8192
+RELEASE_KV_CACHE_MEMORY = "3758096384"  # 3.50 GiB packed KV = 81,556 pages >= 4x500K at B6144
 HUB_DIRNAME = "models--sfxnz--DeepSeek-V4.1-Flash-1214-EXL3"
 HUB_PACK_URL = "https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3"
 DEFAULTS_BEGIN = (
@@ -176,6 +176,8 @@ FORWARDED_ENGINE_ENVS = {
     "NCCL_LAUNCH_CACHE",
     "NCCL_CROSS_NIC",
     "NCCL_IB_MERGE_NICS",
+    "DSV41_MOE_PREFILL_GU128_SLAB",
+    "DSV41_MOE_PREFILL_RV17",
 }
 _ENV_READ = re.compile(
     r"""(?:environ\.get|getenv|env\.get)\(\s*\\?["']([A-Z][A-Z0-9_]*)\\?["']"""
@@ -428,7 +430,7 @@ class EnvForwardingTests(unittest.TestCase):
 
     def test_inline_api_opt_in_and_incompatible_combinations(self) -> None:
         container_env, dry_run, _ = _harness()
-        self.assertEqual(_forward_envs()["DSV41_API_INPROC"], "0")
+        self.assertEqual(_forward_envs()["DSV41_API_INPROC"], "1")
         res = dry_run(DSV41_API_INPROC="1", API_GATEWAY="1")
         self.assertEqual(res["returncode"], 0, res["stderr"])
         for role in ("head", "worker"):
@@ -928,11 +930,15 @@ class OrchestrationTests(unittest.TestCase):
             STUB_LOGS_HEAD=(
                 ENGAGED_LOG
                 + "\ndsv41: fast kv planner armed (memoized per-spec & split-plan memory search)"
-                + "\ndsv41: startup zygote engaged (forkserver preloaded 6 CUDA-clean modules, 0 nvidia fds)"
+                + "\ndsv41: router gemv self-check cuda ok"
+                + "\ndsv41: head in-process worker engaged pid=1 rank=0"
+                + "\ndsv41: rank-zero local SHM event wakeups engaged"
+                + "\ndsv41: API in-process EngineCore engaged pid=1"
             ),
             STUB_LOGS_WORKER=(
                 ENGAGED_LOG
                 + "\nLaunching vLLM headless multiproc executor"
+                + "\ndsv41: router gemv self-check cuda ok"
                 + "\ndsv41: headless in-process worker: armed in pid=1 rank=1 (no child spawn, reclaims ~1.12 GiB PSS)"
             ),
         )
@@ -2144,9 +2150,9 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertIn("lm_only=0", proc.stdout)
         self.assertNotIn("--language-model-only", proc.stdout)
 
-    def test_default_prefill_batch_is_8192_and_hub_rev_is_mcg_1214(self) -> None:
+    def test_default_prefill_batch_is_6144_and_hub_rev_is_mcg_1214(self) -> None:
         env = _recipe()["serve"]["env"]
-        self.assertEqual(env["MAX_NUM_BATCHED_TOKENS"], "8192")
+        self.assertEqual(env["MAX_NUM_BATCHED_TOKENS"], "6144")
         self.assertEqual(env["MM_ENCODER_TP_MODE"], "data")
         self.assertEqual(env["SNAPSHOT_SHA"], HUB_REV)
         self.assertEqual(env["MODEL"], HUB_MODEL)
@@ -2155,10 +2161,10 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertIn("MCG", _recipe()["model"]["quant"])
         self.assertNotIn("MUL1", _recipe()["model"]["quant"])
         run = _read("run.sh")
-        self.assertIn('MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"', run)
+        self.assertIn('MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-6144}"', run)
         self.assertIn('MM_ENCODER_TP_MODE="${MM_ENCODER_TP_MODE:-data}"', run)
         row = _defaults_row("`--max-num-batched-tokens`")
-        self.assertIn("8192", row)
+        self.assertIn("6144", row)
         self.assertIn("data", _defaults_row("`--mm-encoder-tp-mode`"))
         readme = _read("README.md")
         self.assertIn("`2048` is the override", readme)
@@ -2170,7 +2176,7 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertEqual(env["MAX_NUM_SEQS"], "4")
         self.assertEqual(env["DSV41_GRAPH_CONCURRENCY"], "1-4")
         self.assertEqual(env["MAX_MODEL_LEN"], "500000")
-        self.assertEqual(env["MAX_NUM_BATCHED_TOKENS"], "8192")
+        self.assertEqual(env["MAX_NUM_BATCHED_TOKENS"], "6144")
         self.assertEqual(env["DSV41_KV_PACKED_GROUPS"], "1")
         self.assertEqual(env["DSV41_INDEXER_EXPANDED_TABLE_LAZY"], "1")
         self.assertEqual(env["DSV41_SWA_META_BATCHED"], "1")
@@ -2191,7 +2197,7 @@ class RecipeOpsTests(unittest.TestCase):
                 for rank in ("head", "worker"):
                     _, args = image_and_args(result[rank])
                     for flag, value in (("--max-num-seqs", slots or 4), ("--max-model-len", 500000),
-                                        ("--max-num-batched-tokens", 8192), ("--kv-cache-memory", 6 << 30)):
+                                        ("--max-num-batched-tokens", 6144), ("--kv-cache-memory", int(RELEASE_KV_CACHE_MEMORY))):
                         self.assertEqual(args[args.index(flag) + 1], str(value))
                     env = container_env(result[rank])
                     self.assertEqual(env["DSV41_ENGRAM_RMAX"], str(slots or 4))

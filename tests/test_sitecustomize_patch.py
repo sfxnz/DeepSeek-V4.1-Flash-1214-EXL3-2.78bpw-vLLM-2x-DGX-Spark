@@ -43,6 +43,7 @@ REQUIRED = {
     "asymmetric_embedding_verify",
     "dspark_alias",
     "compression_ring",
+    "indexer_grouped_splits",
 }
 REQUIRED_UNLESS_LM_ONLY = {"swa_image_width", "attention_image_width"}
 sys.path.insert(0, str(ROOT / "docker/patch"))

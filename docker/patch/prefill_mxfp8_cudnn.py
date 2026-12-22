@@ -643,7 +643,7 @@ def _get_woa_swizzled_weights(wo_a, n_groups: int, o_lora_rank: int):
 
     mx6_st = getattr(wo_a, "_dsv41_mxfp6", None)
     w = wo_a.weight  # [n_groups, o_lora_rank, k] float8_e4m3fn
-    if w.numel() == 0 and mx6_st is not None:
+    if hasattr(w, "numel") and w.numel() == 0 and mx6_st is not None:
         k = int(mx6_st.k)
         if k % 128 != 0 or o_lora_rank % 128 != 0 or int(mx6_st.n) != n_groups * o_lora_rank:
             return None

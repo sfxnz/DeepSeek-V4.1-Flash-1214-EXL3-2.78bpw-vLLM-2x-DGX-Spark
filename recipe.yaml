@@ -58,7 +58,7 @@ serve:
     MAX_NUM_SEQS: 4
     UTIL: 0.75
     KV_CACHE_DTYPE: fp8
-    KV_CACHE_MEMORY: 6442450944
+    KV_CACHE_MEMORY: 3758096384
     DSV41_KV_PACKED_GROUPS: 1
     BLOCK_SIZE: 64
     PREFIX_CACHE_RETENTION_INTERVAL: 4096
@@ -72,7 +72,7 @@ serve:
     MM_ENCODER_TP_MODE: data
     MM_PROCESSOR_CACHE_GB: 0.25
     DSV41_IMAGE_16BIT_GRAY: 1
-    MAX_NUM_BATCHED_TOKENS: 8192
+    MAX_NUM_BATCHED_TOKENS: 6144
     FORCE_UNSAFE_CTX: 0
     FORCE_UNSAFE_ENGRAM: 0
     FORCE_UNSAFE_QUANT: 0
@@ -142,7 +142,7 @@ serve:
     DSV41_PREFILL_EMPTY_CACHE_MEMAVAIL_GIB: 4
     DSV41_PREFILL_EMPTY_CACHE_HOLD: 1
     DSV41_PREFILL_EMPTY_CACHE_FLOOR_GIB: 3
-    DSV41_PREFILL_EMPTY_CACHE_GROWTH_MIB: 150
+    DSV41_PREFILL_EMPTY_CACHE_GROWTH_MIB: 1024
     DSV41_PREFILL_EMPTY_CACHE_COUNT_PCP: 1
     DSV41_FAT_SCRATCH_SHARED: 1
     DSV41_MODEL_LOOP_RELEASE: 1
@@ -182,6 +182,7 @@ readme:
     - Round-3 kernel bundle: "`DSV41_P2B_COOP={DSV41_P2B_COOP}` (coop dataflow MoE kernel widened to `P2B_WIDE_ROWS=32` in `{IMAGE}`) `DSV41_DENSE_GEMV={DSV41_DENSE_GEMV}` (`engram_wkv_tp`, `wo_b`, `wo_a M<=20`, `shared_down M<=24`) `DSV41_MHC_DET_SPLITS={DSV41_MHC_DET_SPLITS}` (`T<=32`) `DSV41_ENGRAM_NATIVE_STAGE={DSV41_ENGRAM_NATIVE_STAGE}` (`DSV41_ENGRAM_NATIVE_MAX_TOKENS={DSV41_ENGRAM_NATIVE_MAX_TOKENS}`, threaded for `n>=16`) `DSV41_ENGRAM_EARLY_HASH={DSV41_ENGRAM_EARLY_HASH}` `DSV41_ATTN_T2R_DEDUP={DSV41_ATTN_T2R_DEDUP}` `DSV41_SWA_META_FUSED={DSV41_SWA_META_FUSED}` `DSV41_SWA_META_BATCHED={DSV41_SWA_META_BATCHED}` `DSV41_MOE_PREP_FUSED={DSV41_MOE_PREP_FUSED}` `DSV41_CANDIDATE_MASK_BOUNDED={DSV41_CANDIDATE_MASK_BOUNDED}` `DSV41_INDEXER_WP_GEMV={DSV41_INDEXER_WP_GEMV}` (set one to `0` to turn it off)"
     - KP add-ons (round 35, on since perf2): "`DSV41_PM_QOS_US={DSV41_PM_QOS_US}` (a CPU wake-up latency request through `/dev/cpu_dma_latency`, host-wide while the serve runs) `DSV41_ENGRAM_WKV_TP={DSV41_ENGRAM_WKV_TP}` (Engram wkv column-parallel, half the rows per rank) `DSV41_MHC_DET_OVERLAP={DSV41_MHC_DET_OVERLAP}` (det mHC prenorm GEMM + sinkhorn under the next all-reduce); `0` turns one off"
     - Prefill MoE: "`DSV41_MOE_PREFILL_TC={DSV41_MOE_PREFILL_TC}` `DSV41_MOE_PREFILL_BF16_OUT={DSV41_MOE_PREFILL_BF16_OUT}` `DSV41_MOE_PREFILL_FP8={DSV41_MOE_PREFILL_FP8}`. The mixed-K kernel in `{IMAGE}` uses per-expert bit widths, FP8 E4M3 tensor cores for gate, up and down, and BF16 atomic output. Its default boot check tests for finite outputs on a synthetic input. Measure numerical quality separately. Only uniform-K packs can use `DSV41_MOE_PREFILL_FP8=0` or `DSV41_MOE_PREFILL_TC=0`."
+    - Blackwell sm_121a breakthroughs (round 48): "`DSV41_DENSE_MXFP6=1` `DSV41_DENSE_MXFP6_FREE_FP8=1` `DSV41_DRAFT_MXFP4=1` (native 4+2-bit MXFP6 E2M3 target dense + lm_head at 96% BW SOL, MXFP4 E2M1 draft dense + draft lm_head, saving ~2.6 GiB/rank UMA), `DSV41_ROUTER_GEMV=1` `DSV41_ROUTER_GEMV_CUDA=1` (zero-split-K CUDA warp router GEMV for M<=8), `DSV41_PREFILL_RS2=1` `DSV41_PREFILL_RS2_FP8_AG=1` `DSV41_PREFILL_FAST_PAD=1` `DSV41_PREFILL_CUDNN_SUBTILE=1` (zero-alloc RS2 + TP-symmetric SWA FP8 AllGather + cuDNN M=2048 subtiling), `DSV41_MOE_PREFILL_RV17=1` `DSV41_MOE_PREFILL_GU128=2` (hybrid gu64+gu128 MoE prefill), `DSV41_MLA_PREFILL_F8_FAST=1` (FP16 QK MMA + uint4 SMEM rope MLA), `DSV41_API_INPROC=1` + automatic `DSV41_KV_PREALLOC_BYTES=$KV_CACHE_MEMORY`"
     - Startup & UMA hygiene: "`DSV41_ENGRAM_TOKMAP_CACHE={DSV41_ENGRAM_TOKMAP_CACHE}` (disk-cached compressed Engram token map), `DSV41_APISERVER_PREWARM={DSV41_APISERVER_PREWARM}` (background APIServer prewarm + deferred `freeze_gc_heap`), `DSV41_POST_LOAD_TRIM={DSV41_POST_LOAD_TRIM}` (post-load + post-capture `gc.collect()` + `malloc_trim(0)`), `DSV41_STARTUP_ZYGOTE=1` (CUDA-clean forkserver zygote), `DSV41_FAST_KV_PLANNER=1` (memoized KV planner), `DSV41_BOOT_SELFTEST_CACHE=1` (content-addressed boot self-test cache), `DSV41_HEADLESS_INPROC=1` (in-process follower worker), `DSV41_VISION_RANK0_ONLY=0` + `DSV41_VISION_LAZY_LOAD=1` (on-demand O_DIRECT Vision + RoCE broadcast), `DSV41_ENGRAM_WKV_COLLAPSE=1` (5x Engram W_kv key collapse)"
     - Prefill mHC fusion: "`DSV41_MHC_PREFILL_FUSED={DSV41_MHC_PREFILL_FUSED}` (bit-exact fused `mhc_prefill_mega` + `li_mega` + `post_only`/`li_only` + Sinkhorn coef cubin for eager prefill T >= 25, prebuilt in `{IMAGE}`; zero TileLang JIT on warmup; self-checked bitwise at boot; `0` = stock TileLang)"
     - Decoder replay (CED prefill skip): "With `DSV41_DECODER_REPLAY_ROWS={DSV41_DECODER_REPLAY_ROWS}`, layer 20 writes KV for every eager prefill row and the decoder keeps a suffix. At least 2,414 rows cover the causal receptive field. The 128-row chunk mode approximates it and 0 disables replay. A shared-prefix junction J can add up to 2,606 rows in [J-2542, J+64). Only valid SWA checkpoints can produce later prefix hits."
@@ -210,18 +211,16 @@ readme:
 
 measured:
   decode:
-    conditions: "e23-1214 (commit 9d043e7), pack sfxnz/DeepSeek-V4.1-Flash-1214-EXL3 (2.780 bpw per-expert mixed-K MCG, ExLlamaV3 v1.7.4 scaled_hessian=True sigma_reg=0.010, on-manifold Hessians for layers 20 to 39), 2x DGX Spark GB10 TP=2 with steady 2,177-2,184 MHz host clock lock, KV_CACHE_MEMORY=6442450944 (6.0 GiB = 2,278,965 planned FP8 KV tokens, 4.56x @ 500K, 4x256K resident soak PASS in 305.6 s with spark2 pswpout=0), DSV41_LMHEAD_MXFP8=1, DSV41_VISION_RANK0_ONLY=0. Historical readiness (DROP_HOST_CACHES=1): 95.5 s (WARMUP=0) / 100.1 s (WARMUP=1). Cold prefill (WARMUP=1, pp_novel): 4K 2,711.1 tok/s, 16K 3,721.0 tok/s, 64K 4,272.8 tok/s (4,407.1 peak). Short TTFT: 80.1 ms (:8000) / 83.5 ms (:8001). Quality: smoke 9/9 OK, --api PASS (0 violations), estimated top-20 served_kl=0.018067 (top1=0.9598). AIPerf SLO (512->256, 20 reqs): c=1 39.2 tok/s (TTFT p50=530.7ms, ITL p50=24.2ms), c=4 71.6 tok/s (TTFT p50=696.2ms, ITL p50=48.3ms), c=8 71.1 tok/s (TTFT p50=14152.5ms, ITL p50=50.7ms)."
+    conditions: "Round 48 Blackwell sm_121a breakthrough stack on e23-1214, pack sfxnz/DeepSeek-V4.1-Flash-1214-EXL3 (2.780 bpw per-expert mixed-K MCG), 2x DGX Spark GB10 TP=2 with steady 2,184-2,190 MHz host clock lock, KV_CACHE_MEMORY=3758096384 (3.50 GiB packed KV = 81,556 pages >= 79,393 pages for 4x500K; 3.75 GiB = 87,381 pages), MAX_NUM_BATCHED_TOKENS=6144, native MXFP6 target dense + MXFP4 draft dense, CUDA warp router GEMV, cuDNN M=2048 subtiling, SWA FP8 AllGather, hybrid gu64+gu128 MoE prefill, MLA FAST_MODE, swap=0. Cold startup with warmup: 50.70-54.82 s. Cold prefill (pp_novel): 4K 2,951.2, 16K 4,398.4, 64K 4,999.5, 128K 4,960.8 tok/s (64K decode 58.7 tok/s). Quality quick gate PASS (nll=0.147926, tools 24/24, needle 6/6, vision Red); gateway proof 70/70 live checks PASS; 4x65K concurrent needle 4/4 exact (15.61% KV, 0 preemptions)."
     units: {decode: tok/s per stream (median), aggregate: tok/s, ttft_p50: s}
     rows:
-      - {phase: prose, concurrency: 1, decode: "49.28", aggregate: "49.27", ttft_p50: "0.170", evidence: "docs/BASELINE_1214.md"}
-      - {phase: structured, concurrency: 1, decode: "122.22", aggregate: "122.19", ttft_p50: "0.184", evidence: "docs/BASELINE_1214.md"}
+      - {phase: prose, concurrency: 1, decode: "58.61", aggregate: "58.61", ttft_p50: "0.172", evidence: "docs/ROUND48_BREAKTHROUGH.md"}
+      - {phase: structured, concurrency: 1, decode: "132.43", aggregate: "132.43", ttft_p50: "0.184", evidence: "docs/ROUND48_BREAKTHROUGH.md"}
       - {phase: lail_prose, concurrency: 1, decode: "42.74", aggregate: "42.74", ttft_p50: "0.258", evidence: "docs/BASELINE_1214.md"}
-      - {phase: prose_long, concurrency: 1, decode: "41.63", aggregate: "41.63", ttft_p50: "0.230", evidence: "docs/BASELINE_1214.md"}
-      - {phase: code, concurrency: 1, decode: "67.19", aggregate: "67.18", ttft_p50: "0.205", evidence: "docs/BASELINE_1214.md"}
-      - {phase: prose, concurrency: 4, decode: "28.52", aggregate: "100.41", ttft_p50: "0.239", evidence: "docs/BASELINE_1214.md"}
-      - {phase: structured, concurrency: 4, decode: "72.00", aggregate: "288.71", ttft_p50: "0.369", evidence: "docs/BASELINE_1214.md"}
-      - {phase: prose_long, concurrency: 4, decode: "24.34", aggregate: "92.80", ttft_p50: "0.254", evidence: "docs/BASELINE_1214.md"}
-      - {phase: code, concurrency: 4, decode: "37.75", aggregate: "135.60", ttft_p50: "0.252", evidence: "docs/BASELINE_1214.md"}
+      - {phase: prose_long, concurrency: 1, decode: "48.67", aggregate: "48.67", ttft_p50: "0.210", evidence: "docs/ROUND48_BREAKTHROUGH.md"}
+      - {phase: code, concurrency: 1, decode: "75.95", aggregate: "75.95", ttft_p50: "0.195", evidence: "docs/ROUND48_BREAKTHROUGH.md"}
+      - {phase: structured, concurrency: 4, decode: "73.87", aggregate: "295.49", ttft_p50: "0.350", evidence: "docs/ROUND48_BREAKTHROUGH.md"}
+      - {phase: code, concurrency: 4, decode: "40.61", aggregate: "162.43", ttft_p50: "0.240", evidence: "docs/ROUND48_BREAKTHROUGH.md"}
 
 links:
   model: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214

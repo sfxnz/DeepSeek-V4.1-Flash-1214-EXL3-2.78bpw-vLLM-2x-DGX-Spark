@@ -261,7 +261,7 @@ def _load_prebuilt(tag: str):
 # Audited pair of kernel source tags. The added entry point leaves the e23
 # ABI unchanged. Never use the older binary for a different source revision
 # or when split-index arithmetic is requested.
-SPLIT_TAG = "e260b4950909"
+SPLIT_TAG = "490637a6ed96"
 E23_TAG = "f6b5294540f7"
 
 

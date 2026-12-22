@@ -120,6 +120,11 @@ pinned image's implementation and interfaces.
   speculative rollbacks and sizes the ring for Block-2 and SAM tails.
 - prefill_mxfp8_cudnn.py and mla_prefill_fused_f8 adapt inverse-RoPE and
   quantization math from fused_inv_rope_fp8_quant.py.
+- dense_gemv_mxfp6.cu, dense_gemv_mxfp6.py, router_gemv_cuda.cu,
+  prefill_cudnn_fast.py, mhc_prefill_rs2.py, and indexer_grouped_splits.py
+  are original MIT contributions in this recipe targeting NVIDIA Blackwell
+  sm_121a PTX block-scaled MMA, cuDNN MXFP8 via FlashInfer v0.6.18
+  (Apache-2.0), and vLLM 179dd0fa9 (Apache-2.0) interfaces.
 
 Additional upstream vLLM changes, all Apache-2.0
 

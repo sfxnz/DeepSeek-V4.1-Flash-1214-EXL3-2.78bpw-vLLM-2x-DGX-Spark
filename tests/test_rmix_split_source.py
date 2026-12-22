@@ -47,11 +47,11 @@ class SplitSource(unittest.TestCase):
         self.assertIn("add.rn.ftz.f32", CUH)
 
     def test_dn_worklists_fit_scratch(self):
-        self.assertIn("template <int DN_ROWS>", BUCKET)
+        self.assertIn("template <int DN_ROWS, int GU_ROWS = kMt1Fp8>", BUCKET)
         self.assertIn("const int c2 = (n + DN_ROWS - 1) / DN_ROWS;", BUCKET)
         self.assertIn("r += DN_ROWS", BUCKET)
         self.assertIn("min(DN_ROWS, n - r)", BUCKET)
-        self.assertIn("dsv41_tc_rmix::worklist_kernel_rmix<kMt2Fp8>", CU)
+        self.assertIn("dsv41_tc_rmix::worklist_kernel_rmix<kMt2Fp8, kMt1Fp8>", CU)
         for name, size in (("kMt2", 64), ("kMt2Fp8", 128)):
             self.assertIn(f"schedule(std::integral_constant<int, {name}>", CU)
             self.assertEqual(int(re.search(rf"constexpr int {name} = (\d+)", CUH)[1]), size)
