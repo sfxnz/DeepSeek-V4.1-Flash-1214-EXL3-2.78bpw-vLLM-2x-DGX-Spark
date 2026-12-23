@@ -411,6 +411,54 @@ def _disarm_woa(reason: str) -> None:
         print(f"dsv41: prefill mxfp8 cudnn wo_a DISABLED -> DeepGEMM ({reason})", flush=True)  # LOG_DISARMED
 
 
+def _dense_self_check_metrics(output: Any, ref: Any) -> tuple[bool, float, float, float]:
+    """Check cuDNN dense output vs auto reference with BF16-ULP-aware tolerance.
+
+    A single BF16 ULP at magnitude >= 2.0 is 0.015625 (> 1e-2), which previously caused
+    one TP rank to disarm on random warmup prompts while the peer rank passed.
+    """
+    import torch
+
+    finite = bool(torch.isfinite(output).all().item())
+    diff = output.float() - ref.float()
+    max_abs = float(diff.abs().max().item()) if diff.numel() else 0.0
+    ref_f = ref.float()
+    ref_abs_max = float(ref_f.abs().max().item()) if ref_f.numel() else 0.0
+    rms = float(torch.sqrt((diff * diff).mean()).item()) if diff.numel() else 0.0
+    ref_rms = (float(torch.sqrt((ref_f * ref_f).mean()).item()) if ref_f.numel() else 0.0) + 1e-12
+    rel_rms = rms / ref_rms
+    tol_abs = max(1e-2, 0.02 * ref_abs_max)
+    ok = finite and (max_abs <= 1e-2 or (max_abs <= tol_abs and rel_rms <= 1e-2))
+    return ok, max_abs, rel_rms, tol_abs
+
+
+def _tp_all_ok(local_ok: bool, device: Any) -> bool:
+    """Synchronize a one-time self-check verdict across TP ranks to prevent collective desync."""
+    import torch
+
+    dist = getattr(torch, "distributed", None)
+    if dist is None or not dist.is_available() or not dist.is_initialized():
+        return local_ok
+    group = None
+    world_size = 1
+    try:
+        from vllm.distributed.parallel_state import get_tp_group
+
+        tp_group = get_tp_group()
+        world_size = int(getattr(tp_group, "world_size", 1))
+        group = getattr(tp_group, "device_group", None)
+    except Exception:  # noqa: BLE001
+        try:
+            world_size = int(dist.get_world_size())
+        except Exception:  # noqa: BLE001
+            return local_ok
+    if world_size <= 1:
+        return local_ok
+    flag = torch.tensor([1 if local_ok else 0], dtype=torch.int32, device=device)
+    dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=group)
+    return bool(int(flag.item()) == 1)
+
+
 _TRITON_INV_ROPE_KERNEL = None
 
 
@@ -939,15 +987,22 @@ def _install_dense() -> str:
                     out_dtype=out_dtype,
                     backend="auto",
                 )
-                max_abs = float((output.float() - ref.float()).abs().max().item())
-                if not torch.isfinite(output).all().item() or max_abs > 1e-2:
-                    _disarm_dense(f"self-check mismatch M={m} M_b={m_bucket} K={k} N={n} max_abs={max_abs:.4e}")
+                local_ok, max_abs, rel_rms, tol_abs = _dense_self_check_metrics(output, ref)
+                all_ok = _tp_all_ok(local_ok, output.device)
+                if not all_ok:
+                    reason = (
+                        f"self-check mismatch M={m} M_b={m_bucket} K={k} N={n} "
+                        f"max_abs={max_abs:.4e} tol={tol_abs:.4e} rel_rms={rel_rms:.4e}"
+                        if not local_ok
+                        else f"peer TP rank failed self-check M={m} M_b={m_bucket} K={k} N={n}"
+                    )
+                    _disarm_dense(reason)
                     output = ref
                 else:
                     _STATE["dense_checked"] = True
                     print(
                         f"dsv41: prefill mxfp8 cudnn dense self-check ok (M={m}, M_b={m_bucket}, K={k}, N={n}, "
-                        f"max_abs={max_abs:.2e}, min_m={_STATE['min_m']})",
+                        f"max_abs={max_abs:.2e}, rel_rms={rel_rms:.2e}, min_m={_STATE['min_m']})",
                         flush=True,
                     )
         except Exception as exc:  # noqa: BLE001
@@ -1133,8 +1188,15 @@ def _install_woa() -> str:
             rms = float(torch.sqrt((diff * diff).mean()).item())
             ref_rms = float(torch.sqrt((ref.float() ** 2).mean()).item()) + 1e-12
             rel_rms = rms / ref_rms
-            if not torch.isfinite(z).all().item() or not rel_rms <= 0.02:
-                _disarm_woa(f"self-check mismatch M={m} M_b={m_bucket} rel_rms={rel_rms:.4e} max_abs={max_abs:.4e}")
+            local_ok = bool(torch.isfinite(z).all().item() and rel_rms <= 0.02)
+            all_ok = _tp_all_ok(local_ok, z.device)
+            if not all_ok:
+                reason = (
+                    f"self-check mismatch M={m} M_b={m_bucket} rel_rms={rel_rms:.4e} max_abs={max_abs:.4e}"
+                    if not local_ok
+                    else f"peer TP rank failed self-check M={m} M_b={m_bucket}"
+                )
+                _disarm_woa(reason)
                 return wo_b(ref)
             _STATE["woa_checked"] = True
             print(

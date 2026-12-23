@@ -554,12 +554,98 @@ class SwaFp8AllGatherTests(unittest.TestCase):
                 finally:
                     rs2.reset_workspace()
 
+    def test_dense_self_check_bf16_ulp_and_tp_sync(self) -> None:
+        class _Arr:
+            def __init__(self, arr: np.ndarray) -> None:
+                self.arr = np.asarray(arr, dtype=np.float32)
+
+            def float(self) -> "_Arr":
+                return self
+
+            def numel(self) -> int:
+                return int(self.arr.size)
+
+            def abs(self) -> "_Arr":
+                return _Arr(np.abs(self.arr))
+
+            def max(self) -> "_Arr":
+                return _Arr(np.array(self.arr.max(), dtype=np.float32))
+
+            def mean(self) -> "_Arr":
+                return _Arr(np.array(self.arr.mean(), dtype=np.float32))
+
+            def all(self) -> "_Arr":
+                return _Arr(np.array(bool(np.all(self.arr)), dtype=np.float32))
+
+            def item(self) -> float:
+                return float(self.arr.item())
+
+            def __sub__(self, other: "_Arr") -> "_Arr":
+                return _Arr(self.arr - other.arr)
+
+            def __mul__(self, other: "_Arr") -> "_Arr":
+                return _Arr(self.arr * other.arr)
+
+        reduced_peer_val = [1]
+
+        def _fake_all_reduce(tensor: _Arr, op=None, group=None) -> None:
+            tensor.arr[...] = min(int(tensor.arr.item()), reduced_peer_val[0])
+
+        fake_dist = SimpleNamespace(
+            is_available=lambda: True,
+            is_initialized=lambda: True,
+            get_world_size=lambda: 2,
+            ReduceOp=SimpleNamespace(MIN="MIN"),
+            all_reduce=_fake_all_reduce,
+        )
+        fake_torch = SimpleNamespace(
+            int32="int32",
+            isfinite=lambda t: _Arr(np.isfinite(t.arr)),
+            sqrt=lambda t: _Arr(np.sqrt(t.arr)),
+            tensor=lambda vals, dtype=None, device=None: _Arr(np.array(vals, dtype=np.float32)),
+            distributed=fake_dist,
+        )
+        with mock.patch.dict(sys.modules, {"torch": fake_torch}):
+            # 1 BF16 ULP (0.015625) at magnitude 2.0 passes (previously disarmed rank 0 only)
+            ref = _Arr(np.full((64, 64), 2.0, dtype=np.float32))
+            out_1ulp = _Arr(ref.arr.copy())
+            out_1ulp.arr[0, 0] += 0.015625
+            ok, max_abs, rel_rms, tol_abs = pmc._dense_self_check_metrics(out_1ulp, ref)
+            self.assertTrue(ok)
+            self.assertAlmostEqual(max_abs, 0.015625, places=6)
+            self.assertGreaterEqual(tol_abs, 0.04)
+            self.assertLess(rel_rms, 1e-2)
+
+            # Real corruption still fails
+            out_bad = _Arr(ref.arr.copy())
+            out_bad.arr[0, 0] += 0.5
+            ok_bad, _, _, _ = pmc._dense_self_check_metrics(out_bad, ref)
+            self.assertFalse(ok_bad)
+
+            # NaN fails
+            out_nan = _Arr(ref.arr.copy())
+            out_nan.arr[0, 0] = np.nan
+            ok_nan, _, _, _ = pmc._dense_self_check_metrics(out_nan, ref)
+            self.assertFalse(ok_nan)
+
+            # TP sync: local True + peer False -> False on both ranks
+            reduced_peer_val[0] = 0
+            self.assertFalse(pmc._tp_all_ok(True, "cpu"))
+            reduced_peer_val[0] = 1
+            self.assertTrue(pmc._tp_all_ok(True, "cpu"))
+            self.assertFalse(pmc._tp_all_ok(False, "cpu"))
+
     def test_hygiene_no_em_dash_and_stdlib_top_level(self) -> None:
         stdlib = set(sys.stdlib_module_names) | {"__future__"}
-        for path in (PATCH / "mhc_prefill_rs2.py", PATCH / "prefill_cudnn_fast.py", Path(__file__)):
+        for path in (
+            PATCH / "mhc_prefill_rs2.py",
+            PATCH / "prefill_cudnn_fast.py",
+            PATCH / "prefill_mxfp8_cudnn.py",
+            Path(__file__),
+        ):
             text = path.read_text(encoding="utf-8")
             self.assertNotIn("\u2014", text, f"em dash found in {path.name}")
-        for name in ("mhc_prefill_rs2.py", "prefill_cudnn_fast.py"):
+        for name in ("mhc_prefill_rs2.py", "prefill_cudnn_fast.py", "prefill_mxfp8_cudnn.py"):
             src = (PATCH / name).read_text(encoding="utf-8")
             tree = ast.parse(src, filename=name)
             for node in tree.body:
