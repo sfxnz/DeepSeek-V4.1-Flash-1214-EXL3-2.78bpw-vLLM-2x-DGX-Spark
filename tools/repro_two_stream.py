@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Two concurrent L.A.I.L-style streams. Crashed EngineCore on persistent_topk."""
+"""Two concurrent sampled prose streams. Crashed EngineCore on persistent_topk."""
 from __future__ import annotations
 
 import argparse

@@ -34,7 +34,7 @@ Measured on `e23-1214` (`9d043e7`, `AUDIT=strict WARMUP=1 SKIP_DOWNLOAD=1 ./run.
 
 | Metric | `e23-1214` (2.780 bpw per-expert MCG) |
 |---|---|
-| **C1 Prose Decode** (L.A.I.L 512 tok / greedy prose / prose_long) | **42.74 / 49.28 / 41.63 tok/s** (56.9 / 52.6 ms/step) |
+| **C1 Prose Decode** (sampled prose t=0.2 512 tok / greedy prose / prose_long) | **42.74 / 49.28 / 41.63 tok/s** (56.9 / 52.6 ms/step) |
 | **C1 Code / Structured** (`bench_decode.py`) | **67.19 / 122.84 tok/s** |
 | **C4 Aggregate** (4 distinct streams: prose / prose_long / code / structured) | **100.41 / 92.80 / 135.60 / 288.71 tok/s** (peaks 113.17 / 177.02) |
 | **Cold Prefill** (`WARMUP=1`, `pp_novel`, 4K / 16K / 64K) | **2,711.1 / 3,721.0 / 4,272.8 tok/s** (64K peak **4,407.1 tok/s**) |

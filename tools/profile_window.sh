@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Profile ONE L.A.I.L prose request on a serve booted with
+# Profile ONE sampled prose (t=0.2) request on a serve booted with
 #   EXTRA_ARGS='--profiler-config {"profiler":"torch","torch_profiler_dir":"/tmp/dsv41-traces"}'
 # (run.sh forwards EXTRA_ARGS to the worker, so both ranks write traces).
 #

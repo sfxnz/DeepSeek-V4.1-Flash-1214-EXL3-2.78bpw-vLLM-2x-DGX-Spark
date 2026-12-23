@@ -27,12 +27,12 @@ class Sm120PageTests(unittest.TestCase):
         self.assertIn(64, sizes)
         self.assertIn(128, sizes)
 
-    def test_lail_81_token_prefill_uses_orchestrator(self) -> None:
+    def test_short_81_token_prefill_uses_orchestrator(self) -> None:
         self.assertFalse(self.mod.uses_prefill_orchestrator(16))
         self.assertFalse(self.mod.uses_prefill_orchestrator(64))
         self.assertTrue(self.mod.uses_prefill_orchestrator(81))
 
-    def test_block64_ratio2_extra_page_is_the_lail_crash(self) -> None:
+    def test_block64_ratio2_extra_page_is_the_short_prefill_crash(self) -> None:
         extra = self.mod.extra_page_block_size(64, 2)
         self.assertEqual(extra, 32)
         self.assertNotEqual(extra, self.mod.FLASHINFER_DSV4_PAGE_BLOCK_SIZE)
@@ -303,9 +303,9 @@ class Sm120PageTests(unittest.TestCase):
         self.assertNotIn("_supports_varlen_paged_mqa_logits", patched)
         self.assertEqual(self.mod.patch_indexer_adaptive_source(patched), patched)
 
-    def test_skip_indexer_for_short_lail_context(self) -> None:
+    def test_skip_indexer_for_short_prose_context(self) -> None:
         skip = self.mod.skip_indexer_for_short_context
-        # L.A.I.L 61+512 tokens, compress 1 and 2, topk 512.
+        # Short prose 61+512 tokens, compress 1 and 2, topk 512.
         self.assertTrue(skip(61, 1, 512))
         self.assertTrue(skip(573, 2, 512))
         self.assertFalse(skip(573, 1, 512))
@@ -337,7 +337,7 @@ class Sm120PageTests(unittest.TestCase):
         self.assertIn("native_next_n_supported(next_n)", patched)
         self.assertEqual(self.mod.patch_native_indexer_decode_source(patched), patched)
 
-    def test_compressed_extra_topk_covers_lail_without_leaving_dispatch(self) -> None:
+    def test_compressed_extra_topk_covers_short_context_without_leaving_dispatch(self) -> None:
         width = self.mod.compressed_extra_topk_width
         legal = self.mod.FLASHINFER_DSV4_DECODE_TOPK
         self.assertEqual(width(61, 512), 128)

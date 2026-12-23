@@ -33,7 +33,7 @@ def manager_block_for_flashinfer_extra(
 ) -> int:
     """Raise ratio-2 manager pages to 128 so extra_page_block_size stays 64.
 
-    L.A.I.L 81-token prefill died with extra_page_block_size=32
+    81-token short prefill died with extra_page_block_size=32
     (manager 64 / compress_ratio 2). Decode kernels tolerate that. The
     SM120 prefill orchestrator does not.
     """
@@ -422,7 +422,7 @@ def skip_indexer_for_short_context(
     """Skip Lightning Indexer GEMM when every compressed token fits in topk.
 
     vLLM also requires ``not is_current_stream_capturing()``, so CUDA graphs
-    bake in the full 32-head indexer even for a 61-token L.A.I.L prefill.
+    bake in the full 32-head indexer even for a 61-token short prefill.
     """
     if int(compress_ratio) <= 0:
         return False
@@ -483,7 +483,7 @@ def swa_image_tokens_for_dispatch(window_size: int, max_image_tokens: int) -> in
 
     SM120 dual-cache prefill (SWA + compressed, 38/40 backbone layers) is
     instantiated only for SWA topk=128. Returning extra image columns of 896
-    or 1024 makes ``dispatch_dsv4_dual`` return false on the L.A.I.L 81-token
+    or 1024 makes ``dispatch_dsv4_dual`` return false on the 81-token short
     prefill. Keep the index width at ``window_size``. This does not write
     hf_config.vision_max_n_token, so VL weights still load.
     """

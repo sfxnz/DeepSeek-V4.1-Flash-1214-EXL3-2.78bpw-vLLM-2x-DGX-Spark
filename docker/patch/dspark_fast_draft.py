@@ -630,7 +630,7 @@ def _install_local_topk_markov(k_local: int) -> str:
                 )
             return True
 
-        # Probabilistic (temperature > 0, e.g. L.A.I.L): keep 64x smaller AllGather,
+        # Probabilistic (temperature > 0, e.g. sampled prose): keep 64x smaller AllGather,
         # scatter gathered candidates into a -inf dense buffer for stock gumbel_sample.
         c_ids = packed_all[..., 0].to(torch.int64).view(num_reqs, n_spec, m_cand)
         c_vals = packed_all[..., 1].view(torch.float32).to(head_hidden.dtype).view(num_reqs, n_spec, m_cand)

@@ -216,7 +216,7 @@ measured:
     rows:
       - {phase: prose, concurrency: 1, decode: "58.61", aggregate: "58.61", ttft_p50: "0.172", evidence: "docs/ROUND48_BREAKTHROUGH.md"}
       - {phase: structured, concurrency: 1, decode: "132.43", aggregate: "132.43", ttft_p50: "0.184", evidence: "docs/ROUND48_BREAKTHROUGH.md"}
-      - {phase: lail_prose, concurrency: 1, decode: "42.74", aggregate: "42.74", ttft_p50: "0.258", evidence: "docs/BASELINE_1214.md"}
+      - {phase: sampled_prose, concurrency: 1, decode: "42.74", aggregate: "42.74", ttft_p50: "0.258", evidence: "docs/BASELINE_1214.md"}
       - {phase: prose_long, concurrency: 1, decode: "48.67", aggregate: "48.67", ttft_p50: "0.210", evidence: "docs/ROUND48_BREAKTHROUGH.md"}
       - {phase: code, concurrency: 1, decode: "75.95", aggregate: "75.95", ttft_p50: "0.195", evidence: "docs/ROUND48_BREAKTHROUGH.md"}
       - {phase: structured, concurrency: 4, decode: "73.87", aggregate: "295.49", ttft_p50: "0.350", evidence: "docs/ROUND48_BREAKTHROUGH.md"}

@@ -4,6 +4,7 @@ Serve [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/
 
 - **Weight pack:** [sfxnz/DeepSeek-V4.1-Flash-1214-EXL3](https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3) @ `72eafca558ce82ae241ee81e9937a64e843ce26c` (`main`, 2.780 bpw per-expert mixed-K {2,3,4} EXL3 MCG routed experts via ExLlamaV3 v1.7.4 `scaled_hessian=True` + on-manifold Hessians for layers 20 to 39, source BF16 `lm_head` with online MXFP8 toggle, NVMe Engram)
 - **Image:** `dsv41-flash-exl3-sm121:e23-1214` | **Served model:** `deepseek-ai/DeepSeek-V4.1-Flash-1214`
+- **Ecosystem:** [Sparkline](https://github.com/sfxnz/sparkline) (companion benchmark and cluster monitoring dashboard) | [spark-recipes](https://github.com/sfxnz/spark-recipes) (DGX Spark recipe index)
 - The [historical measurements](docs/BASELINE_1214.md) used an earlier build. This branch adds experimental serving paths. Benchmark the exact launch settings you intend to run.
 
 ## Quick Start
@@ -33,7 +34,7 @@ On the first launch, `./run.sh` performs these steps.
 python3 smoke_chat.py
 python3 smoke_vision.py
 python3 bench_decode.py --phase prose --concurrency 1
-python3 tools/measure_lail_prose.py
+python3 tools/measure_sampled_prose.py
 ```
 
 Stop a running server from its original checkout before upgrading. The new stop script requires a confirmation that older servers cannot send.
@@ -76,7 +77,7 @@ The e23-1214 receipts predate this branch. The two GPUs ran at 2,177 to 2,184 MH
 
 | Metric | `e23-1214` (2.780 bpw per-expert MCG) |
 |---|---|
-| **C1 Prose Decode** (L.A.I.L 512 tok / greedy prose / prose_long) | **42.74 / 49.28 / 41.63 tok/s** (56.9 / 52.6 ms/step) |
+| **C1 Prose Decode** (sampled prose t=0.2 512 tok / greedy prose / prose_long) | **42.74 / 49.28 / 41.63 tok/s** (56.9 / 52.6 ms/step) |
 | **C1 Code / Structured** (`bench_decode.py`) | **67.19 / 122.22 tok/s** |
 | **C4 adjusted aggregate** (repeated prompt, prose / prose_long / code / structured) | **100.41 / 92.80 / 135.60 / 288.71 tok/s** |
 | **Cold Prefill** (`WARMUP=1`, `pp_novel`, 4K / 16K / 64K) | **2,711.1 / 3,721.0 / 4,272.8 tok/s** (64K peak **4,407.1 tok/s**) |
@@ -98,7 +99,7 @@ The e23-1214 receipts predate this branch. The two GPUs ran at 2,177 to 2,184 MH
 |---|---|---:|---:|---:|
 | prose | 1 | 58.61 | 58.61 | 0.172 s |
 | structured | 1 | 132.43 | 132.43 | 0.184 s |
-| lail_prose | 1 | 42.74 | 42.74 | 0.258 s |
+| sampled_prose | 1 | 42.74 | 42.74 | 0.258 s |
 | prose_long | 1 | 48.67 | 48.67 | 0.210 s |
 | code | 1 | 75.95 | 75.95 | 0.195 s |
 | structured | 4 | 73.87 | 295.49 | 0.350 s |

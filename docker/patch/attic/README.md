@@ -17,7 +17,7 @@ wire it in `sitecustomize.py` or a Dockerfile.
 | `prefer_b12x_bmm.py` | b12x before emulation for the MXFP8 BMM (MLA wo_a) | unwired; `sitecustomize.py` wires `prefer_b12x_mxfp8.py` only |
 | `widen_mla_kv_buf.py` | MLA decode KV buffer widen | unwired (flags.md rejected table) |
 | `sm120_wo_a.py` | b12x wo_a dense GEMM | unwired: waves 21.23/23.00, not faster than torch.bmm |
-| `c1_graph_safe_adaptive.py` | extra graphs / pin-budget | unwired: failed L.A.I.L (22.5, 21.1) |
+| `c1_graph_safe_adaptive.py` | extra graphs / pin-budget | unwired: failed sampled prose (22.5, 21.1) |
 | `widen_p2b_{fma,cp16,cpasync,ldg,pf4,nocoop}.py` | alternate p2b decode kernels | rejected or reverted (flags.md p2b row, `evidence/p2b-*`) |
 
 Kept in `docker/patch/` on purpose:

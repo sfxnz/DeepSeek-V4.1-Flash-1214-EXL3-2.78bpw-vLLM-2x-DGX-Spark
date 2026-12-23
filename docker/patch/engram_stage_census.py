@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Census instrumentation for the Engram disk stager (diagnostic only).
 
-The L.A.I.L decode step carries a 15-28 ms inter-step gap that is almost
+The sampled decode step carries a 15-28 ms inter-step gap that is almost
 entirely `EngramDiskStager.stage`: hash D2H sync, NVMe row preads, CPU
 dequant, H2D. This patch times each phase and logs the row counts so the
 next patch can target the real bottleneck. No behavior change.

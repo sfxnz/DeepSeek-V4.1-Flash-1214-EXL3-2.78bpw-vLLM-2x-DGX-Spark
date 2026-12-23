@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Prefetch Engram disk rows for the next decode step (fadvise WILLNEED).
 
-Even after parallel staging, the L.A.I.L decode step loses ~11 ms/step to
+Even after parallel staging, the sampled decode step loses ~11 ms/step to
 cold-row NVMe reads: each step's newly accepted tokens hash to first-touch
 rows, the staging gather runs after the step's GPU work drains, and the GPU
 idles while preads land.

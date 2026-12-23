@@ -97,8 +97,8 @@ def parse(arm: str, ts: str, out: Path, mode: str) -> dict:
         "arm": arm, "ts": ts, "host": "", "serve_image": None,
         "serve_cmd_digest": None, "prose_median_tok_s": None,
         "prose_runs": [], "acceptance": None, "prefill_8k_tok_s": None,
-        "prefill_32k_tok_s": None, "lail_prose_median_tok_s": None,
-        "lail_runs": [], "lail_post_eos_fraction": None,
+        "prefill_32k_tok_s": None, "sampled_prose_median_tok_s": None,
+        "sampled_prose_runs": [], "sampled_prose_post_eos_fraction": None,
         "memavail_after_prefill_gib_spark1": None,
         "memavail_after_prefill_gib_spark2": None,
         "prefill_novel_8k_tok_s": None, "prefill_novel_32k_tok_s": None,
@@ -215,17 +215,17 @@ def parse(arm: str, ts: str, out: Path, mode: str) -> dict:
         res["disarm_lines"] = parse_disarm(log("08-disarm.log"))
         res["lever_disarmed"] = any(res["disarm_lines"].values())
 
-    # L.A.I.L prose median + per-run rates; acceptance fallback
-    m = last_summary(log("04-lail.log"))
+    # sampled prose (t=0.2) median + per-run rates; acceptance fallback
+    m = last_summary(log("04-sampled-prose.log"))
     if isinstance(m, dict):
-        res["lail_prose_median_tok_s"] = round(m["median_lail_tok_s"], 2)
-        res["lail_post_eos_fraction"] = m.get("post_eos_fraction")
+        res["sampled_prose_median_tok_s"] = round(m["median_sampled_prose_tok_s"], 2)
+        res["sampled_prose_post_eos_fraction"] = m.get("post_eos_fraction")
         if res["acceptance"] is None and "median_acceptance_len" in m:
             res["acceptance"] = round(m["median_acceptance_len"], 3)
-    for payload in re.findall(r"run=\d+ (\{.*\})", log("04-lail.log")):
+    for payload in re.findall(r"run=\d+ (\{.*\})", log("04-sampled-prose.log")):
         try:
-            res["lail_runs"].append(
-                round(json.loads(payload)["lail_tok_s"], 2))
+            res["sampled_prose_runs"].append(
+                round(json.loads(payload)["sampled_prose_tok_s"], 2))
         except (json.JSONDecodeError, KeyError):
             pass
 
@@ -248,7 +248,7 @@ def parse(arm: str, ts: str, out: Path, mode: str) -> dict:
         "VLLM_HOST_IP. host_state is read before the benches. "
         "MemAvailable read on both nodes right after benches/micro.py ends "
         "(its last phase is 32k tg: fresh ~32k prompts, 32 decode tokens "
-        "each), before the L.A.I.L runs."
+        "each), before the sampled prose runs."
     )
     return res
 

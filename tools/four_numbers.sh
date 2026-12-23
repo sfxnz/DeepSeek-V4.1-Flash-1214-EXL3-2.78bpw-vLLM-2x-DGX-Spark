@@ -13,8 +13,8 @@
 #      i.e. after its 32k tg phase (fresh ~32k prompts prefilled, then 32
 #      decode tokens each), not straight after a prefill (free -h / free -b -
 #      never nvidia-smi)
-# Plus DSpark acceptance (/metrics deltas) and L.A.I.L prose median
-# (tools/measure_lail_prose.py - CLI twin of L.A.I.L's own bench math).
+# Plus DSpark acceptance (/metrics deltas) and sampled prose (t=0.2) median
+# (tools/measure_sampled_prose.py - c=1, 512 tokens, temperature 0.2).
 # Honesty cells: prose_long c=1 + c=2 (natural length >= max_tokens, so no
 # post-EOS tokens), warm-prefix (same ~2k prompt twice, nonce at the end),
 # and provenance: filtered NCCL|DSV41|VLLM container env + digest on both
@@ -31,7 +31,7 @@
 #
 # Capture order is serialized on purpose (concurrent prefill chunks
 # contaminate each other): provenance -> prose 9x -> micro
-# 8k+32k -> free both nodes (after micro's 32k tg phase) -> L.A.I.L 3x ->
+# 8k+32k -> free both nodes (after micro's 32k tg phase) -> sampled prose 3x ->
 # prose_long c=1/c=2 5x -> warm-prefix -> disarm scan. Runtime budget ~20-25 min (estimate;
 # re-measure on the first campaign run).
 set -euo pipefail
@@ -109,8 +109,8 @@ python3 benches/micro.py --contexts 8192 32768 --runs 3 2>&1 \
   ssh -o ConnectTimeout=10 -o BatchMode=yes spark2 free -b
 } 2>&1 | tee "$out/03-mem.log"
 
-# --- L.A.I.L prose 3x (the user-visible number) ---------------------------
-python3 tools/measure_lail_prose.py --runs 3 2>&1 | tee "$out/04-lail.log"
+# --- sampled prose (t=0.2) 3x (the user-visible number) -------------------
+python3 tools/measure_sampled_prose.py --runs 3 2>&1 | tee "$out/04-sampled-prose.log"
 
 # --- prose_long c=1 + c=2 (no post-EOS tokens; natural probe per phase) ----
 python3 bench_decode.py --phase prose_long --concurrency 1 2 --max-tokens 200 \

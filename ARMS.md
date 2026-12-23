@@ -41,7 +41,7 @@ history (Sept model, 2.0 bpw pack). Their evidence is in the Sept recipe,
    first campaign run):
    ```bash
    tools/four_numbers.sh --arm <name>          # prose 9x median, pp_warm/pp_novel 8k/32k,
-                                               # MemAvailable both nodes, L.A.I.L 3x,
+                                               # MemAvailable both nodes, sampled prose 3x,
                                                # prose_long c=1/c=2, warm-prefix,
                                                # env digest per rank, page cache
    ```
@@ -53,15 +53,15 @@ history (Sept model, 2.0 bpw pack). Their evidence is in the Sept recipe,
 
    **Order on a fresh boot** (the Round 34 FULL and DECODE protocols; keep
    it the same on every arm so the cells compare like with like):
-   `smoke_chat.py` + `smoke_vision.py`, then the fresh L.A.I.L
-   (`tools/measure_lail_prose.py --runs 10`), then `bench_decode.py`, then
-   `benches/micro.py`, quality, and C2-STRESS last. The L.A.I.L goes before
+   `smoke_chat.py` + `smoke_vision.py`, then the fresh sampled prose
+   (`tools/measure_sampled_prose.py --runs 10`), then `bench_decode.py`, then
+   `benches/micro.py`, quality, and C2-STRESS last. Sampled prose goes before
    `bench_decode.py` because bench_decode's default `--concurrency 1 2`
-   sends c=2 traffic. A c=1 cell that has to run before the L.A.I.L passes
+   sends c=2 traffic. A c=1 cell that has to run before sampled prose passes
    `--concurrency 1`.
 6. **Promote rule**. The old text here ("9-run prose median beats
    baseline") was never what decided an arm. Rounds R16-R33 used +3% on
-   the pooled L.A.I.L t=0.2 median (flags.md sections Round 16, Round 21,
+   the pooled sampled prose t=0.2 median (flags.md sections Round 16, Round 21,
    Round 23, Round 30, Round 32 and Round 33). That gate sits inside boot-to-boot
    noise: the identical config measured 27.40/26.13/28.01
    (`results/2026-09-21-cpuhash/VERDICT.md`), and lm_head went from REVERT
@@ -165,7 +165,7 @@ history (Sept model, 2.0 bpw pack). Their evidence is in the Sept recipe,
    ms/step deltas, not only the pooled number.
    1017 reference cells (boot D1, one boot, the release defaults,
    `results/2026-10-18-1017/boot-d1/`; `bench_decode.py`, `benches/micro.py`
-   and the fresh L.A.I.L, not `four_numbers.sh`): L.A.I.L prose c=1 (512
+   and the fresh sampled prose, not `four_numbers.sh`): sampled prose c=1 (512
    tokens, t=0.2, median of 3) 39.6 tok/s at 52.5 ms/step, acceptance 2.09;
    bench_decode prose c=1 (x9, 200 tokens) 49.6 tok/s at 52.2 ms/step,
    acceptance 2.58; structured c=1 (x9) 77.0 tok/s at 51.4 ms/step,

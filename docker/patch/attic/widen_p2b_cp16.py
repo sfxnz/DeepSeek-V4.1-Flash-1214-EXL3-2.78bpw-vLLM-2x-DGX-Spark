@@ -2,7 +2,7 @@
 """Prefetch p2b trellis B with 16-byte cp.async.cg, one copy per 4 lanes.
 
 4-byte cp.async.ca (widen_p2b_cpasync) matched __ldcs coalescing and lost
-L.A.I.L (22.53/21.25). A warp already touches 128 B per (i,l). 16 B cg is
+sampled prose (t=0.2) (22.53/21.25). A warp already touches 128 B per (i,l). 16 B cg is
 the copy width MLA uses on this GPU (cp_async_16B). Lane groups of 4 issue
 one 16 B load into smem. CFG=1, launch_bounds, and m-row work lists stay.
 """

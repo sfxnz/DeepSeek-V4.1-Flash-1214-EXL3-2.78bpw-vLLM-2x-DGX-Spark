@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay the L.A.I.L prefill that killed EngineCore (81 tokens > 64)."""
+"""Replay the short prefill that killed EngineCore (81 tokens > 64)."""
 from __future__ import annotations
 
 import argparse

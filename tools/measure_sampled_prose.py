@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Frozen L.A.I.L prose decode harness: c=1, 512 tokens, temperature 0.2.
+"""Frozen sampled prose decode harness: c=1, 512 tokens, temperature 0.2.
 
-Matches local-ai-lab packages/serve-engine/app/services/perf.py
-(completion_body + decode_tok_per_s = completion_tokens / post-TTFT wall).
-Also reports recipe math (completion_tokens-1) and DSpark acceptance.
+Reports both total-completion decode rate (completion_tokens / post-TTFT wall)
+and recipe math (completion_tokens - 1) plus DSpark acceptance.
 
 After the measured runs, one probe WITHOUT ignore_eos/min_tokens records
 natural_completion_tokens + natural_finish_reason, and the SUMMARY carries
@@ -27,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from bench_decode import acceptance, decode_rate, post_eos_fraction, spec_counters  # noqa: E402
 
-LAIL_PROSE = (
+SAMPLED_PROSE = (
     "Continue this essay in the same voice. Do not stop.\n\n"
     "Decode throughput and time-to-first-token feel different when a coding "
     "agent shares a long system prompt across tabs on a DGX Spark with unified "
@@ -37,8 +36,8 @@ MAX_TOKENS = 512
 TEMPERATURE = 0.2
 
 
-def lail_decode_tok_s(completion_tokens: int, decode_s: float) -> float:
-    """L.A.I.L decode tok/s: usage completion_tokens over wall after first token."""
+def sampled_decode_tok_s(completion_tokens: int, decode_s: float) -> float:
+    """Sampled prose decode tok/s: usage completion_tokens over wall after first token."""
     if decode_s <= 0 or completion_tokens <= 0:
         return 0.0
     return completion_tokens / decode_s
@@ -86,7 +85,7 @@ def prose_collapsed(text: str) -> bool:
 def completion_body(model: str, ignore_eos: bool = True) -> dict:
     body = {
         "model": model,
-        "messages": [{"role": "user", "content": LAIL_PROSE}],
+        "messages": [{"role": "user", "content": SAMPLED_PROSE}],
         "max_tokens": MAX_TOKENS,
         "temperature": TEMPERATURE,
         "stream": True,
@@ -156,7 +155,7 @@ def stream_one(url: str, model: str, ignore_eos: bool = True) -> dict:
         "completion_tokens": completion,
         "finish_reason": finish_reason,
         "chunks": chunks,
-        "lail_tok_s": lail_decode_tok_s(completion, decode_s),
+        "sampled_prose_tok_s": sampled_decode_tok_s(completion, decode_s),
         "recipe_tok_s": decode_rate(completion, decode_s),
         "tokens_per_chunk": (completion / chunks) if chunks else 0.0,
         "repeat_ratio": ratio,
@@ -174,7 +173,7 @@ def main() -> int:
     metrics_url = args.url.split("/v1/", 1)[0] + "/metrics"
     print(
         f"url={args.url} model={args.model} max_tokens={MAX_TOKENS} "
-        f"temperature={TEMPERATURE} runs={args.runs} phase=lail_prose c=1",
+        f"temperature={TEMPERATURE} runs={args.runs} phase=sampled_prose c=1",
         flush=True,
     )
     rows = []
@@ -192,12 +191,12 @@ def main() -> int:
             )
             return 2
     summary = {
-        "phase": "lail_prose",
+        "phase": "sampled_prose",
         "concurrency": 1,
         "max_tokens": MAX_TOKENS,
         "temperature": TEMPERATURE,
         "n": len(rows),
-        "median_lail_tok_s": statistics.median(r["lail_tok_s"] for r in rows),
+        "median_sampled_prose_tok_s": statistics.median(r["sampled_prose_tok_s"] for r in rows),
         "median_recipe_tok_s": statistics.median(r["recipe_tok_s"] for r in rows),
         "median_ttft_s": statistics.median(r["ttft_s"] for r in rows),
         "median_completion_tokens": statistics.median(
@@ -206,7 +205,7 @@ def main() -> int:
     }
     probe = stream_one(args.url, args.model, ignore_eos=False)
     print(
-        f"natural phase=lail_prose completion_tokens={probe['completion_tokens']} "
+        f"natural phase=sampled_prose completion_tokens={probe['completion_tokens']} "
         f"finish_reason={probe['finish_reason']}",
         flush=True,
     )

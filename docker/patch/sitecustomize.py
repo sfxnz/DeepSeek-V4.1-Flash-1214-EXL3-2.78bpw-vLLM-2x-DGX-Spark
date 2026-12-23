@@ -355,7 +355,7 @@ _patch("g8_load_tracer", _p_g8_load_tracer)
 
 
 # c1_graph_safe_adaptive is unwired. Extra-graphs and pin-budget=2 both
-# failed L.A.I.L (22.5 and 21.1). 6-token-verify family is closed.
+# failed sampled prose (t=0.2) (22.5 and 21.1). 6-token-verify family is closed.
 
 # SM120 MXFP8 Q/O: vLLM hardcodes mm_mxfp8 backend=cutlass. auto prefers
 # b12x small-M tiles on SM120/SM121 and falls back to cutlass if needed.
@@ -1283,7 +1283,7 @@ if not _SKIP_MP_HELPER:
 
 # Engram disk stager census: time the per-step NVMe gather phases. The
 # inter-step gap is dominated by EngramDiskStager.stage (15-28 ms/step at
-# L.A.I.L shapes); this census names the phase so the fast-stager patch can
+# sampled decode shapes); this census names the phase so the fast-stager patch can
 # target it. Diagnostic only; enable with DSV41_ENGRAM_CENSUS=1.
 if not _SKIP_MP_HELPER:
     try:

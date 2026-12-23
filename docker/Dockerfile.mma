@@ -1,7 +1,7 @@
 # Experiment image: p2b mma-over-m rows, full chain incl. widen_p2b_mma.
 # Derived from the recipe image so exllamav3 and the base patches are reused.
 # Chain order matters: mma was authored after mrow and before cfg1.
-# Decode regresses on this image (known: L.A.I.L ~10.8); measure PREFILL only.
+# Decode regresses on this image (known: sampled prose ~10.8); measure PREFILL only.
 FROM dsv41-flash-exl3-sm121
 
 # The base image's patch snapshot predates widen_p2b_codebook.py; refresh it.

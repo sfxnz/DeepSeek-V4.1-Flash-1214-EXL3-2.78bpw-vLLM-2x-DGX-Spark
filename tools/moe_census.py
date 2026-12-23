@@ -208,9 +208,9 @@ def main() -> int:
         for p in args.npy:
             arrays[Path(p).stem] = np.load(p, allow_pickle=False)
     else:
-        from measure_lail_prose import LAIL_PROSE, MAX_TOKENS, TEMPERATURE
+        from measure_sampled_prose import SAMPLED_PROSE, MAX_TOKENS, TEMPERATURE
 
-        prompts = {"lail": LAIL_PROSE, **{f"code{i}": p for i, p in enumerate(CODE_PROMPTS)}}
+        prompts = {"prose": SAMPLED_PROSE, **{f"code{i}": p for i, p in enumerate(CODE_PROMPTS)}}
         for name, prompt in prompts.items():
             for run in range(args.runs):
                 key = f"{name}_r{run}"
@@ -221,7 +221,7 @@ def main() -> int:
                     np.save(args.save_npy / f"{key}.npy", arrays[key])
 
     result = census(arrays, args.m)
-    for group in ("lail", "code"):
+    for group in ("prose", "code"):
         sub = {k: v for k, v in arrays.items() if k.startswith(group)}
         if sub:
             result[f"{group}_dup"] = census(sub, args.m)["dup_mean_over_layers"]

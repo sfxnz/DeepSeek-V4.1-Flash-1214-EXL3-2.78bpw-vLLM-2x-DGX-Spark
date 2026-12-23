@@ -14,7 +14,7 @@ consecutive item indices, so neighbouring blocks stream the same trellis
 lines at about the same time. Item math, scratch slots, reduce and
 grid.sync count are unchanged, so the output is bit-exact.
 
-Why this is not evidence/p2b-ldg (REVERT, L.A.I.L 22.87/21.22 vs
+Why this is not evidence/p2b-ldg (REVERT, sampled prose (t=0.2) 22.87/21.22 vs
 23.44/22.37): ldg kept the row-major order and made every B load L2-cached,
 hoping a line survives ~18 MB of other streaming until the next row asks
 for it. Here the loads stay __ldcs. The duplicate read is issued while the

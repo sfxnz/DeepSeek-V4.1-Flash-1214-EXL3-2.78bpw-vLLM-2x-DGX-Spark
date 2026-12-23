@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Parallel Engram disk staging across per-layer tables.
 
-Census (DSV41_ENGRAM_CENSUS=1) + trace forensics on the L.A.I.L decode
+Census (DSV41_ENGRAM_CENSUS=1) + trace forensics on the sampled decode
 step: the GPU idles 15-28 ms between decode steps, and the innermost frame
 spanning those gaps is `_thread.lock.acquire` under
 `engram_disk._read_rows -> Future.result`. The EngramDiskStager stages 13
