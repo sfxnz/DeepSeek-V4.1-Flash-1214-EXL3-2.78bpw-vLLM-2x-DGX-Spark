@@ -1,7 +1,7 @@
 # DeepSeek-V4.1-Flash-1214 EXL3 on 2x DGX Spark
 
 <p align="center">
-  <img src="assets/spec-card-stone-r48.svg" alt="DeepSeek-V4.1-Flash-1214 Round 48 Blackwell sm_121a Spec Card" width="100%">
+  <img src="assets/hero-obsidian-r48.svg" alt="DeepSeek-V4.1-Flash-1214 Round 48 Blackwell sm_121a Hero Card" width="100%">
 </p>
 
 Serve [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) across two NVIDIA DGX Spark (GB10) nodes at tensor-parallel 2 using vLLM, Blackwell `sm_121a` kernels, DSpark speculative decoding, and the full DeepSeek API gateway (Chat Completions, Anthropic Messages, OpenAI Responses, tool calls, vision, reasoning).
