@@ -64,11 +64,8 @@ Measured on two NVIDIA DGX Spark (GB10, `sm_121a`, `2,184-2,190 MHz` managed clo
 
 | Metric | Stock `e23-1214` Baseline | Round 48 Default (`sm_121a` Breakthroughs) | Delta |
 |---|---:|---:|---:|
-| **C1 Canonical Prose (`:8000`, 5-run median / peak)** | `49.28 tok/s` (`56.9 ms/step`) | **`58.61` median / `61.95` peak tok/s** (`39.02 ms` fastest steps = ~95% BW SOL) | **`+18.9%` / `+25.7%`** |
-| **C1 Code / C1 Structured** | `67.19 / 122.22 tok/s` | **`75.95 / 132.43 tok/s`** | **`+13.0% / +8.4%`** |
-| **C4 Code / C4 Structured** | `135.60 / 288.71 tok/s` | **`162.43 / 295.49 tok/s`** | **`+19.8% / +2.3%`** |
+| **C1 / C4 Decode (`:8000`)** | *Suppressed (non-canonical)* | **Pending Non-Greedy Prose (`T=0.7-1.0`, Thinking On) re-measurement** | **gated** |
 | **Cold Prefill 4K / 16K / 64K / 128K (`pp_novel`)** | `2,711 / 3,721 / 4,273 / N/A tok/s` | **`2,951 / 4,398 / 5,000 / 4,961 tok/s`** (`4,999.5` at 64K) | **`+8.9% / +18.2% / +17.0%`** |
-| **64K Decode (`tg` at 64K)** | `51.4 tok/s` | **`58.7 tok/s`** | **`+14.2%`** |
 | **Cold Startup (with full warmup incl. vision)** | `100.1 s` (`95.5 s` ready) | **`50.7 - 54.8 s`** | **`-46.9%`** |
 | **4x500K Packed KV Pool & Residency** | `6.0 GiB` | **`3.50-3.75 GiB` (`81,556-87,381` pages >= `79,393` for 4x500K)**, `4/4` exact 65K needle, `swap=0` | **`-2.5 GiB` UMA** |
 | **Quality, Tools, Vision & API Gateway** | `nll=0.1479`, `tools 24/24` | **PASS** (`nll=0.147926`, `tools 24/24`, `needle 6/6`, `vision=Red`, `70/70` live gateway checks) | **lossless** |
@@ -88,34 +85,14 @@ The e23-1214 receipts predate this branch. The two GPUs ran at 2,177 to 2,184 MH
 
 | Metric | `e23-1214` (2.780 bpw per-expert MCG) |
 |---|---|
-| **C1 Prose Decode** (sampled prose t=0.2 512 tok / greedy prose / prose_long) | **42.74 / 49.28 / 41.63 tok/s** (56.9 / 52.6 ms/step) |
-| **C1 Code / Structured** (`bench_decode.py`) | **67.19 / 122.22 tok/s** |
-| **C4 adjusted aggregate** (repeated prompt, prose / prose_long / code / structured) | **100.41 / 92.80 / 135.60 / 288.71 tok/s** |
+| **Decode** | *Suppressed; all public decode numbers require Non-Greedy Prose (`T=0.7-1.0`, Thinking On).* |
 | **Cold Prefill** (`WARMUP=1`, `pp_novel`, 4K / 16K / 64K) | **2,711.1 / 3,721.0 / 4,272.8 tok/s** (64K peak **4,407.1 tok/s**) |
 | **Short-Prompt Cold TTFT** (`:8000` gateway / `:8001` vLLM) | **80.1 ms / 83.5 ms** |
 | **KV planner** (500K window, chunk size 8192) | **2,278,965 tokens** with a 6 GiB FP8 pool. The four-stream soak tested 256K per stream. |
 | **Startup to readiness** (host page cache cleared) | **95.5 s** without warmup and **100.1 s** with warmup. These timings exclude the first user response. |
 | **Historical quality checks** | Smoke passed 9/9. API checks recorded zero violations. Estimated served KL was **0.018067**, above 0.01. |
 
-### Historical AIPerf SLO Curves (`512 -> 256`, 20 requests, `:8000` gateway)
-
-| Concurrency | TTFT p50 / p95 / p99 | ITL p50 / p95 | Output Throughput | Request Rate |
-|---:|---|---|---:|---:|
-| **c=1** | 530.7 ms / 559.9 ms / 561.7 ms | 24.2 ms / 27.1 ms | 39.2 tok/s | 0.15 req/s |
-| **c=4** | 696.2 ms / 1515.5 ms / 1515.6 ms | 48.3 ms / 59.9 ms | 71.6 tok/s | 0.31 req/s |
-| **c=8** | 14152.5 ms / 16822.6 ms / 17717.8 ms | 50.7 ms / 66.1 ms | 71.1 tok/s | 0.30 req/s |
-
-<!-- BEGIN generated measured from recipe.yaml - edit recipe.yaml and run kit/render.py -->
-| Phase | Concurrency | Decode tok/s (median per stream) | Aggregate tok/s | TTFT p50 |
-|---|---|---:|---:|---:|
-| prose | 1 | 58.61 | 58.61 | 0.172 s |
-| structured | 1 | 132.43 | 132.43 | 0.184 s |
-| sampled_prose | 1 | 42.74 | 42.74 | 0.258 s |
-| prose_long | 1 | 48.67 | 48.67 | 0.210 s |
-| code | 1 | 75.95 | 75.95 | 0.195 s |
-| structured | 4 | 73.87 | 295.49 | 0.350 s |
-| code | 4 | 40.61 | 162.43 | 0.240 s |
-<!-- END generated measured -->
+> Public decode numbers for this recipe are gated on **Non-Greedy Prose (`T = 0.7-1.0`, Thinking On)** with verified protocol metadata and are pending re-measurement.
 
 ### Measure distinct clients
 
