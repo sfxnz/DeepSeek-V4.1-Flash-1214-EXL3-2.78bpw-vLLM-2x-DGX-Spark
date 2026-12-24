@@ -94,17 +94,23 @@ def render_readme(text, recipe):
     rows = [f"| {fill(k, env)} | {fill(v, env)} |" for row in recipe["readme"]["defaults"] for k, v in row.items()]
     lines[start:stop] = DEFAULTS_HEADER + rows
     start, stop = find_block(lines, *md_markers("measured"), "README.md")
-    rows = [
-        f"| {r['phase']} | {r['concurrency']} | {r['decode']} | {r['aggregate']} | {r['ttft_p50']} s |"
-        for r in recipe["measured"]["decode"]["rows"]
-    ]
-    lines[start:stop] = MEASURED_HEADER + rows
+    raw_rows = recipe["measured"]["decode"].get("rows") or []
+    if raw_rows:
+        rows = [
+            f"| {r['phase']} | {r['concurrency']} | {r['decode']} | {r['aggregate']} | {r['ttft_p50']} s |"
+            for r in raw_rows
+        ]
+        lines[start:stop] = MEASURED_HEADER + rows
+    else:
+        lines[start:stop] = [
+            "> Public decode numbers for this recipe are gated on **Non-Greedy Prose (`T = 0.7-1.0`, Thinking On)** with verified protocol metadata and are pending re-measurement."
+        ]
     return "\n".join(lines)
 
 
 def evidence_gaps(recipe, repo):
     none, missing = [], []
-    for r in recipe["measured"]["decode"]["rows"]:
+    for r in recipe["measured"]["decode"].get("rows") or []:
         label = f"measured.decode {r['phase']} c={r['concurrency']}"
         path = r.get("evidence", "")
         if path in NO_EVIDENCE:

@@ -92,17 +92,13 @@ The e23-1214 receipts predate this branch. The two GPUs ran at 2,177 to 2,184 MH
 | **Startup to readiness** (host page cache cleared) | **95.5 s** without warmup and **100.1 s** with warmup. These timings exclude the first user response. |
 | **Historical quality checks** | Smoke passed 9/9. API checks recorded zero violations. Estimated served KL was **0.018067**, above 0.01. |
 
+<!-- BEGIN generated measured from recipe.yaml - edit recipe.yaml and run kit/render.py -->
 > Public decode numbers for this recipe are gated on **Non-Greedy Prose (`T = 0.7-1.0`, Thinking On)** with verified protocol metadata and are pending re-measurement.
+<!-- END generated measured -->
 
-### Measure distinct clients
+### Benchmark decode (canonical protocol)
 
-Keep the gateway on for end-to-end numbers. The command below measures six synchronized waves per concurrency with natural EOS and a 200-token budget. The JSONL reports total tokens divided by full wall time, per-stream decode, acceptance counters, output fingerprints, TTFT, observed scheduler concurrency and host load. Use the same settings on each side of a comparison.
-
-```bash
-python3 bench_decode.py --url http://127.0.0.1:8000/v1/chat/completions \
-  --phase prose_long --distinct --concurrency 1 4 8 16 \
-  --runs 6 --max-tokens 200 --jsonl /tmp/dsv41-prose.jsonl
-```
+Keep the gateway on for end-to-end numbers and benchmark decode with [Sparkline](https://github.com/sfxnz/sparkline) using **Non-Greedy Prose (`T = 0.7-1.0`, Thinking On)** with distinct prompts across concurrency levels. Do not publish greedy (`T = 0`), `thinking = false`, `code`, or `structured` decode numbers as speed metrics.
 
 ## API & Thinking
 
