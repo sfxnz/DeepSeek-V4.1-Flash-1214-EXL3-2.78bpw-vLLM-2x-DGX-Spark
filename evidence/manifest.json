@@ -1,9 +1,10 @@
 {
   "bench_id": "llm-decode",
-  "exported_at": "2026-12-24T16:11:38Z",
-  "hardware": "1x node",
+  "exported_at": "2026-12-24T16:14:02Z",
+  "hardware": "2x NVIDIA DGX Spark (GB10), TP=2",
   "metadata": {
     "bench_name": "Decode benchmark",
+    "hardware": "2x NVIDIA DGX Spark (GB10), TP=2",
     "nodes": {
       "node-1": {
         "agent_version": "0.6.0",
@@ -77,6 +78,7 @@
         "world_size": null
       }
     },
+    "prompt_type": "prose",
     "telemetry_trust": {
       "cluster_label": "2x DGX Spark \u00b7 GB10",
       "hardware_label": "NVIDIA GB10",
@@ -85,7 +87,9 @@
       "samples": 43,
       "steady_clocks": true,
       "zero_swap": null
-    }
+    },
+    "temperature": 0.8,
+    "thinking": true
   },
   "metrics": [
     {
@@ -140,12 +144,15 @@
     ],
     "max_tokens": 256,
     "model": "",
+    "prompt_type": "prose",
     "temperature": 0.8,
+    "thinking": true,
     "warmup": true
   },
   "provenance": {
     "model_repo": "sfxnz/DeepSeek-V4.1-Flash-1214-EXL3",
     "model_rev": "main",
+    "recipe_commit": "d962e08",
     "recipe_repo": "sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark"
   },
   "results": [
@@ -328,6 +335,6 @@
   ],
   "run_id": "0my1qry287mk",
   "schema_version": 1,
-  "sha256": "65cf1f14ae4a32e29c9e6c93445818b3cf57e6aab1af40b94ab85687ed786b4a",
+  "sha256": "00de6b85cea146110a6e90f860cd902868b97335d42196910a109b9b100bdc58",
   "status": "succeeded"
 }
