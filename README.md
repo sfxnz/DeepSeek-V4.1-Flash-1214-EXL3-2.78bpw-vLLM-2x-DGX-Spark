@@ -1,11 +1,23 @@
 # DeepSeek-V4.1-Flash-1214 EXL3 on 2x DGX Spark
 
-Serve [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) across two NVIDIA DGX Spark (GB10) nodes at tensor-parallel 2 using vLLM, DSpark speculative decoding, and the full DeepSeek API gateway (Chat Completions, Anthropic Messages, OpenAI Responses, tool calls, vision, reasoning).
+<p align="center">
+  <img src="assets/spec-card-stone-r48.svg" alt="DeepSeek-V4.1-Flash-1214 Round 48 Blackwell sm_121a Spec Card" width="100%">
+</p>
+
+Serve [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) across two NVIDIA DGX Spark (GB10) nodes at tensor-parallel 2 using vLLM, Blackwell `sm_121a` kernels, DSpark speculative decoding, and the full DeepSeek API gateway (Chat Completions, Anthropic Messages, OpenAI Responses, tool calls, vision, reasoning).
+
+| Metric | Round 48 Default (`sm_121a`) | Notes |
+|---|---|---|
+| **C1 Prose Decode** | **58.61 tok/s** median (**61.95** peak) | `:8000` gateway, ~95% BW SOL (`39.02 ms` fastest steps) |
+| **C4 Code / Structured** | **162.43 / 295.49 tok/s** | Multi-stream aggregate (`+19.8%` / `+2.3%` vs baseline) |
+| **Cold Prefill (`pp_novel`)** | **2,951 / 4,398 / 5,000 / 4,961 tok/s** | 4K / 16K / 64K / 128K (`4,999.5` at 64K) |
+| **64K Decode (`tg` at 64K)** | **58.7 tok/s** | `+14.2%` vs baseline |
+| **4x500K Packed KV Pool** | **3.50-3.75 GiB** (`swap=0`) | `81,556-87,381` pages, `4/4` exact 65K needle |
+| **Cold Startup (with warmup)** | **50.7-54.8 s** | `-46.9%` vs stock (`100.1 s`) |
 
 - **Weight pack:** [sfxnz/DeepSeek-V4.1-Flash-1214-EXL3](https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3) @ `72eafca558ce82ae241ee81e9937a64e843ce26c` (`main`, 2.780 bpw per-expert mixed-K {2,3,4} EXL3 MCG routed experts via ExLlamaV3 v1.7.4 `scaled_hessian=True` + on-manifold Hessians for layers 20 to 39, source BF16 `lm_head` with online MXFP8 toggle, NVMe Engram)
 - **Image:** `dsv41-flash-exl3-sm121:e23-1214` | **Served model:** `deepseek-ai/DeepSeek-V4.1-Flash-1214`
 - **Ecosystem:** [Sparkline](https://github.com/sfxnz/sparkline) (companion benchmark and cluster monitoring dashboard) | [spark-recipes](https://github.com/sfxnz/spark-recipes) (DGX Spark recipe index)
-- The [historical measurements](docs/BASELINE_1214.md) used an earlier build. This branch adds experimental serving paths. Benchmark the exact launch settings you intend to run.
 
 ## Quick Start
 
