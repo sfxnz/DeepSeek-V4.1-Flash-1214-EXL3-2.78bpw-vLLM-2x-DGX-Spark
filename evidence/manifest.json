@@ -1,0 +1,333 @@
+{
+  "bench_id": "llm-decode",
+  "exported_at": "2026-12-24T16:11:38Z",
+  "hardware": "1x node",
+  "metadata": {
+    "bench_name": "Decode benchmark",
+    "nodes": {
+      "node-1": {
+        "agent_version": "0.6.0",
+        "bench_image": null,
+        "bench_image_id": null,
+        "cpu_cores": {
+          "efficiency": 10,
+          "models": {
+            "Cortex-A725": 10,
+            "Cortex-X925": 10
+          },
+          "performance": 10,
+          "total": 20
+        },
+        "cpu_model": "10\u00d7 Cortex-X925 + 10\u00d7 Cortex-A725",
+        "cuda": "13.0",
+        "driver": "580.196.07",
+        "end": {
+          "mem_gpu": 110149746688,
+          "mem_used": 128031809536,
+          "power_w": 42.99,
+          "sm_mhz": 2171.0,
+          "temp_c": 64.0,
+          "throttle_mask": 0,
+          "ts": 1798127691.1905377,
+          "util": 96.0
+        },
+        "est_duration_s": 39.9,
+        "finished_ts": 1798127691.806444,
+        "gpu_cc": "12.1",
+        "gpu_name": "NVIDIA GB10",
+        "gpu_uuid": "[REDACTED]",
+        "hostname": "node-1",
+        "kernel": "7.0.0-1027-nvidia",
+        "node_id": "node-1",
+        "nvml": "13.580.196.07",
+        "os": "Ubuntu 24.04.5 LTS",
+        "params": {
+          "base_url": "http://127.0.0.1:8000",
+          "fill_to_max": false,
+          "levels": [
+            "1",
+            "2",
+            "3",
+            "4"
+          ],
+          "max_tokens": 256,
+          "model": "",
+          "temperature": 0.8,
+          "warmup": true
+        },
+        "peer_ip": "[REDACTED]",
+        "peer_node": null,
+        "rank": null,
+        "role": "single",
+        "start": {
+          "mem_gpu": 110149746688,
+          "mem_used": 127913611264,
+          "power_w": 9.773,
+          "sm_mhz": 2190.0,
+          "temp_c": 50.0,
+          "throttle_mask": 0,
+          "ts": 1798127649.1886325,
+          "util": 0.0
+        },
+        "started_ts": 1798127649.6057036,
+        "suite_git": null,
+        "suite_git_dirty": null,
+        "suite_sha256": "a99d2808958c603aeabb4ccb81a437d14e1e649dcc4c30aafba6e5af26716102",
+        "timeout_s": 239.7,
+        "world_size": null
+      }
+    },
+    "telemetry_trust": {
+      "cluster_label": "2x DGX Spark \u00b7 GB10",
+      "hardware_label": "NVIDIA GB10",
+      "peak_gpu_power_w": 46.9,
+      "peak_gpu_temp_c": 64.0,
+      "samples": 43,
+      "steady_clocks": true,
+      "zero_swap": null
+    }
+  },
+  "metrics": [
+    {
+      "label": "Peak aggregate decode (x4)",
+      "metric": "agg_decode_tok_s",
+      "unit": "tok/s",
+      "value": 73.1
+    },
+    {
+      "label": "Time to first token (x1)",
+      "metric": "ttft_ms",
+      "unit": "ms",
+      "value": 317.8
+    },
+    {
+      "label": "Single-stream decode (x1)",
+      "metric": "stream_decode_tok_s",
+      "unit": "tok/s",
+      "value": 39.6
+    },
+    {
+      "label": "x1 aggregate decode",
+      "metric": "decode_c1_agg_tok_s",
+      "unit": "tok/s",
+      "value": 39.6
+    },
+    {
+      "label": "x1 per-stream decode",
+      "metric": "decode_c1_stream_tok_s",
+      "unit": "tok/s",
+      "value": 39.6
+    },
+    {
+      "label": "x2 aggregate decode",
+      "metric": "decode_c2_agg_tok_s",
+      "unit": "tok/s",
+      "value": 59.6
+    }
+  ],
+  "model": "sfxnz/DeepSeek-V4.1-Flash-1214-EXL3",
+  "nodes": [
+    "node-1"
+  ],
+  "params": {
+    "base_url": "http://127.0.0.1:8000",
+    "fill_to_max": false,
+    "levels": [
+      "1",
+      "2",
+      "3",
+      "4"
+    ],
+    "max_tokens": 256,
+    "model": "",
+    "temperature": 0.8,
+    "warmup": true
+  },
+  "provenance": {
+    "model_repo": "sfxnz/DeepSeek-V4.1-Flash-1214-EXL3",
+    "model_rev": "main",
+    "recipe_repo": "sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark"
+  },
+  "results": [
+    {
+      "baseline": null,
+      "better": "higher",
+      "extras": {
+        "engine": "vllm",
+        "level": 4,
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "prompt_type": "prose"
+      },
+      "label": "Peak aggregate decode (x4)",
+      "metric": "agg_decode_tok_s",
+      "node_id": "node-1",
+      "regression": false,
+      "unit": "tok/s",
+      "value": 73.1
+    },
+    {
+      "baseline": null,
+      "better": "higher",
+      "extras": {
+        "engine": "vllm",
+        "level": 1,
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "prompt_type": "prose"
+      },
+      "label": "Single-stream decode (x1)",
+      "metric": "stream_decode_tok_s",
+      "node_id": "node-1",
+      "regression": false,
+      "unit": "tok/s",
+      "value": 39.6
+    },
+    {
+      "baseline": null,
+      "better": "lower",
+      "extras": {
+        "engine": "vllm",
+        "level": 1,
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "prompt_type": "prose"
+      },
+      "label": "Time to first token (x1)",
+      "metric": "ttft_ms",
+      "node_id": "node-1",
+      "regression": false,
+      "unit": "ms",
+      "value": 317.8
+    },
+    {
+      "baseline": null,
+      "better": "higher",
+      "extras": {
+        "engine": "vllm",
+        "level": 1,
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "prompt_type": "prose"
+      },
+      "label": "x1 aggregate decode",
+      "metric": "decode_c1_agg_tok_s",
+      "node_id": "node-1",
+      "regression": false,
+      "unit": "tok/s",
+      "value": 39.6
+    },
+    {
+      "baseline": null,
+      "better": "higher",
+      "extras": {
+        "engine": "vllm",
+        "level": 1,
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "prompt_type": "prose"
+      },
+      "label": "x1 per-stream decode",
+      "metric": "decode_c1_stream_tok_s",
+      "node_id": "node-1",
+      "regression": false,
+      "unit": "tok/s",
+      "value": 39.6
+    },
+    {
+      "baseline": null,
+      "better": "higher",
+      "extras": {
+        "engine": "vllm",
+        "level": 2,
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "prompt_type": "prose"
+      },
+      "label": "x2 aggregate decode",
+      "metric": "decode_c2_agg_tok_s",
+      "node_id": "node-1",
+      "regression": false,
+      "unit": "tok/s",
+      "value": 59.6
+    },
+    {
+      "baseline": null,
+      "better": "higher",
+      "extras": {
+        "engine": "vllm",
+        "level": 2,
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "prompt_type": "prose"
+      },
+      "label": "x2 per-stream decode",
+      "metric": "decode_c2_stream_tok_s",
+      "node_id": "node-1",
+      "regression": false,
+      "unit": "tok/s",
+      "value": 30.4
+    },
+    {
+      "baseline": null,
+      "better": "higher",
+      "extras": {
+        "engine": "vllm",
+        "level": 3,
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "prompt_type": "prose"
+      },
+      "label": "x3 aggregate decode",
+      "metric": "decode_c3_agg_tok_s",
+      "node_id": "node-1",
+      "regression": false,
+      "unit": "tok/s",
+      "value": 69.7
+    },
+    {
+      "baseline": null,
+      "better": "higher",
+      "extras": {
+        "engine": "vllm",
+        "level": 3,
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "prompt_type": "prose"
+      },
+      "label": "x3 per-stream decode",
+      "metric": "decode_c3_stream_tok_s",
+      "node_id": "node-1",
+      "regression": false,
+      "unit": "tok/s",
+      "value": 24.4
+    },
+    {
+      "baseline": null,
+      "better": "higher",
+      "extras": {
+        "engine": "vllm",
+        "level": 4,
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "prompt_type": "prose"
+      },
+      "label": "x4 aggregate decode",
+      "metric": "decode_c4_agg_tok_s",
+      "node_id": "node-1",
+      "regression": false,
+      "unit": "tok/s",
+      "value": 73.1
+    },
+    {
+      "baseline": null,
+      "better": "higher",
+      "extras": {
+        "engine": "vllm",
+        "level": 4,
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "prompt_type": "prose"
+      },
+      "label": "x4 per-stream decode",
+      "metric": "decode_c4_stream_tok_s",
+      "node_id": "node-1",
+      "regression": false,
+      "unit": "tok/s",
+      "value": 20.1
+    }
+  ],
+  "run_id": "0my1qry287mk",
+  "schema_version": 1,
+  "sha256": "65cf1f14ae4a32e29c9e6c93445818b3cf57e6aab1af40b94ab85687ed786b4a",
+  "status": "succeeded"
+}

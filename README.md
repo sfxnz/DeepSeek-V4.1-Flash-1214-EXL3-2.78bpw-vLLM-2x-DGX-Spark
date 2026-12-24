@@ -8,7 +8,7 @@ Serve [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/
 
 | Metric | Round 48 Default (`sm_121a`) | Notes |
 |---|---|---|
-| **C1 / C4 Decode** | **Pending Non-Greedy Prose (`T=0.7-1.0`, Thinking On) re-measurement** | `:8000` gateway, gated on Non-Greedy Prose (`T=0.7-1.0`, Thinking On) |
+| **C1 / C4 Decode** | **39.6 tok/s** C1 / **73.1 tok/s** C4 agg (`20.1 tok/s`/stream) | `:8000` gateway, Sparkline `0my1qry287mk` (`T=0.8`, Thinking On, `swap=0`, TTFT `317.8 ms`) |
 | **Cold Prefill (`pp_novel`)** | **2,951 / 4,398 / 5,000 / 4,961 tok/s** | 4K / 16K / 64K / 128K (`4,999.5` at 64K) |
 | **4x500K Packed KV Pool** | **3.50-3.75 GiB** (`swap=0`) | `81,556-87,381` pages, `4/4` exact 65K needle |
 | **Cold Startup (with warmup)** | **50.70 s** (`50.7-54.8 s`) | `-46.9%` vs stock (`100.1 s`) |
@@ -62,7 +62,7 @@ Measured on two NVIDIA DGX Spark (GB10, `sm_121a`, `2,184-2,190 MHz` managed clo
 
 | Metric | Stock `e23-1214` Baseline | Round 48 Default (`sm_121a` Breakthroughs) | Delta |
 |---|---:|---:|---:|
-| **C1 / C4 Decode (`:8000`)** | *Suppressed (non-canonical)* | **Pending Non-Greedy Prose (`T=0.7-1.0`, Thinking On) re-measurement** | **gated** |
+| **C1 / C4 Decode (`:8000`)** | *Suppressed (non-canonical)* | **`39.6 tok/s` C1 / `73.1 tok/s` C4 agg** (`T=0.8`, Thinking On, `0my1qry287mk`, `swap=0`, TTFT `317.8 ms`) | **verified** |
 | **Cold Prefill 4K / 16K / 64K / 128K (`pp_novel`)** | `2,711 / 3,721 / 4,273 / N/A tok/s` | **`2,951 / 4,398 / 5,000 / 4,961 tok/s`** (`4,999.5` at 64K) | **`+8.9% / +18.2% / +17.0%`** |
 | **Cold Startup (with full warmup incl. vision)** | `100.1 s` (`95.5 s` ready) | **`50.7 - 54.8 s`** | **`-46.9%`** |
 | **4x500K Packed KV Pool & Residency** | `6.0 GiB` | **`3.50-3.75 GiB` (`81,556-87,381` pages >= `79,393` for 4x500K)**, `4/4` exact 65K needle, `swap=0` | **`-2.5 GiB` UMA** |
@@ -91,7 +91,12 @@ The e23-1214 receipts predate this branch. The two GPUs ran at 2,177 to 2,184 MH
 | **Historical quality checks** | Smoke passed 9/9. API checks recorded zero violations. Estimated served KL was **0.018067**, above 0.01. |
 
 <!-- BEGIN generated measured from recipe.yaml - edit recipe.yaml and run kit/render.py -->
-> Public decode numbers for this recipe are gated on **Non-Greedy Prose (`T = 0.7-1.0`, Thinking On)** with verified protocol metadata and are pending re-measurement.
+| Phase | Concurrency | Decode tok/s (median per stream) | Aggregate tok/s | TTFT p50 |
+|---|---|---:|---:|---:|
+| prose_t08_think_on | 1 | 39.6 | 39.6 | 0.318 s |
+| prose_t08_think_on | 2 | 30.4 | 59.6 | 0.347 s |
+| prose_t08_think_on | 3 | 24.4 | 69.7 | 0.394 s |
+| prose_t08_think_on | 4 | 20.1 | 73.1 | 0.693 s |
 <!-- END generated measured -->
 
 ### Benchmark decode (canonical protocol)

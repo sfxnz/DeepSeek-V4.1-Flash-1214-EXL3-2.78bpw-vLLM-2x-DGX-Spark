@@ -211,9 +211,13 @@ readme:
 
 measured:
   decode:
-    conditions: "Round 48 Blackwell sm_121a breakthrough stack on e23-1214, pack sfxnz/DeepSeek-V4.1-Flash-1214-EXL3 (2.780 bpw per-expert mixed-K MCG), 2x DGX Spark GB10 TP=2 with steady 2,184-2,190 MHz host clock lock, KV_CACHE_MEMORY=3758096384 (3.50 GiB packed KV = 81,556 pages >= 79,393 pages for 4x500K; 3.75 GiB = 87,381 pages), MAX_NUM_BATCHED_TOKENS=6144, native MXFP6 target dense + MXFP4 draft dense, CUDA warp router GEMV, cuDNN M=2048 subtiling, SWA FP8 AllGather, hybrid gu64+gu128 MoE prefill, MLA FAST_MODE, swap=0. Cold startup with warmup: 50.70-54.82 s. Cold prefill (pp_novel): 4K 2,951.2, 16K 4,398.4, 64K 4,999.5, 128K 4,960.8 tok/s (64K decode 58.7 tok/s). Quality quick gate PASS (nll=0.147926, tools 24/24, needle 6/6, vision Red); gateway proof 70/70 live checks PASS; 4x65K concurrent needle 4/4 exact (15.61% KV, 0 preemptions)."
+    conditions: "Round 48 Blackwell sm_121a breakthrough stack on e23-1214, pack sfxnz/DeepSeek-V4.1-Flash-1214-EXL3 (2.780 bpw per-expert mixed-K MCG), 2x DGX Spark GB10 TP=2 with steady 2,184-2,190 MHz host clock lock, KV_CACHE_MEMORY=3758096384 (3.50 GiB packed KV = 81,556 pages >= 79,393 pages for 4x500K; 3.75 GiB = 87,381 pages), MAX_NUM_BATCHED_TOKENS=6144, native MXFP6 target dense + MXFP4 draft dense, CUDA warp router GEMV, cuDNN M=2048 subtiling, SWA FP8 AllGather, hybrid gu64+gu128 MoE prefill, MLA FAST_MODE, swap=0. Sparkline llm-decode run 0my1qry287mk (T=0.8, Thinking On, distinct prose, max_tokens=256, swap=0, clk=2190->2184 MHz). Cold startup with warmup: 50.70-54.82 s. Cold prefill (pp_novel): 4K 2,951.2, 16K 4,398.4, 64K 4,999.5, 128K 4,960.8 tok/s. Quality quick gate PASS (nll=0.147926, tools 24/24, needle 6/6, vision Red); gateway proof 70/70 live checks PASS; 4x65K concurrent needle 4/4 exact (15.61% KV, 0 preemptions)."
     units: {decode: tok/s per stream (median), aggregate: tok/s, ttft_p50: s}
-    rows: []
+    rows:
+      - {phase: prose_t08_think_on, concurrency: 1, decode: "39.6", aggregate: "39.6", ttft_p50: "0.318", evidence: "evidence/manifest.json"}
+      - {phase: prose_t08_think_on, concurrency: 2, decode: "30.4", aggregate: "59.6", ttft_p50: "0.347", evidence: "evidence/manifest.json"}
+      - {phase: prose_t08_think_on, concurrency: 3, decode: "24.4", aggregate: "69.7", ttft_p50: "0.394", evidence: "evidence/manifest.json"}
+      - {phase: prose_t08_think_on, concurrency: 4, decode: "20.1", aggregate: "73.1", ttft_p50: "0.693", evidence: "evidence/manifest.json"}
 
 links:
   model: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214

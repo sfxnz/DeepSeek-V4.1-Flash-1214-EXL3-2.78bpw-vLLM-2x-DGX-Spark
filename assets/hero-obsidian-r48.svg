@@ -67,32 +67,32 @@
   <g transform="translate(64, 236)">
     <rect width="277" height="96" rx="12" fill="#141824" fill-opacity="0.92" stroke="#3f3f46" stroke-width="1"/>
     <rect x="0" y="0" width="3" height="96" rx="1.5" fill="#818cf8"/>
-    <text x="20" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="24" font-weight="700" fill="#f5f5f4">5,000 tok/s</text>
-    <text x="20" y="70" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#a8a29e">64K Cold Prefill</text>
+    <text x="20" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="24" font-weight="700" fill="#f5f5f4">39.6 tok/s</text>
+    <text x="20" y="70" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#a8a29e">C1 Prose // T=0.8 Think-On</text>
   </g>
 
   <!-- Card 2 -->
   <g transform="translate(357, 236)">
     <rect width="277" height="96" rx="12" fill="#141824" fill-opacity="0.92" stroke="#3f3f46" stroke-width="1"/>
     <rect x="0" y="0" width="3" height="96" rx="1.5" fill="#d6c7b2"/>
-    <text x="20" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="24" font-weight="700" fill="#f5f5f4">50.7 s</text>
-    <text x="20" y="70" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#a8a29e">Cold Boot // Warmup</text>
+    <text x="20" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="24" font-weight="700" fill="#f5f5f4">5,000 tok/s</text>
+    <text x="20" y="70" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#a8a29e">64K Cold Prefill</text>
   </g>
 
   <!-- Card 3 -->
   <g transform="translate(650, 236)">
     <rect width="277" height="96" rx="12" fill="#141824" fill-opacity="0.92" stroke="#3f3f46" stroke-width="1"/>
     <rect x="0" y="0" width="3" height="96" rx="1.5" fill="#a5b4fc"/>
-    <text x="20" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="24" font-weight="700" fill="#f5f5f4">3.5 GiB</text>
-    <text x="20" y="70" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#a8a29e">4x500K Packed KV</text>
+    <text x="20" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="24" font-weight="700" fill="#f5f5f4">50.7 s</text>
+    <text x="20" y="70" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#a8a29e">Cold Boot // Warmup</text>
   </g>
 
   <!-- Card 4 -->
   <g transform="translate(943, 236)">
     <rect width="277" height="96" rx="12" fill="#141824" fill-opacity="0.92" stroke="#3f3f46" stroke-width="1"/>
     <rect x="0" y="0" width="3" height="96" rx="1.5" fill="#34d399"/>
-    <text x="20" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="24" font-weight="700" fill="#f5f5f4">70/70</text>
-    <text x="20" y="70" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#a8a29e">Gateway &amp; Needle Gates</text>
+    <text x="20" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="24" font-weight="700" fill="#f5f5f4">3.5 GiB</text>
+    <text x="20" y="70" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#a8a29e">4x500K Packed KV</text>
   </g>
 
   <!-- Outer border -->
