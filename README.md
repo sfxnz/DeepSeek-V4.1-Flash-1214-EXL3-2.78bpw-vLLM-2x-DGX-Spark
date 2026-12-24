@@ -44,8 +44,6 @@ On the first launch, `./run.sh` performs these steps.
 ```bash
 python3 smoke_chat.py
 python3 smoke_vision.py
-python3 bench_decode.py --phase prose --concurrency 1
-python3 tools/measure_sampled_prose.py
 ```
 
 Stop a running server from its original checkout before upgrading. The new stop script requires a confirmation that older servers cannot send.
