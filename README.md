@@ -1,8 +1,8 @@
-# DeepSeek-V4.1-Flash-1214 EXL3 on 2x DGX Spark
+![DEEPSEEK V4.1 · Flash 1214 / 2.780 bpw EXL3 / vLLM / 2× DGX Spark](assets/hero.svg)
 
-<p align="center">
-  <img src="assets/hero-obsidian-r48.svg" alt="DeepSeek-V4.1-Flash-1214 Round 48 Blackwell sm_121a Hero Card" width="100%">
-</p>
+[Recipes](https://github.com/sfxnz/spark-recipes) · [Fit Explorer](https://huggingface.co/spaces/sfxnz/dgx-spark-fit-explorer) · [Weights](https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3) · [X](https://x.com/sfxnz)
+
+# DeepSeek-V4.1-Flash-1214 EXL3 on 2x DGX Spark
 
 Serve [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) across two NVIDIA DGX Spark (GB10) nodes at tensor-parallel 2 using vLLM, Blackwell `sm_121a` kernels, DSpark speculative decoding, and the full DeepSeek API gateway (Chat Completions, Anthropic Messages, OpenAI Responses, tool calls, vision, reasoning).
 
@@ -20,7 +20,7 @@ Serve [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/
 
 ## Quick Start
 
-The default branch is `main`. When testing a pull request, check out its branch before launch. On the head node (`spark1`), check the memory budget on both hosts before running `./run.sh`. The historical 6 GiB KV pool can exceed the memory available on a shared head. The [memory notes](#memory--kv-cache) distinguish the planner count from tested workload sizes.
+The default branch is `main`. When testing a pull request, check out its branch before launch. On the head node, check the memory budget on both hosts before running `./run.sh`. The historical 6 GiB KV pool can exceed the memory available on a shared head. The [memory notes](#memory--kv-cache) distinguish the planner count from tested workload sizes.
 
 ```bash
 git clone https://github.com/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark.git
@@ -29,15 +29,15 @@ cd DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark
 ```
 
 On the first launch, `./run.sh` performs these steps.
-1. Builds `dsv41-flash-exl3-sm121:e23-1214` on the head node (`docker/Dockerfile.e23`, layered on `e22-perf7`) and streams it to the worker (`spark2`). Set `AUTO_BUILD_IMAGE=0` to disable auto-build/sync.
+1. Builds `dsv41-flash-exl3-sm121:e23-1214` on the head node (`docker/Dockerfile.e23`, layered on `e22-perf7`) and streams it to the worker. Set `AUTO_BUILD_IMAGE=0` to disable auto-build/sync.
 2. Downloads the `2.780 bpw` per-expert mixed-K weight pack on both nodes via `hf` with xet enabled (`SKIP_DOWNLOAD=1` skips downloads).
 3. Downloads and sha256-verifies the pinned `deepseek-recipe` 0.2.0 API gateway wheel on the head node.
 4. Launches TP=2 vLLM (on `127.0.0.1:8001`) + the DeepSeek API gateway (on `0.0.0.0:8000`), audits every patch, and runs warmup.
 
 ### Prerequisites
 - Two DGX Spark nodes with exclusive GPUs, Docker, and `hf` (or `huggingface-cli`) installed on both nodes.
-- Passwordless SSH from head to worker (`WORKER_HOST=spark2`) and ~450 GB free disk per node.
-- Direct ConnectX link up between the two nodes. Defaults assume `HEAD_IP=10.100.8.1`, `WORKER_HOST=spark2`, `IFACE=enp1s0f1np1`, and dual-rail RoCE `HCA=rocep1s0f1,roceP2p1s0f1` (`NCCL_CROSS_NIC=0`). Export those variables before `./run.sh` if your fabric differs (check active `(Up)` devices with `ibdev2netdev`).
+- Passwordless SSH from head to worker (`WORKER_HOST`) and ~450 GB free disk per node.
+- Direct ConnectX link up between the two nodes. Set `HEAD_IP` and `WORKER_HOST` for your pair. Check `IFACE=enp1s0f1np1`, and dual-rail RoCE `HCA=rocep1s0f1,roceP2p1s0f1` (`NCCL_CROSS_NIC=0`). Export those variables before `./run.sh` if your fabric differs (check active `(Up)` devices with `ibdev2netdev`).
 
 ### Verify and Stop
 
@@ -189,9 +189,9 @@ The head owns token IDs 0 through 63 and the worker owns 64 through 129,279. DSp
 
 The lazy-vision 1214 model reported about **98.66 GiB** per rank at load on the tested e23-1214 image. The Engram tables stay on NVMe. Both ranks load the vision encoder and aligner on demand. Budget for their temporary weights (about 926 MiB per rank with the standard path), activations, CUDA graphs, driver memory, pinned buffers and host processes. On GB10 they all draw from the same memory pool. Check both hosts for swap-out and memory pressure before and during prefill, decode and image requests.
 
-| `KV_CACHE_MEMORY` | KV Tokens (500K ctx) | 500K Concurrency | Min `MemAvailable` (`spark1 / spark2`) | Soak Result |
+| `KV_CACHE_MEMORY` | KV Tokens (500K ctx) | 500K Concurrency | Min `MemAvailable` (head / worker) | Soak Result |
 |---|---:|---:|---|---|
-| **`6.00 GiB` (`6442450944`, default)** | **`2,278,965`** | **`4.56×`** | **`4.28 / 3.85 GiB`** | **PASS (4x256K soak, 0 preemptions, 0 B `spark2` swap-out)** |
+| **`6.00 GiB` (`6442450944`, default)** | **`2,278,965`** | **`4.56×`** | **`4.28 / 3.85 GiB`** | **PASS (4x256K soak, 0 preemptions, 0 B of worker swap-out)** |
 
 Set the per-rank byte budget with `KV_CACHE_MEMORY` and GPU memory utilization with `UTIL`. The launcher rejects duplicate memory flags in `EXTRA_ARGS`, including abbreviations and underscore spellings. An explicit KV pin takes precedence over utilization for cache sizing. A `--num-gpu-blocks-override` from the CLI or a vLLM config file must fit the available KV bytes on **both** ranks after any multimodal reservation. The planner checks the final backing size before sending it to workers. If you enable early reservation, each worker first deducts vLLM’s multimodal IPC allowance from its KV budget. Leave `DSV41_KV_PREALLOC_BYTES=0` for the default path. Budget separately for weights, activations and images.
 
@@ -323,7 +323,7 @@ benches/micro.sh --contexts 4096 16384 65536 --runs 2
 | Engram prefetch / census / gather | `DSV41_ENGRAM_PREFETCH=1` `DSV41_ENGRAM_CENSUS=1` `DSV41_ENGRAM_GATHER_V2=1` |
 | Engram prefill read-ahead | `DSV41_ENGRAM_WILLNEED=1` (gv2 calls with >= 512 rows fadvise their pages before the preadv loop) `DSV41_ENGRAM_PREFILL_AHEAD=1` (the next chunk's rows are read on 8 threads while the current chunk computes, and used only where they match the GPU's hash ids; `DSV41_ENGRAM_ASYNC_CHUNK0=1` default overlaps uncovered chunk-0 Table 0 with Layer 0 and Table 1 with Layers 0..13) `DSV41_ENGRAM_PREFILL_DIRECT=1` (512B O_DIRECT + Linux AIO QD=64 + in-block dedup for cold prefill rows, leaving page cache untouched; `0` restores buffered RWF_NOWAIT+DONTNEED) |
 | lm_head | BF16 default (`DSV41_LMHEAD_MXFP8=1`), or online-quantized MXFP8 when `DSV41_LMHEAD_MXFP8=1` on source BF16 `head.weight` |
-| Post-Dec-4 Qwen4 ports | `DSV41_ENGRAM_CG_OVERLAP=1` (in-CUDA-graph Engram AIO wait-copy), `ASYNC_SCHEDULING=1` (A/B toggle), NCCL 2.30.7 in e23 with support for 2.31.2 (`_NcclConfig23100`), `--mm-processor-cache-gb 0` on rank != 0 (`+256 MiB` spark2) |
+| Post-Dec-4 Qwen4 ports | `DSV41_ENGRAM_CG_OVERLAP=1` (in-CUDA-graph Engram AIO wait-copy), `ASYNC_SCHEDULING=1` (A/B toggle), NCCL 2.30.7 in e23 with support for 2.31.2 (`_NcclConfig23100`), `--mm-processor-cache-gb 0` on rank != 0 (`+256 MiB` on the worker) |
 | Weight-load stream feed | `DSV41_STREAM_FEED=1` `DSV41_ODIRECT_LOAD=1` `DSV41_ODIRECT_COLOAD=1` `DSV41_FAST_LOAD=1` `DSV41_DIRECT_LOADER=1` (striped 2-node 4K-aligned pinned 128 MiB O_DIRECT + direct-CUDA RoCE co-load with C++17 direct-slot EXL3 scatter: 18.87 GB/s = 99.3% of 19.0 GB/s SOL, 0 safe_open fallbacks; `DSV41_ODIRECT_COLOAD=0` reads every shard locally) |
 | Decode levers | `DSV41_WOA_PREPACK=1` (needs the `dsv41-flash-exl3-sm121:e23-1214` o_proj stage) `DSV41_DSPARK_SPARSE_MARKOV=1` `DSV41_DSPARK_SPARSE_MARKOV_TOPK=1024` `DSV41_DSPARK_MXFP4_GEMV=1` `DSV41_DSPARK_PER_BATCH_DRAFT=1` |
 | Round-3 kernel bundle | `DSV41_P2B_COOP=2` (coop dataflow MoE kernel widened to `P2B_WIDE_ROWS=32` in `dsv41-flash-exl3-sm121:e23-1214`) `DSV41_DENSE_GEMV=1` (`engram_wkv_tp`, `wo_b`, `wo_a M<=20`, `shared_down M<=24`) `DSV41_MHC_DET_SPLITS=16` (`T<=32`) `DSV41_ENGRAM_NATIVE_STAGE=1` (`DSV41_ENGRAM_NATIVE_MAX_TOKENS=32`, threaded for `n>=16`) `DSV41_ENGRAM_EARLY_HASH=1` `DSV41_ATTN_T2R_DEDUP=1` `DSV41_SWA_META_FUSED=1` `DSV41_SWA_META_BATCHED=1` `DSV41_MOE_PREP_FUSED=1` `DSV41_CANDIDATE_MASK_BOUNDED=1` `DSV41_INDEXER_WP_GEMV=1` (set one to `0` to turn it off) |
@@ -375,8 +375,8 @@ python3 tools/download_official.py
 python3 tools/calib/data/build.py --out <data dir>/calib
 python3 tools/build_pack_1214.py plan --alloc <alloc_expert_2.780.json> --hessian-mode real
 python3 tools/phase_c.py split --alloc <alloc_expert_2.780.json>
-# Run phase_c.py run on spark1 and spark2, then assemble:
-python3 tools/build_pack_1214.py assemble --node spark1 --out <out dir> \
+# Run phase_c.py run on both nodes. Set HEAD_NODE to the head label used for the split.
+python3 tools/build_pack_1214.py assemble --node "$HEAD_NODE" --out <out dir> \
   --src ~/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/8108c1f477ea07125394e8be834696f6f9b13cfe
 ```
 
