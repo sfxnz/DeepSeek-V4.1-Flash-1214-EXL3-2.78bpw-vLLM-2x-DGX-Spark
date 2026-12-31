@@ -5,6 +5,11 @@ Use `recipe.yaml`, `run.sh` and `docker/patch/sitecustomize.py` for the pinned
 
 ## 1214 launch defaults
 
+On the head node, export `WORKER_HOST` with the worker’s SSH destination.
+The head discovers `HEAD_IP` on `IFACE` unless you set the address.
+Follow the [two-node setup](README.md#quick-start) before launching.
+Stop an existing server from its original checkout before you upgrade.
+
 The launcher schedules four requests by default. Each has a 500,000-token
 window including output. It reserves 3.5 GiB of KV per rank. Treat four
 simultaneously full windows as a target until a live run establishes

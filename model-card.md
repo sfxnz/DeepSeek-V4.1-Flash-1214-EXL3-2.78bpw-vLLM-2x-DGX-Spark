@@ -26,7 +26,7 @@ The two Engram shards are ~95 GiB each. Keep Hugging Face xet enabled (`HF_XET_H
 
 ## Serve
 
-The 2x DGX Spark recipe is [sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark](https://github.com/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark). Clone it, then run `./run.sh` on the head node. Use `./stop.sh` to stop both nodes. `run.sh` builds the `dsv41-flash-exl3-sm121:e23-1214` image (`docker/Dockerfile`), downloads this pack on both nodes, and launches TP=2 vLLM + the DeepSeek API gateway. Stock vLLM and ExLlamaV3 wheels do not load per-expert mixed-K EXL3 packs. Each node needs ~450 GB free disk.
+The 2x DGX Spark recipe is [sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark](https://github.com/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark). Follow the [two-node setup](https://github.com/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark#quick-start). On the head node, export `WORKER_HOST` with the worker’s SSH destination before running `./run.sh`. Before upgrading, run `./stop.sh` from the checkout that started both nodes. `run.sh` builds the `dsv41-flash-exl3-sm121:e23-1214` image (`docker/Dockerfile`), downloads this pack on both nodes, and launches TP=2 vLLM + the DeepSeek API gateway. Stock vLLM and ExLlamaV3 wheels do not load per-expert mixed-K EXL3 packs. Each node needs ~450 GB free disk.
 
 ## Historical results (2x DGX Spark, `e23-1214`)
 
