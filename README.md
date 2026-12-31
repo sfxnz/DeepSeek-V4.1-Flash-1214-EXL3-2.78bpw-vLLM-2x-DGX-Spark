@@ -9,7 +9,7 @@ Serve [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/
 - **Weight pack:** [sfxnz/DeepSeek-V4.1-Flash-1214-EXL3](https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3) @ `72eafca558ce82ae241ee81e9937a64e843ce26c` (`main`, 2.780 bpw per-expert mixed-K {2,3,4} EXL3 MCG routed experts via ExLlamaV3 v1.7.4 `scaled_hessian=True` + on-manifold Hessians for layers 20 to 39, source BF16 `lm_head` with online MXFP8 toggle, NVMe Engram)
 - **Image:** `dsv41-flash-exl3-sm121:e23-1214` | **Served model:** `deepseek-ai/DeepSeek-V4.1-Flash-1214`
 - **Ecosystem:** [Sparkline](https://github.com/sfxnz/sparkline) (companion benchmark and cluster monitoring dashboard) | [spark-recipes](https://github.com/sfxnz/spark-recipes) (DGX Spark recipe index)
-- The [historical measurements](docs/BASELINE_1214.md) used an earlier build. This branch adds experimental serving paths. Benchmark the exact launch settings you intend to run.
+- The [historical measurements](docs/BASELINE_1214.md) used an earlier build. The latest development checks used a smaller cache and missed the [source quality target](docs/PROSE_GATE.md). The 3.5 GiB default and four simultaneous 500K sessions still need end-to-end validation on this revision.
 
 ## Quick Start
 
@@ -227,7 +227,10 @@ the original e23 kernel when its ABI and tile sizes match. Set the flag to
 `1` for hybrid 64 and 128 row tiles or `2` for 128 rows only. Both modes
 require the newer extension. The first launch can compile it if missing.
 Changing tile size or down precision can change outputs, even with fixed
-slot order. The compact preset pins the 64-row path and disables FP16 down.
+slot order. With 2,044 synthetic rows in hybrid mode, the split path
+repeated its FP32 result but differed from the compatibility path.
+Set `DSV41_MOE_PREFILL_GU128=0` for a standalone GPU comparison of the
+launcher's 64-row setting. The compact preset also disables FP16 down.
 Check `gu128` in each rank's self-check log. Enabling either switch requires the
 new split-index entry point. That kernel reads the original inputs and
 uses one expert sort for either down precision. Fixed mode writes private
@@ -467,7 +470,7 @@ benches/micro.sh --contexts 4096 16384 65536 --runs 2
 | Structured outputs | xgrammar, pinned (`--structured-outputs-config '{"backend":"xgrammar"}'`): under `auto` the first structured request fixes the engine's only backend, and a `json_schema` that falls back to guidance makes every later required or named `tool_choice` fail until restart; a schema xgrammar cannot compile is a 400 instead |
 | Stop strings | up to 16 per request (`VLLM_MAX_STOP_STRINGS=16`, the DeepSeek API's limit; at vLLM's default of 4, a fifth stop string is a 400) |
 | Usage | `prompt_tokens_details.cached_tokens` (`--enable-prompt-tokens-details`); on `/v1/messages`, cached tokens move from `input_tokens` to `cache_read_input_tokens` |
-| API gateway | `API_GATEWAY=1` runs `dsv41-api-gateway` on the head without a GPU (`--memory 3g`, `--restart on-failure:3`). The gateway serves Chat Completions, Anthropic Messages and Responses via `deepseek-recipe` 0.2.0 on port `8000`. vLLM listens on `127.0.0.1:8001` with `VLLM_ENABLE_SCALE_OUT_ENDPOINTS=1` and `--max-logprobs 21` on both ranks. With `API_GATEWAY=0`, vLLM serves port `8000` directly. Set `API_LOCAL_ONLY=1` to bind the client listener to loopback in either mode. |
+| API gateway | The gateway is on by default (`API_GATEWAY=1`). It runs `dsv41-api-gateway` on the head without a GPU (`--memory 3g`, `--restart on-failure:3`). The gateway serves Chat Completions, Anthropic Messages and Responses via `deepseek-recipe` 0.2.0 on port `8000`. vLLM listens on `127.0.0.1:8001` with `VLLM_ENABLE_SCALE_OUT_ENDPOINTS=1` and `--max-logprobs 21` on both ranks. With `API_GATEWAY=0`, vLLM serves port `8000` directly. Set `API_LOCAL_ONLY=1` to bind the client listener to loopback in either mode. |
 | Text tokenization | `DSV41_GATEWAY_TOKEN_WORKERS=1`. Set 4 to split eligible long plain user messages across four CPU workers. Other requests use the native conversation encoder. |
 | Gateway options | `DSV41_GATEWAY_STRICT=0`. Set this to 1 to return preparation errors directly. Explicit fallback remains enabled. `DSV41_GATEWAY_BLOCK_PRIVATE_URLS=0`. Set this to 1 to filter native image destinations and redirects. Proxied requests then reject recognized HTTP and HTTPS media URLs, including public URLs. |
 | deepseek-recipe wheel | the PyPI wheel pinned by URL and sha256 in recipe.yaml (`GATEWAY_WHEEL_URL`, `GATEWAY_WHEEL_SHA256`), fetched on the head at the first gateway boot (never with `SKIP_DOWNLOAD=1`; a wheel already in `~/.cache/dsv41-gateway/` is used) and sha256-checked before it is unpacked there |
