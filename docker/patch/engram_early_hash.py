@@ -75,6 +75,11 @@ class EarlyHash:
         n = min(int(input_batch.num_tokens), stager.max_tokens)
         if n <= 0 or n > nat.max_tokens or not stager.hash_state.ensure_cache():
             return
+        # A previous interrupted prefill can still be reading hash_host.
+        # The synchronous stage will join it before writing any new IDs.
+        pa = getattr(stager, "_eng_pa", None)
+        if pa is not None and any(pa._pending):
+            return
         # DeepseekV41ModelState.prepare_inputs, verbatim (it runs again there).
         all_token_ids = req_states.all_token_ids.gpu
         depth = window.shape[1]

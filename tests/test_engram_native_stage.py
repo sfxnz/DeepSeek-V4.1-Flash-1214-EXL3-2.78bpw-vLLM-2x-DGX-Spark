@@ -234,6 +234,36 @@ class NativeGatherTests(unittest.TestCase):
 
 
 class NativeStageModuleTests(unittest.TestCase):
+    def test_failed_submit_stops_writers_before_stock_refill(self):
+        nat = ens._NativeStager.__new__(ens._NativeStager)
+        nat.nl, nat.heads_valid, nat.max_tokens = 2, 1, 32
+        nat.poll = None
+        nat.tables = [object(), object()]
+        pool = nat.pool = mock.Mock()
+        pool.submit.side_effect = RuntimeError("submit failed after enqueue")
+        events = []
+        pool.shutdown.side_effect = lambda **kw: events.append("shutdown")
+        hook = mock.Mock()
+        hook.consume.side_effect = lambda *args: events.append("consume") or True
+        pa = mock.Mock(_pending=[object(), None])
+        pa._drain_pending.side_effect = lambda: events.append("drain")
+        stager = types.SimpleNamespace(
+            _eng_native=nat, _eng_pa=pa, max_tokens=32, hash_state=mock.Mock(),
+            hash_host=mock.MagicMock(), engrams=[mock.MagicMock(), mock.MagicMock()],
+            rows_host=[mock.MagicMock(), mock.MagicMock()], local_heads=1, dim=4,
+        )
+        torch = types.SimpleNamespace(inference_mode=lambda: lambda fn: fn)
+        stage = ens._make_stage(mock.Mock(), torch, None)
+        with mock.patch.dict(ens._STATE, armed=True, verify_left=0), \
+                mock.patch.object(ens, "_EARLY_HOOK", [hook]), \
+                mock.patch.object(ens, "_stock_rows", side_effect=lambda *a: events.append("refill")), \
+                redirect_stdout(StringIO()):
+            self.assertEqual(stage(stager, None, None, None, None, 8), 8)
+            self.assertFalse(ens._STATE["armed"])
+        self.assertEqual(events, ["drain", "consume", "shutdown", "refill", "refill"])
+        pool.shutdown.assert_called_once_with(wait=True, cancel_futures=True)
+        self.assertIsNone(nat.pool)
+
     def test_env_parsing(self) -> None:
         self.assertFalse(ens.enabled({}))
         self.assertTrue(ens.enabled({"DSV41_ENGRAM_NATIVE_STAGE": "1"}))

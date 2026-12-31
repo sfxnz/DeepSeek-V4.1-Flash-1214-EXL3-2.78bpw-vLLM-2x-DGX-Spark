@@ -540,27 +540,35 @@ def _install_local_topk_markov(k_local: int) -> str:
     n_parts = markov_parts_from_env()
 
     def _try_sample_local_topk(self, num_reqs: int, head_hidden, n_spec: int) -> bool:
-        """Sample one explicit query width. Leave the fallback to its caller.
+        """Return False only for a shared unsupported configuration.
 
         During graph capture the descriptor can have a smaller k than the
         speculator's configured maximum. Both the row count and the Markov
         anchor stride must use the current width, including on Block-2 replay.
+        The caller's stock path gathers full logits. A local failure cannot
+        switch one peer from the candidate gather to that different schedule.
         """
         global _MARKOV_VERIFIED, _MARKOV_DISARMED
         import torch
 
-        if _MARKOV_DISARMED or self.model.draft_id_to_target_id is not None:
+        if _MARKOV_DISARMED:
+            raise RuntimeError("DSpark local topk previously failed")
+        if self.model.draft_id_to_target_id is not None:
+            return False
+        # The fused kernel has a fixed shared-memory limit. Read the common
+        # model configuration here, before any local projection or gather.
+        if (self.draft_logits is None and use_fused
+                and getattr(getattr(self.model, "config", None), "dspark_markov_rank", 0) > 512):
             return False
 
         num_sample = num_reqs * n_spec
-        sample_hidden = head_hidden[self.sample_indices[:num_sample]]
-
         try:
+            sample_hidden = head_hidden[self.sample_indices[:num_sample]]
             packed_all, m_cand = _local_lmhead_topk_allgather(self, sample_hidden, k_local)
         except Exception as exc:  # noqa: BLE001
             _MARKOV_DISARMED = True
-            print(f"dsv41: dspark local topk DISABLED -> local topk failed ({exc!r}); stock stays", flush=True)
-            return False
+            print(f"{LOG_DISARMED_MARKOV} local topk failed ({type(exc).__name__})", flush=True)
+            raise
 
         if self.draft_logits is None:
             if not use_fused:
@@ -578,8 +586,8 @@ def _install_local_topk_markov(k_local: int) -> str:
                 _run_fused_markov_greedy(self, num_reqs, head_hidden, packed_all, m_cand, n_spec)
             except Exception as exc:  # noqa: BLE001
                 _MARKOV_DISARMED = True
-                print(f"dsv41: dspark local topk DISABLED -> fused kernel failed ({exc!r}); stock stays", flush=True)
-                return False
+                print(f"{LOG_DISARMED_MARKOV} fused kernel failed ({type(exc).__name__})", flush=True)
+                raise
 
             if not _MARKOV_VERIFIED and not torch.cuda.is_current_stream_capturing():
                 got_toks = self.draft_tokens[:num_reqs, :n_spec].clone()
@@ -617,11 +625,10 @@ def _install_local_topk_markov(k_local: int) -> str:
                 if not (toks_ok and conf_ok):
                     _MARKOV_DISARMED = True
                     print(
-                        f"dsv41: dspark local topk DISABLED -> self-check mismatch (toks_ok={toks_ok}, conf_ok={conf_ok}); "
-                        "stock stays",
+                        f"{LOG_DISARMED_MARKOV} self-check mismatch (toks_ok={toks_ok}, conf_ok={conf_ok})",
                         flush=True,
                     )
-                    return False
+                    raise RuntimeError("DSpark Markov self-check failed after candidate gather")
                 _MARKOV_VERIFIED = True
                 print(
                     f"dsv41: dspark local topk + fused markov engaged (k_local={k_local}, m_cand={m_cand}, "

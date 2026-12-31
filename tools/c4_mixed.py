@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Mixed 4-session cell: 3 streams keep decoding while a 4th prefills long novel prompts.
+"""Check deterministic identity and scheduler stalls during mixed prefill.
 
   python3 tools/c4_mixed.py run --out A.json        # the timeline below, one arm
   python3 tools/c4_mixed.py solo --out A-solo.json  # every prompt of a run alone (c=1 identity)
-  python3 tools/c4_mixed.py compare A.json B.json   # greedy identity + metric deltas
+  python3 tools/c4_mixed.py compare A.json B.json   # identity, stalls, prefill and memory
 
 run timeline: start --streams sessions (distinct prose prompts, greedy, ignore_eos,
 --decode-max-tokens; a stream whose request ends starts its next one). The first
 --turn-streams of them take short chat turns instead (a fresh ~--turn-tokens novel prompt,
 --turn-max-tokens out, back to back): their TTFT is a new turn's wait while another
-session prefills; ITL statistics use the other (pure decode) streams only. With
+session prefills. Stall checks use the other streams only. With
 MAX_NUM_SEQS=4, streams + the prefilling session must stay <= 4, or a turn waits for a
 slot instead of for the scheduler. Once every stream streams: --base-s of decode only,
 then each --prefill length in turn (novel pseudo-word document + one question, 64 tokens
@@ -20,12 +20,10 @@ Every request carries a per-run cache_salt, so nothing hits the prefix cache (a 
 the same boot is a cold prefill again; Engram pages may be warmer). Prompts depend only on
 --seed, so two arms (boots) send the same text.
 
-Recorded: per stream, every streamed chunk's arrival time and token count (DSpark emits
-1..k+1 tokens per step), greedy tokens with top-2 logprobs per request; per window
-(base, prefill <N>, gap <N>, tail): inter-chunk ITL p50/p90/p99 and max stall (the open
-interval at the window end counts), decode tok/s per stream, turn TTFTs; per prefill:
-TTFT, prompt tokens / TTFT, prefix-cache hits (/metrics delta, expect 0); MemAvailable
-minima per window on this node and on --worker-host (ssh, 1 s). Stdlib only.
+Records preserve greedy tokens and top-2 logprobs for identity checks. Windows report
+the longest stall, turn TTFT and available memory. Prefill records include TTFT,
+prompt tokens / TTFT and prefix-cache hits. For sampled prose throughput run
+python3 bench_decode.py --phase prose_long --distinct --concurrency 1 4
 
 compare: per request, the first differing token; at a divergence the top-2 logprob margin
 in both arms (a near-tie is margin < --tie nats in either arm). Solo files (one request
@@ -38,7 +36,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import statistics
+import os
 import subprocess
 import sys
 import threading
@@ -62,7 +60,8 @@ TOPICS = (
 )
 STREAM_TPL = ("Write a long, detailed essay about {topic}. Use many sections and examples, and keep "
               "writing until you are told to stop.")
-REC_FIELDS = ("tokens", "logprobs", "top2", "aborted", "usage", "sent", "first", "done")
+REC_FIELDS = ("tokens", "logprobs", "top2", "aborted", "usage")
+PREFILL_FIELDS = ("prompt_tokens", "ttft_s", "prefill_tok_s", "prefix_hits")
 
 
 # ------------------------------------------------------------------------ pure helpers
@@ -77,30 +76,21 @@ def percentile(xs: list[float], q: float) -> float | None:
 
 
 def window_stats(timelines: dict[str, list[tuple[float, int]]], t0: float, t1: float) -> dict:
-    """ITL and stall statistics of decode streams over [t0, t1].
+    """Longest interruption of a running stream over [t0, t1].
 
     timelines: stream -> [(arrival time, tokens in the chunk)] in arrival order. An interval
     counts when its later chunk arrives inside the window; the gap from a stream's last
     chunk (or t0) to t1 also counts as a stall, so a window spent waiting shows up."""
-    itl, stalls, per_stream = [], [], {}
-    for name, tl in timelines.items():
+    stalls = []
+    for tl in timelines.values():
         times = [t for t, _ in tl]
-        toks = sum(n for t, n in tl if t0 < t <= t1)
         prev = max([t for t in times if t <= t0], default=None)
         for t in (t for t in times if t0 < t <= t1):
             if prev is not None:
-                itl.append(t - prev)
+                stalls.append(t - prev)
             prev = t
         stalls.append(t1 - (prev if prev is not None else t0))
-        per_stream[name] = toks / (t1 - t0) if t1 > t0 else 0.0
-    return {
-        "t0": t0, "t1": t1, "seconds": t1 - t0, "chunks": len(itl),
-        "itl_p50_s": percentile(itl, 50), "itl_p90_s": percentile(itl, 90), "itl_p99_s": percentile(itl, 99),
-        "itl_mean_s": statistics.fmean(itl) if itl else None,
-        "max_stall_s": max(itl + stalls) if itl or stalls else None,
-        "decode_tok_s_per_stream": per_stream,
-        "decode_tok_s_per_stream_min": min(per_stream.values()) if per_stream else None,
-    }
+    return {"t0": t0, "t1": t1, "seconds": t1 - t0, "max_stall_s": max(stalls, default=None)}
 
 
 def first_divergence(a: list, b: list) -> int:
@@ -261,6 +251,10 @@ def build_prompts(a, tok, n_turns: int) -> dict:
 # ------------------------------------------------------------------------ modes
 
 
+def recorded_args(a) -> dict:
+    return {k: v for k, v in vars(a).items() if k not in {"url", "out", "worker_host"}}
+
+
 def run_mode(a) -> dict:
     from corpus import make_tokenizer
     from warm_prefix import hits_delta, prefix_counters
@@ -271,7 +265,7 @@ def run_mode(a) -> dict:
     prompts = build_prompts(a, tok, a.turns_max if a.turn_streams else 0)
     salt = f"c4-{a.salt or time.time_ns()}"
     stop = threading.Event()
-    timelines: dict[str, list[tuple[float, int]]] = {}  # pure decode streams: the ITL samples
+    timelines: dict[str, list[tuple[float, int]]] = {}  # scheduler stall detection
     turn_lines: dict[str, list[tuple[float, int]]] = {}  # turn-taking streams
     requests: dict[str, dict] = {}
     turn_ttft: list[tuple[float, float]] = []  # (sent, ttft)
@@ -293,7 +287,7 @@ def run_mode(a) -> dict:
                 rec = chat_stream(a.url, a.model, prompt, max_tokens, f"{salt}-{key}", ignore_eos=True, stop=stop,
                                   on_chunk=lambda t, n: tl.append((t, n)))
             except Exception as exc:  # noqa: BLE001 - recorded, the cell goes on
-                errors.append(f"{key}: {exc!r}")
+                errors.append(f"{key}: {type(exc).__name__}")
                 return
             requests[key] = rec
             if i < n_turn and rec["first"] is not None:
@@ -323,12 +317,12 @@ def run_mode(a) -> dict:
             ttft = (rec["first"] or rec["done"]) - rec["sent"]
             ptok = int(rec["usage"].get("prompt_tokens") or 0)
             prefills[key] = {"prompt_tokens": ptok, "ttft_s": ttft, "prefill_tok_s": ptok / ttft if ttft else None,
-                             "total_s": rec["done"] - rec["sent"], "prefix_hits": hits}
+                             "prefix_hits": hits}
             windows[f"prefill {key}"] = (rec["sent"], rec["first"] or rec["done"])
             g0 = time.perf_counter()
             time.sleep(a.gap_s)
             windows[f"gap {key}"] = (g0, time.perf_counter())
-            print(f"{key}: {ptok} tokens, TTFT {ttft:.1f} s, {prefills[key]['prefill_tok_s']:.0f} tok/s, hits {hits}",
+            print(f"{key}: {ptok} tokens, TTFT {ttft:.1f} s, prefill {prefills[key]['prefill_tok_s']:.0f} tok/s, hits {hits}",
                   flush=True)
         t0 = time.perf_counter()
         time.sleep(a.tail_s)
@@ -344,8 +338,8 @@ def run_mode(a) -> dict:
         st["turn_ttft_s"] = [round(x, 3) for s, x in turn_ttft if t0w <= s <= t1w]
         stats[name] = st
     return {
-        "mode": "run", "args": vars(a), "salt": salt, "errors": errors, "prefills": prefills, "windows": stats,
-        "mem_min_mib": mem_out, "timelines": timelines, "turn_timelines": turn_lines,
+        "mode": "run", "purpose": "identity_and_stalls", "args": recorded_args(a), "salt": salt,
+        "errors": errors, "prefills": prefills, "windows": stats, "mem_min_mib": mem_out,
         "requests": {k: {f: v[f] for f in REC_FIELDS} for k, v in requests.items()},
     }
 
@@ -366,7 +360,7 @@ def solo_mode(a) -> dict:
         out[key] = {f: rec[f] for f in REC_FIELDS}
         out[key]["ttft_s"] = (rec["first"] or rec["done"]) - rec["sent"]
         print(f"solo {key}: {len(rec['tokens'])} tokens, TTFT {out[key]['ttft_s']:.2f} s", flush=True)
-    return {"mode": "solo", "args": vars(a), "requests": out}
+    return {"mode": "solo", "purpose": "identity", "args": recorded_args(a), "requests": out}
 
 
 def compare_mode(a) -> dict:
@@ -381,10 +375,14 @@ def compare_mode(a) -> dict:
     if left.get("mode") == right.get("mode") == "run":
         out["windows"] = {
             w: {k: (left["windows"][w].get(k), right["windows"][w].get(k))
-                for k in ("itl_p50_s", "itl_p90_s", "itl_p99_s", "max_stall_s", "decode_tok_s_per_stream_min",
-                          "turn_ttft_s")}
+                for k in ("max_stall_s", "turn_ttft_s")}
             for w in left["windows"] if w in right["windows"]}
-        out["prefills"] = {k: (left["prefills"][k], right["prefills"].get(k)) for k in left["prefills"]}
+        # Historical receipts can contain extra fields. Keep prefill only.
+        out["prefills"] = {
+            k: tuple({field: data["prefills"][k].get(field) for field in PREFILL_FIELDS}
+                     if k in data["prefills"] else None for data in (left, right))
+            for k in left["prefills"]
+        }
         out["mem_min_mib"] = (left["mem_min_mib"].get("all"), right["mem_min_mib"].get("all"))
     return out
 
@@ -408,12 +406,17 @@ def main() -> int:
     ap.add_argument("--ready-timeout", type=float, default=600.0)
     ap.add_argument("--seed", type=int, default=4300)
     ap.add_argument("--salt", default="", help="cache_salt suffix (default: time); same salt = prefix hits")
-    ap.add_argument("--worker-host", default="spark2", help="'' = this node only")
+    ap.add_argument("--worker-host", default=os.environ.get("WORKER_HOST"), help="'' = this node only")
     ap.add_argument("--solo-tokens", type=int, default=192)
     ap.add_argument("--solo-turns", type=int, default=3)
     ap.add_argument("--tie", type=float, default=0.25, help="compare: near-tie margin (nats)")
     ap.add_argument("--out", type=Path)
     a = ap.parse_args()
+    if a.mode == "run":
+        dest = a.worker_host
+        if (dest is None or dest.startswith("-") or not dest.isprintable() or
+                any(ch.isspace() for ch in dest)):
+            ap.error("Set WORKER_HOST or pass --worker-host. Use an explicit empty string for local sampling.")
     if a.mode == "compare":
         result = compare_mode(a)
         print(json.dumps({k: v for k, v in result.items() if k != "requests"}, indent=1))
@@ -421,8 +424,7 @@ def main() -> int:
         result = run_mode(a) if a.mode == "run" else solo_mode(a)
         if a.mode == "run":
             for name, st in result["windows"].items():
-                print(f"{name:>16}: ITL p50 {st['itl_p50_s']} p99 {st['itl_p99_s']} stall {st['max_stall_s']} "
-                      f"min tok/s/stream {st['decode_tok_s_per_stream_min']} turns {st['turn_ttft_s']}", flush=True)
+                print(f"{name:>16}: stall {st['max_stall_s']} turns {st['turn_ttft_s']}", flush=True)
             print("MemAvailable min MiB", result["mem_min_mib"]["all"], "errors", result["errors"], flush=True)
     if a.out:
         a.out.write_text(json.dumps(result, indent=1, default=str))

@@ -16,7 +16,7 @@ members. The gate/up and down phases then run one tile per
 activation into MMA row r, so one B stream feeds up to 8 rows. p2b already
 issues the m16n8k16 MMA with rows 1..15 zero, so the MMA count, the
 registers and the prefetch ring are unchanged. This is not
-widen_p2b_mma.py (REVERT, 10.2 vs 15.1 tok/s), which decoded B once and
+widen_p2b_mma.py, which decoded B once and
 then looped a separate MMA and fp32 accumulator set per row.
 
 The final slot sum runs in fixed slot order with no atomics, so SORT=2 is

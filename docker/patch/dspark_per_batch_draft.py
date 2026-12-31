@@ -91,10 +91,16 @@ def draft_lookup_plan(
                 vllm_max_batch_size=int(max_num_reqs),
                 vllm_num_speculative_tokens=int(k_max),
             )
-            if all(int(k) >= 1 for k in cand[1:]) and len(set(int(k) for k in cand[1:])) > 1:
+            if (len(cand) != max_num_reqs + 1
+                    or not all(1 <= int(k) <= k_max for k in cand[1:])):
+                raise RuntimeError("malformed dynamic draft schedule")
+            if len(set(int(k) for k in cand[1:])) > 1:
                 return [int(k) for k in cand], False
         except Exception as exc:
-            print(f"{LOG_DISARMED} uniform draft after schedule lookup failed ({type(exc).__name__})", flush=True)
+            # A local uniform fallback could execute a different width or
+            # change a full-logits gather into a candidate gather.
+            print(f"{LOG_DISARMED} schedule lookup failed ({type(exc).__name__})", flush=True)
+            raise
     k_uniform = int(num_query_per_req if num_query_per_req is not None else k_max)
     return [0] + [k_uniform] * int(max_num_reqs), True
 
@@ -151,6 +157,7 @@ def install(env=None) -> str:
     stock_propose = DSparkSpeculator.propose
     stock_generate_draft = DSparkSpeculator._generate_draft
     tier_fast = env.get(ENV_TIER_FAST, "0") == "1"
+    expect_local_topk = int(env.get("DSV41_DSPARK_LOCAL_TOPK", "") or "0") > 0
     logged_widths: set[int] = set()
 
     def __init__(self, *args, **kwargs):
@@ -250,8 +257,12 @@ def install(env=None) -> str:
 
         # Bypass the uniform _sample_sequential wrapper. Its fallback uses the
         # configured k_max, which can exceed the rows of a captured descriptor.
+        if (n_spec not in self._dsv41_pbd_anchors and n_spec in self._dsv41_pbd_lookup[1:]):
+            raise RuntimeError("missing DSpark anchor for configured draft tier")
         if tier_fast and self.draft_logits is None and n_spec in self._dsv41_pbd_anchors:
             try_sample = getattr(self, "_dsv41_try_sample_local_topk", None)
+            if try_sample is None and expect_local_topk:
+                raise RuntimeError("missing DSpark local topk hook for configured draft tier")
             if try_sample is not None and try_sample(num_reqs, head_hidden, n_spec):
                 if n_spec not in logged_widths:
                     logged_widths.add(n_spec)

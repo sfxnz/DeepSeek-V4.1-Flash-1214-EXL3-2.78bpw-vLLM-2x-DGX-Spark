@@ -41,7 +41,7 @@ class TierFastTests(unittest.TestCase):
         self.gather = self.enterContext(patch.object(fast, "_local_lmhead_topk_allgather", return_value=("packed", 1024)))
         self.fused = self.enterContext(patch.object(fast, "_run_fused_markov_greedy"))
 
-    def install(self, enabled=True, local=True, dynamic=True, async_scheduling=True):
+    def install(self, enabled=True, local=True, dynamic=True, async_scheduling=True, expect_local=None):
         class Runner:
             scheduler_config = SimpleNamespace(async_scheduling=async_scheduling)
 
@@ -90,7 +90,8 @@ class TierFastTests(unittest.TestCase):
         self.enterContext(patch.dict(sys.modules, modules))
         if local:
             fast._install_local_topk_markov(512)
-        env = {tiers.ENV_FLAG: "1"}
+        requested = local if expect_local is None else expect_local
+        env = {tiers.ENV_FLAG: "1", fast.ENV_LOCAL_TOPK: "512" if requested else "0"}
         if enabled:
             env[tiers.ENV_TIER_FAST] = "1"
         tiers.install(env)
@@ -220,26 +221,44 @@ class TierFastTests(unittest.TestCase):
                 self.assertEqual(out.tolist(), [[1] * 5 + [0] * 4])
 
     def test_fallback_uses_dynamic_sampler(self):
-        for case in ("off", "missing", "probabilistic", "reduced", "disarmed"):
+        for case in ("off", "missing", "probabilistic", "reduced", "rank"):
             with self.subTest(case=case):
                 spec = self.install(enabled=case != "off", local=case != "missing")
                 if case == "probabilistic":
                     spec.draft_logits = object()
                 if case == "reduced":
                     spec.model.draft_id_to_target_id = object()
-                fast._MARKOV_DISARMED = case == "disarmed"
+                if case == "rank":
+                    spec.model.config = SimpleNamespace(dspark_markov_rank=513)
                 with self.assertRaises(_TierFallback):
                     spec.propose(SimpleNamespace(num_reqs=16))
                 spec.model.compute_draft_logits.assert_called_once()
                 self.assertEqual(spec.num_speculative_steps, 5)
         self.gather.assert_not_called()
 
-    def test_kernel_failure_disarms_and_uses_dynamic_sampler(self):
+    def test_missing_configured_hook_cannot_switch_to_dynamic_sampler(self):
+        spec = self.install(local=False, expect_local=True)
+        with self.assertRaisesRegex(RuntimeError, "missing DSpark"):
+            spec._generate_draft(4, 12, None, None, None)
+        self.gather.assert_not_called()
+        spec.model.compute_draft_logits.assert_not_called()
+
+    def test_missing_configured_anchor_cannot_switch_to_dynamic_sampler(self):
+        spec = self.install()
+        del spec._dsv41_pbd_anchors[3]
+        with self.assertRaisesRegex(RuntimeError, "missing DSpark anchor"):
+            spec._generate_draft(4, 12, None, None, None)
+        self.gather.assert_not_called()
+        spec.model.compute_draft_logits.assert_not_called()
+
+    def test_kernel_failure_never_reenters_dynamic_sampler(self):
         spec = self.install()
         self.fused.side_effect = RuntimeError("unavailable")
         for _ in range(2):
-            with self.assertRaises(_TierFallback):
+            with self.assertRaises(RuntimeError):
                 spec._generate_draft(4, 12, None, None, None)
+        self.gather.assert_called_once()
+        spec.model.compute_draft_logits.assert_not_called()
         self.fused.assert_called_once()
         self.assertTrue(fast._MARKOV_DISARMED)
         self.assertNotIn("dspark tier fast engaged", self.output.getvalue())
@@ -247,7 +266,7 @@ class TierFastTests(unittest.TestCase):
     def test_uniform_filter_only_and_original_fallback(self):
         spec = self.install(dynamic=False)
         self.assertEqual(spec._generate_draft(4, 20, None, None, None), "stock draft")
-        fast._MARKOV_DISARMED = True
+        spec.model.draft_id_to_target_id = object()
         self.assertEqual(spec._sample_sequential(4, np.arange(20)), "stock sample")
         self.gather.assert_not_called()
 

@@ -15,24 +15,26 @@ N = how many layers of Hessians fit on disk now: (free - reserve - this node's n
 bytes - 2 stream checkpoints) / bytes per layer of Hessians, capped by --max-layers.
 State is the disk itself, so a crash or reboot resumes at unit granularity (a capture segment or one
 layer's encode): meta.json complete = captured, state/done/<unit>.json = encoded (the builder's own
-claim/done store, on --state-host for spark2), CURRENT.json = stream position. A capture segment that
+claim/done store, on --state-host for worker), CURRENT.json = stream position. A capture segment that
 died is re-run from the last checkpoint; a dead encode resumes its builder claim.
-Containers are --rm, named dsv41-1214-phasec-<node>-<step>; leftovers of a killed driver are removed
-at start (only names this driver uses). The containers get no --gpu-lock (the driver holds it; a
-nested flock on the same file from a container would deadlock).
+Refuse to start if a Phase C container remains on this host. An interrupt requests SIGTERM
+only for this step's Docker ID and waits under the host lock. The child does not reacquire it.
+Use CALIB_MOUNT_HOME=1 only with trusted code and images. Each container can write to your
+entire home directory. Remote state also enables host networking and SSH during encode.
+Use external memory and swap monitoring. The container memory limit does not cover all GPU allocations.
 
-  tools/phase_c.py run --node spark2 --layers 1,3,5-39:2 --alloc A.json --code CODE_DIR --work W \\
-      --state-host spark1 [--lmhead] [--experts 0-7 --limit 8 --calib-limit 16]   (last three: tests)
-  tools/phase_c.py status --node spark2 --work W ...
-  tools/phase_c.py split --alloc A.json      balanced layer sets for spark1/spark2 by predicted encode time
+  tools/phase_c.py run --node worker --layers 1,3,5-39:2 --alloc A.json --code CODE_DIR --work W \\
+      --state-host head [--lmhead] [--experts 0-7 --limit 8 --calib-limit 16]   (last three: tests)
+  tools/phase_c.py status --node worker --work W ...
+  tools/phase_c.py split --alloc A.json      balanced layer sets for head/worker by predicted encode time
 
-Measured on spark2 (full calib, 410,542 tokens; data/dsv41-1214/hess/RUNS.txt): capture forward ~40 s per
+Measured on worker (full calib, 410,542 tokens; data/dsv41-1214/hess/RUNS.txt): capture forward ~40 s per
 layer (Engram layers 1 and 14 ~150 s), +~30 s per captured layer (384 experts, 48.4 GB written), stream
 checkpoint 17 GB saved in ~15 s / loaded in ~5 s, peak GPU 62.5 GiB; real-H encode s/tensor in
 SEC_PER_TENSOR below (~35 min per layer at K_gu/K_d = 3/2).
 
-Assembly happens on spark1 (build_pack_1214.py assemble --node spark1): for every done record whose
-node is spark2 it rsyncs OUT/shards/<file> from spark2 (same path, ssh alias spark2 = 10.100.8.2) and
+Assembly happens on head (build_pack_1214.py assemble --node head): for every done record whose
+node is the worker it rsyncs OUT/shards/<file> from that SSH destination (same path) and
 refuses unless size and sha256 equal the done record's.
 """
 from __future__ import annotations
@@ -41,11 +43,13 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -53,8 +57,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import build_pack_1214 as B  # noqa: E402
 
-DATA = Path("/home/sfxnz/projects/data/dsv41-1214")
-SNAP = Path("/home/sfxnz/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/"
+DATA = Path(f"{Path.home()}/projects/data/dsv41-1214")
+SNAP = Path(f"{Path.home()}/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/"
             "8108c1f477ea07125394e8be834696f6f9b13cfe")
 CKPT_BYTES = 20e9  # full-calib stream checkpoint (measured 16.98 GB), used until a real one exists
 
@@ -72,6 +76,22 @@ def parse_layers(spec: str) -> list[int]:
     return sorted(out)
 
 
+def calibration_home():
+    import pwd
+
+    if os.environ.get("CALIB_MOUNT_HOME") != "1":
+        raise SystemExit("This tool mounts your entire home directory read-write. "
+                         "Set CALIB_MOUNT_HOME=1 only for a trusted image and command.")
+    uid = os.geteuid()
+    home = Path.home()
+    if (uid == 0 or uid != os.getuid() or home == Path("/") or not home.is_absolute()
+            or home != Path(pwd.getpwuid(uid).pw_dir) or home.resolve(strict=True) != home
+            or not home.is_dir() or home.stat().st_uid != uid or ":" in str(home)
+            or not str(home).isprintable()):
+        raise SystemExit("Refusing an unsafe home directory mount.")
+    return home
+
+
 class Driver:
     def __init__(self, a):
         self.a = a
@@ -85,7 +105,8 @@ class Driver:
         self.layers = parse_layers(a.layers)
         self.out = Path(a.out)
         self.code = Path(a.code).resolve()
-        self.child = None
+        self.in_step = False
+        self.stop_requested = False
         self.logf = open(self.logs / f"phase_c-{self.node}.log", "a")
         self.src = Path(a.src)
         self.units = B.plan_units(json.loads((self.src / "model.safetensors.index.json").read_text())["weight_map"])
@@ -158,21 +179,54 @@ class Driver:
     def cname(self, step: str) -> str:
         return f"dsv41-1214-phasec-{self.node}-{step}"
 
-    def kill_leftovers(self):
-        r = subprocess.run(["docker", "ps", "-a", "--filter", f"name=^dsv41-1214-phasec-{self.node}-",
-                            "--format", "{{.Names}}"], capture_output=True, text=True, check=True)
-        for name in r.stdout.split():
-            self.log(f"removing leftover container {name} (from a killed driver)")
-            subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+    def refuse_leftovers(self):
+        prefix = "dsv41-1214-phasec-"
+        r = subprocess.run(["docker", "ps", "-a", "--filter", f"name={prefix}", "--format", "{{.Names}}"],
+                           capture_output=True, text=True, check=True)
+        if any(name.startswith(prefix) for name in r.stdout.splitlines()):
+            raise SystemExit("A Phase C container remains on this host. Check ownership and status before retrying.")
+
+    def run_step(self, cmd, lf):
+        # Keep the ID outside the home mount. Only the attached client writes this private file.
+        with tempfile.TemporaryDirectory(prefix="phasec-", dir="/tmp") as private:
+            cidfile = Path(private) / "cid"
+            launch = [*cmd[:2], "--cidfile", str(cidfile), *cmd[2:]]
+            self.in_step = True
+            try:
+                child = subprocess.Popen(launch, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+                while True:
+                    try:
+                        return child.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        if not self.stop_requested:
+                            continue
+                    try:
+                        cid = cidfile.read_bytes().strip()
+                    except OSError:
+                        continue
+                    if not re.fullmatch(rb"[0-9a-f]{64}", cid):
+                        continue
+                    self.log("Interrupt received. Requesting SIGTERM for this step with unlimited grace.")
+                    try:
+                        subprocess.run(["docker", "stop", "-t", "-1", cid.decode("ascii")],
+                                       capture_output=True, check=True)
+                    except (OSError, subprocess.CalledProcessError):
+                        self.log("Graceful stop failed. Waiting for this step to finish.")
+                    return child.wait()
+            finally:
+                self.in_step = False
+                if self.stop_requested:
+                    raise SystemExit(130)
 
     def docker(self, step: str, mem: str, argv: list[str], network: str = "none", extra=()) -> int:
+        home = calibration_home()
         name = self.cname(step)
-        # --init: docker stop's SIGTERM reaches python
-        cmd = ["docker", "run", "--rm", "--init", "--name", name, "--gpus", "all", "--memory", mem, "--memory-swap", mem,
-               "--network", network, "--ipc", "host", "--ulimit", "memlock=-1", "--user", "1000:1000",
-               "-e", "HOME=/home/sfxnz", "-e", "HF_HUB_OFFLINE=1", "-e", "PYTHONUNBUFFERED=1",
+        cmd = ["docker", "run", "--rm", "--init", "--name", name, "--gpus", "all",
+               "--stop-signal=SIGTERM", "--stop-timeout=-1", "--oom-score-adj", "500", "--memory", mem, "--memory-swap", mem,
+               "--network", network, "--ipc", "host", "--ulimit", "memlock=-1", "--user", f"{os.geteuid()}:{os.getegid()}",
+               "-e", f"HOME={home}", "-e", "HF_HUB_OFFLINE=1", "-e", "PYTHONUNBUFFERED=1",
                "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
-               "-v", "/home/sfxnz:/home/sfxnz", "-w", str(self.code), *extra,
+               "-v", f"{home}:{home}", "-w", str(self.code), *extra,
                "--entrypoint", "python3", self.a.image, *argv]
         logp = self.logs / f"{step}.log"
         self.log(f"start {name}: {shlex.join(argv)[:400]} (log {logp})")
@@ -180,9 +234,7 @@ class Driver:
         with open(logp, "a") as lf:
             lf.write(f"# {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} host {os.uname().nodename}\n# {shlex.join(cmd)}\n")
             lf.flush()
-            self.child = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT)
-            rc = self.child.wait()
-            self.child = None
+            rc = self.run_step(cmd, lf)
             lf.write(f"# rc={rc} {time.time() - t0:.0f}s\n")
         self.log(f"end {name}: rc={rc} in {time.time() - t0:.0f}s")
         return rc
@@ -260,6 +312,12 @@ class Driver:
 
     # ------------------------------------------------------------------ main loop
     def run(self) -> int:
+        calibration_home()
+        lockf = open(self.a.gpu_lock, "a")
+        self.log(f"waiting for GPU lock {self.a.gpu_lock}")
+        fcntl.flock(lockf, fcntl.LOCK_EX)
+        self.log(f"holding GPU lock; layers {self.layers}; code {self.code}; out {self.out}")
+        self.refuse_leftovers()
         self.alloc = B.load_alloc(self.a.alloc)
         pin = self.work / f"driver-{self.node}.json"
         cfg = {"layers": self.layers, "alloc": self.alloc, "code": str(self.code), "experts": self.a.experts,
@@ -267,11 +325,6 @@ class Driver:
         if pin.is_file() and json.loads(pin.read_text()) != cfg:
             raise SystemExit(f"{pin} pins different settings (resume with the same arguments): {pin.read_text()[:400]}")
         pin.write_text(json.dumps(cfg, indent=1) + "\n")
-        lockf = open(self.a.gpu_lock, "a")
-        self.log(f"waiting for GPU lock {self.a.gpu_lock}")
-        fcntl.flock(lockf, fcntl.LOCK_EX)
-        self.log(f"holding GPU lock; layers {self.layers}; code {self.code}; out {self.out}")
-        self.kill_leftovers()
         store = self.store()
         t0 = time.time()
         while True:
@@ -303,10 +356,9 @@ class Driver:
         return 0
 
     def stop_child(self, *_):
-        if self.child is not None:
-            name = [x for x in self.child.args if x.startswith("dsv41-1214-phasec-")][0]
-            self.log(f"signal: stopping {name}")
-            subprocess.run(["docker", "stop", "-t", "30", name], capture_output=True)
+        if self.in_step:
+            self.stop_requested = True
+            return
         raise SystemExit(130)
 
 
@@ -353,7 +405,7 @@ def balanced_split(alloc: dict, layers=range(40), spt=SEC_PER_TENSOR) -> dict:
                 big.append(y)
             improved = True
     a, b = sorted(a), sorted(b)
-    return {"spark1": a, "spark2": b, "hours": {"spark1": tot(a) / 3600, "spark2": tot(b) / 3600},
+    return {"head": a, "worker": b, "hours": {"head": tot(a) / 3600, "worker": tot(b) / 3600},
             "even_odd_hours": {"even": tot([L for L in layers if L % 2 == 0]) / 3600,
                                "odd": tot([L for L in layers if L % 2 == 1]) / 3600}}
 
@@ -378,9 +430,10 @@ def main(argv=None) -> int:
         p.add_argument("--out", default=str(B.OUT), help="builder OUT (same path on both nodes)")
         p.add_argument("--src", default=str(SNAP))
         p.add_argument("--code", default=str(ROOT), help="frozen copy of the recipe (containers run from it)")
-        p.add_argument("--state-host", default=None, help="spark1 for spark2 (builder state lives on spark1)")
-        p.add_argument("--ssh-dir", default="/home/sfxnz/.ssh")
-        p.add_argument("--gpu-lock", default=None)
+        p.add_argument("--state-host", default=None, help="head for worker (builder state lives on head)")
+        p.add_argument("--ssh-dir", default=f"{Path.home()}/.ssh")
+        p.add_argument("--gpu-lock", default="/tmp/inference-hillclimb.lock",
+                       help="Use the same host lock for every GPU tool.")
         p.add_argument("--calib", default=str(DATA / "calib/calib.jsonl"))
         p.add_argument("--calib-limit", type=int, default=0, help="test: first N calib rows")
         p.add_argument("--experts", default="all", help="test: capture only these experts (e.g. 0-7)")
@@ -399,10 +452,10 @@ def main(argv=None) -> int:
         p.add_argument("--max-layers", type=int, default=6, help="cap on layers per capture segment")
         p.add_argument("--keep-stream", action="store_true")
     a = ap.parse_args(argv)
-    if a.gpu_lock is None:
-        a.gpu_lock = str(DATA / f"{a.node}-gpu.lock")
     if a.experts != "all" and not a.limit:
         ap.error("--experts subset needs --limit (a real build encodes all 384 experts)")
+    if a.cmd == "run":
+        calibration_home()
     d = Driver(a)
     if a.cmd == "status":
         d.alloc = B.load_alloc(a.alloc)

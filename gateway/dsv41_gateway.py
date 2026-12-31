@@ -64,6 +64,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 import urllib.parse
 import uuid
@@ -75,6 +76,7 @@ from tool_calls import MalformedToolCall, ToolArguments, ToolGuard, tool_vocabul
 
 ENV_UPSTREAM = "DSV41_GATEWAY_UPSTREAM"
 ENV_STRICT = "DSV41_GATEWAY_STRICT"
+ENV_TOKEN_WORKERS = "DSV41_GATEWAY_TOKEN_WORKERS"
 ENV_BLOCK_PRIVATE_URLS = "DSV41_GATEWAY_BLOCK_PRIVATE_URLS"
 ENV_MAX_MODEL_LEN = "DSV41_GATEWAY_MAX_MODEL_LEN"
 DEFAULT_UPSTREAM = "http://127.0.0.1:8001"
@@ -374,11 +376,11 @@ def bad_upstream(what: str) -> ApiError:
 async def sse_events(lines):
     """Parsed `data:` objects of an SSE text stream, until [DONE]."""
     async for line in lines:
-        if line.startswith("data: "):
-            if line == "data: [DONE]":
+        if line.startswith("data:"):  # The space after an SSE field name is optional.
+            if line in ("data: [DONE]", "data:[DONE]"):
                 return
             try:
-                ev = json.loads(line[6:])
+                ev = json.loads(line[5:])
             except ValueError:
                 ev = None
             if not isinstance(ev, dict):
@@ -396,7 +398,7 @@ async def events_after(first):
 
 
 class Prepared:
-    """One converted request: the /inference/v1/generate body and what the response needs."""
+    """The converted inputs for rendering or uploading to /inference/v1/generate."""
 
     def __init__(self, protocol, converted, model, prompt_tokens, greq, prompt, n_images, parallel=True, required=False):
         self.protocol, self.converted, self.model = protocol, converted, model
@@ -406,14 +408,28 @@ class Prepared:
         self.prompt_tokens, self.prompt, self.n_images = prompt_tokens, prompt, n_images
         io = converted.inference_options
         self.top_logprobs = (io.top_logprobs or 0) if io.logprobs else None
-        self.cached = 0  # vLLM's prefix-cache hits, from its final usage chunk
         self.context_error = None  # the API's context-limit 400, raised before any upstream call
+
+
+class Reply:
+    """Keep only the parser, tools and response metadata while vLLM generates."""
+
+    def __init__(self, prep: Prepared):
+        self.protocol, self.id, self.model = prep.protocol, prep.id, prep.model
+        self.parallel, self.required = prep.parallel, prep.required
+        self.top_logprobs, self.prompt_tokens = prep.top_logprobs, prep.prompt_tokens
+        self.cached = 0  # vLLM's prefix-cache hits, from its final usage chunk
+        self.stream = prep.converted.stream
+        self.options = prep.converted.parsing_options
+        self.tools = prep.converted.conversation.tools if self.options.parse_tool_calls else ()
+        req_cls, _ = PROTOCOLS[self.protocol]
+        self.generator = req_cls.chunk_generator(prep.converted, self.id, self.model)
 
 
 class Gateway:
     def __init__(self, tokenizer: str, served_name: str, *, upstream: str = DEFAULT_UPSTREAM,
                  max_model_len: int = DEFAULT_MAX_MODEL_LEN, strict: bool = False,
-                 block_private_urls: bool = False, vision_no_pad: bool = False):
+                 block_private_urls: bool = False, vision_no_pad: bool = False, token_workers: int = 1):
         self.served_name, self.upstream = served_name, upstream.rstrip("/")
         self.vision_no_pad = vision_no_pad
         self.max_model_len, self.strict, self.block_private_urls = max_model_len, strict, block_private_urls
@@ -421,7 +437,21 @@ class Gateway:
         self.options = d.ConversionOptions(default_thinking_mode=False).with_special_tokens(
             special).with_model_versions_by_name(
             dict.fromkeys((served_name, *MODEL_NAMES), d.ModelVersion.DeepseekV41Flash))
-        self.tokenizer = d.Tokenizer.from_file(tokenizer)
+        if type(token_workers) is not int or token_workers < 1:
+            raise ValueError("token_workers must be a positive integer")
+        self._token_pool = self._split = None
+        self._token_lease = threading.Lock()
+        self._split_seen = False
+        if token_workers > 1:
+            from parallel_tokenizer import SplitEncoder, token_fanout
+            token_workers = token_fanout(token_workers)
+        if token_workers == 1:
+            self.tokenizer = d.Tokenizer.from_file(tokenizer)
+        else:
+            # Bind the split proof to exactly the bytes that build this tokenizer.
+            with open(tokenizer, "rb") as source:
+                raw = source.read()
+            self.tokenizer = d.Tokenizer.from_str(raw.decode("utf-8"))
         self.tool_symbols = tool_vocabulary(tokenizer)
         self.encoding = d.DeepseekV41Encoding().with_special_tokens(special).with_tokenizer(self.tokenizer)
         (self.eos,) = self.tokenizer.encode(d.SpecialToken.Eos.default_str())
@@ -429,6 +459,40 @@ class Gateway:
         if block_private_urls:
             self.fetcher = self.fetcher.with_destination_filter(public_address)
         self.resolver = d.ImageResolver(self.fetcher, d.OpenCvImagePreprocessor())
+        if token_workers > 1:
+            pool = concurrent.futures.ThreadPoolExecutor(token_workers, thread_name_prefix="dsv41-text")
+            splitter = SplitEncoder(self, raw, pool, workers=token_workers)
+            if splitter.disabled is None:
+                self._token_pool, self._split = pool, splitter
+                log(f"parallel tokenizer armed workers={token_workers}")
+            else:
+                pool.shutdown()
+                log(f"parallel tokenizer disabled ({splitter.disabled})")
+
+    def close_token_pool(self):
+        """Wait for conversions already running after a disconnect."""
+        with self._token_lease:
+            self._split = None
+            if self._token_pool is not None:
+                self._token_pool.shutdown()
+                self._token_pool = None
+
+    def _encode(self, protocol, body, conversation, rendered, parallel_text):
+        # Only one offloaded request can use the dedicated pool at a time.
+        # A disconnected caller may leave its conversion thread running.
+        # Other callers continue on the original native encoder.
+        if parallel_text and self._split is not None and self._token_lease.acquire(blocking=False):
+            try:
+                if self._split is not None:
+                    ids, stats = self._split.encode(
+                        conversation, rendered, protocol=protocol, body=body, include_prompt=False)
+                    if stats["mode"] == "split" and not self._split_seen:
+                        self._split_seen = True
+                        log(f"parallel tokenizer engaged workers={self._split.workers}")
+                    return ids
+            finally:
+                self._token_lease.release()
+        return self.encoding.encode(conversation)
 
     def reject(self, status: int, body: dict, reason: str | None = None):
         """A request the API rejects: vLLM gets it, or the API's error under DSV41_GATEWAY_STRICT=1. The
@@ -437,8 +501,10 @@ class Gateway:
             raise ApiError(status, body)
         raise Fallback(reason or f"API {status}: {error_kind(body['error']['message'])}")
 
+    INLINE_CHARS = 2048
+
     @staticmethod
-    def _is_short_convert_body(body: dict, max_chars: int = 2048) -> bool:
+    def _is_short_convert_body(body: dict, max_chars: int = INLINE_CHARS) -> bool:
         """True for small text-only payloads where inline convert avoids asyncio.to_thread jitter (~0.04 ms)."""
         total = 0
         stack = [body]
@@ -458,13 +524,25 @@ class Gateway:
                 stack.extend(v)
         return True
 
-    async def prepare(self, protocol: str, body: dict) -> Prepared:
+    async def prepare(self, protocol: str, body: dict, *, include_prompt: bool = True) -> Prepared:
         """One request, ready for vLLM. Raises Fallback or ApiError. Short text requests convert inline
         (~0.04 ms) to avoid thread-pool wakeup jitter on short TTFT; larger bodies use the default executor."""
         if self._is_short_convert_body(body):
             cr, model, rendered, ids = self.convert(protocol, body)
         else:
-            cr, model, rendered, ids = await asyncio.to_thread(self.convert, protocol, body)
+            parallel = False
+            if self._split is not None and not include_prompt and protocol == "chat":
+                messages = body.get("messages")
+                if isinstance(messages, list) and len(messages) == 1 and isinstance(messages[0], dict):
+                    text = messages[0].get("content")
+                    parallel = isinstance(text, str) and len(text) > self.INLINE_CHARS
+                    del text
+                del messages
+            if parallel:
+                cr, model, rendered, ids = await asyncio.to_thread(
+                    self.convert, protocol, body, parallel_text=True)
+            else:
+                cr, model, rendered, ids = await asyncio.to_thread(self.convert, protocol, body)
         n_images = len(rendered.image_sources)
         adjust, parts = 0, None
         if n_images:
@@ -505,11 +583,12 @@ class Gateway:
                 "stream_options": {"include_usage": True}}
         if parts:
             greq["content_parts"] = parts
-        prep = Prepared(protocol, cr, model, prompt_tokens, greq, rendered.prompt, n_images, parallel, required)
+        prompt = rendered.prompt if include_prompt else None
+        prep = Prepared(protocol, cr, model, prompt_tokens, greq, prompt, n_images, parallel, required)
         prep.context_error = context_error  # /dsv41/render still answers (max_tokens null)
         return prep
 
-    def convert(self, protocol: str, body: dict):
+    def convert(self, protocol: str, body: dict, *, parallel_text=False):
         """The fallback rules, the API's conversion, render and encode (a worker thread): (converted
         request, model, rendered prompt, token IDs). Raises Fallback or ApiError."""
         reason = fallback_reason(body)
@@ -530,7 +609,7 @@ class Gateway:
             self.reject(400, error_body(str(e)))
         rendered = self.encoding.render_conversation(cr.conversation)
         try:
-            ids = self.encoding.encode(cr.conversation)
+            ids = self._encode(protocol, body, cr.conversation, rendered, parallel_text)
         except RuntimeError as e:
             self.reject(500, error_body(str(e), "internal_error"))
         return cr, model, rendered, ids
@@ -607,16 +686,14 @@ class Gateway:
 
         return stream()
 
-    async def run(self, prep: Prepared, events):
+    async def run(self, prep: Reply, events):
         """The API's protocol chunks for vLLM's token stream `events` (parsed SSE objects). Returns
         early when the processor finishes before vLLM does (a stop sequence): the caller then closes
         the upstream stream, which aborts the request."""
-        req_cls, _ = PROTOCOLS[prep.protocol]
-        options = prep.converted.parsing_options
-        guard = (ToolGuard(self.tool_symbols, options, prep.parallel, prep.converted.conversation.tools, prep.required)
+        options = prep.options
+        guard = (ToolGuard(self.tool_symbols, options, prep.parallel, prep.tools, prep.required)
                  if options.parse_tool_calls else None)
-        proc = d.StreamProcessor(req_cls.chunk_generator(prep.converted, prep.id, prep.model),
-                                 options, self.tokenizer)
+        proc = d.StreamProcessor(prep.generator, options, self.tokenizer)
         try:
             for ch in proc.push(d.InferenceChunk.ready(prompt_usage=d.PromptUsage(prompt_tokens=prep.prompt_tokens))):
                 yield ch
@@ -652,7 +729,7 @@ class Gateway:
         finally:
             proc.close()
 
-    def wire_json(self, prep: Prepared, text: str) -> str:
+    def wire_json(self, prep: Reply, text: str) -> str:
         """Update protocol metadata only. Tool inputs may contain identically named fields."""
         serial = prep.protocol == "responses" and not prep.parallel and '"parallel_tool_calls"' in text
         if not serial and not (prep.cached and '"usage":' in text):
@@ -674,10 +751,10 @@ class Gateway:
                 usage["input_tokens_details"]["cached_tokens"] = c
         return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
 
-    async def sse_frames(self, prep: Prepared, events):
+    async def sse_frames(self, prep: Reply, events):
         """The API's SSE stream for one request."""
         _, resp_cls = PROTOCOLS[prep.protocol]
-        args = ToolArguments(prep.converted.conversation.tools) if prep.converted.parsing_options.parse_tool_calls else None
+        args = ToolArguments(prep.tools) if prep.options.parse_tool_calls else None
         try:
             async with contextlib.aclosing(self.run(prep, events)) as chunks:
                 async for ch in chunks:
@@ -695,7 +772,7 @@ class Gateway:
         if done:
             yield f"data: {done}\n\n"
 
-    async def full_body(self, prep: Prepared, events) -> str:
+    async def full_body(self, prep: Reply, events) -> str:
         """The API's response body (JSON text) for one request."""
         _, resp_cls = PROTOCOLS[prep.protocol]
         response = resp_cls(prep.id, prep.model, int(time.time()), 0, 0)
@@ -703,9 +780,9 @@ class Gateway:
             async for ch in chunks:
                 response.accumulate(ch)
         text = self.wire_json(prep, response.to_json())
-        if prep.converted.parsing_options.parse_tool_calls and ('"arguments"' in text or '"tool_use"' in text):
+        if prep.options.parse_tool_calls and ('"arguments"' in text or '"tool_use"' in text):
             obj = json.loads(text)
-            if ToolArguments(prep.converted.conversation.tools).fix(obj):
+            if ToolArguments(prep.tools).fix(obj):
                 return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
         return text
 
@@ -729,21 +806,54 @@ RENDER_FIELDS = ("prompt", "prompt_token_ids", "image_count", "thinking", "effor
 FIRST_EVENT_GRACE_S = 2.0
 
 
-async def until_disconnect(request, coro):
-    """Await coro unless the client goes away first; then cancel it and return None."""
+def guarded_task(coro):
+    """Start a task whose cancellation respects the HTTP transport's cleanup shields."""
+    import anyio
+
+    # HTTPX marks the response closed before httpcore releases its pool slot.
+    # Task.cancel() can interrupt that release despite httpcore's AnyIO shield.
+    scope = anyio.CancelScope()
+
+    async def guarded():
+        with scope:
+            return await coro
+        # The scope swallowed its cancellation. Keep the task's cancelled
+        # state so its caller cannot mistake this for a completed upload.
+        raise asyncio.CancelledError
+
+    return asyncio.ensure_future(guarded()), scope.cancel
+
+
+async def until_disconnect(receive, coro, *, discard=None):
+    """Cancel work on disconnect. Close a late result if its caller can no longer take ownership."""
+    import anyio
+
     async def disconnected():
-        while (await request.receive())["type"] != "http.disconnect":
+        while (await receive())["type"] != "http.disconnect":
             pass
 
-    work, watch = asyncio.ensure_future(coro), asyncio.ensure_future(disconnected())
+    work, cancel = guarded_task(coro)
+    watch = asyncio.ensure_future(disconnected())
     try:
-        await asyncio.wait((work, watch), return_when=asyncio.FIRST_COMPLETED)
+        try:
+            await asyncio.wait((work, watch), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            # Join both tasks before the next reader starts on either connection.
+            watch.cancel()
+            cancel()
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(work, watch, return_exceptions=True)
+        if not watch.cancelled():
+            watch.result()
+            return None
+        discard = None
+        return None if work.cancelled() else work.result()
     finally:
-        watch.cancel()
-        if not work.done():
-            work.cancel()
-            await asyncio.gather(work, return_exceptions=True)
-    return None if work.cancelled() else work.result()
+        if discard and work.done() and not work.cancelled() and work.exception() is None:
+            await discard(work.result())
+        # A failed task owns its exception. Break the traceback's reference back
+        # to that task so large rejected inputs are released before the next GC.
+        del work, coro
 
 
 def make_app(gw: Gateway):
@@ -751,6 +861,7 @@ def make_app(gw: Gateway):
     import anyio
     import httpx
     from starlette.applications import Starlette
+    from starlette.requests import ClientDisconnect
     from starlette.responses import JSONResponse, Response, StreamingResponse
     from starlette.routing import Route
 
@@ -760,23 +871,38 @@ def make_app(gw: Gateway):
         """When the response ends or the client goes away: close the body iterator, then the upstream
         response (and cancel its pending reads), which aborts vLLM's request."""
 
-        def __init__(self, content, resp, *tasks, **kwargs):
+        def __init__(self, content, resp, first=None, **kwargs):
             super().__init__(content, **kwargs)
-            self.upstream = (resp, *tasks)
+            self.upstream = (resp, first)
 
         async def __call__(self, scope, receive, send):
+            async def write(message):
+                try:
+                    await send(message)
+                except OSError as e:  # ASGI 2.4 can signal the disconnect on write.
+                    raise ClientDisconnect() from e
+
             try:
-                await super().__call__(scope, receive, send)
+                # ASGI 2.4's send-only disconnect check cannot interrupt a silent prefill.
+                await until_disconnect(receive, self.stream_response(write))
+            except ClientDisconnect:
+                pass
             finally:
                 with anyio.CancelScope(shield=True):
-                    await self.body_iterator.aclose()
-                    await close(*self.upstream)
+                    try:
+                        await self.body_iterator.aclose()
+                    finally:
+                        await close(*self.upstream)
 
-    async def close(resp, *tasks):
-        for task in tasks:
-            task.cancel()
+    async def close(resp, first=None):
         with anyio.CancelScope(shield=True):
-            await resp.aclose()  # unread: the connection closes and vLLM aborts the request
+            try:
+                if first is not None:
+                    task, cancel = first
+                    cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            finally:
+                await resp.aclose()  # unread: the connection closes and vLLM aborts the request
 
     async def lines(resp):
         try:
@@ -784,6 +910,37 @@ def make_app(gw: Gateway):
                 yield line
         except httpx.HTTPError as e:  # a dropped or broken upstream connection
             raise bad_upstream(f"connection failed: {e!r}") from None
+
+    async def read_body(request):
+        # Starlette keeps request.body() cached until the last response frame.
+        return b"".join([chunk async for chunk in request.stream() if chunk])
+
+    class Disconnected(Response):
+        """ASGI 2.4 can reject a write after reporting http.disconnect."""
+
+        async def __call__(self, scope, receive, send):
+            with contextlib.suppress(OSError):
+                await super().__call__(scope, receive, send)
+
+    async def interrupted_upload(request, exc):
+        return Disconnected(status_code=499)
+
+    async def send_once(body):
+        # HTTPX retains response.request. An exhausted iterator releases its payload.
+        yield body
+
+    async def upload(method, url, headers, body):
+        if body:
+            headers.append((b"content-length", str(len(body)).encode()))
+        payload = send_once(body) if body else None
+        req = client.build_request(method, url, headers=headers, content=payload or body)
+        del body
+        try:
+            return await client.send(req, stream=True)
+        finally:
+            # A peer can reject the headers or write before HTTPX exhausts the iterator.
+            if payload is not None:
+                await payload.aclose()
 
     async def proxy(request, raw, extra=()):
         """Send a request to vLLM as it came (method, raw path and query, headers, body) and stream the
@@ -801,13 +958,14 @@ def make_app(gw: Gateway):
         query = request.scope.get("query_string") or b""
         url = gw.upstream + request.scope["raw_path"].decode("latin-1") + ("?" + query.decode("latin-1") if query else "")
         headers = [(k, v) for k, v in request.headers.raw if k.lower() not in REQUEST_SKIP]
+        upstream = upload(request.method, url, headers, raw)
+        del raw
         try:
-            resp = await until_disconnect(request, client.send(
-                client.build_request(request.method, url, headers=headers, content=raw), stream=True))
+            resp = await until_disconnect(request.receive, upstream, discard=close)
         except httpx.HTTPError as e:
             return JSONResponse(error_body(f"upstream {gw.upstream}: {e!r}", "internal_error"), 502)
         if resp is None:
-            return Response(status_code=499)  # the client went away; nothing is sent
+            return Disconnected(status_code=499)
         out = Stream(resp.aiter_raw(), resp, status_code=resp.status_code)
         out.raw_headers = [(k, v) for k, v in resp.headers.raw if k.lower() not in RESPONSE_SKIP] + list(extra)
         return out
@@ -815,13 +973,9 @@ def make_app(gw: Gateway):
     async def passthrough(request):
         if internal_route(request.url.path):  # vLLM's scale-out routes serve the gateway, not the public
             return JSONResponse({"detail": "Not Found"}, 404)
-        return await proxy(request, await request.body())
+        return await proxy(request, await read_body(request))
 
-    async def fallback(request, raw, protocol, reason):
-        log(f"fallback {protocol}: {reason:.300}")
-        return await proxy(request, raw, [(b"x-dsv41-gateway", b"fallback")])
-
-    async def prepare(protocol, raw):
+    async def prepare(protocol, raw, *, render=False):
         try:
             body = json.loads(raw)
         except ValueError:
@@ -829,7 +983,7 @@ def make_app(gw: Gateway):
         if not isinstance(body, dict):
             gw.reject(400, error_body("The request body is not a JSON object"))
         try:
-            return await gw.prepare(protocol, body)
+            return await gw.prepare(protocol, body, include_prompt=render)
         except (Fallback, ApiError):
             raise
         except Exception as e:  # a gateway bug must not break what vLLM serves today
@@ -837,53 +991,68 @@ def make_app(gw: Gateway):
 
     async def api(request):
         protocol = ROUTES[request.url.path]
-        raw = await request.body()
+        raw = await read_body(request)
+        fallback = None
         try:
-            prep = await prepare(protocol, raw)
+            prep = await until_disconnect(request.receive, prepare(protocol, raw))
+            if prep is None:
+                return Disconnected(status_code=499)
             if prep.context_error:
                 raise prep.context_error
         except Fallback as f:
-            return await fallback(request, raw, protocol, str(f))
+            log(f"fallback {protocol}: {str(f):.300}")
+            # Leave the exception handler before awaiting headers. The traceback holds the parsed body.
+            fallback = proxy(request, raw, [(b"x-dsv41-gateway", b"fallback")])
         except ApiError as e:
             return JSONResponse(e.body, e.status, headers=API_HEADER)
+        del raw
+        if fallback is not None:
+            return await fallback
+        reply = Reply(prep)
+        upstream = upload("POST", gw.upstream + GENERATE, [(b"content-type", b"application/json")],
+                          json.dumps(prep.greq).encode())
+        del prep
         try:
-            resp = await until_disconnect(request, client.send(client.build_request(
-                "POST", gw.upstream + GENERATE, content=json.dumps(prep.greq).encode(),
-                headers={"content-type": "application/json"}), stream=True))
+            resp = await until_disconnect(request.receive, upstream, discard=close)
         except httpx.HTTPError as e:
             return JSONResponse(error_body(f"upstream {gw.upstream}: {e!r}", "internal_error"), 502,
                                 headers=API_HEADER)
         if resp is None:
-            return Response(status_code=499)
+            return Disconnected(status_code=499)
         first, streaming = None, False
         try:
             if resp.status_code != 200:
-                content = await resp.aread()
+                content = await until_disconnect(request.receive, resp.aread())
+                if content is None:
+                    return Disconnected(status_code=499)
                 try:
                     payload = json.loads(content)
                 except ValueError:
                     payload = content.decode(errors="replace")
                 raise upstream_error(resp.status_code, payload)
-            first = asyncio.ensure_future(gw.first_event(sse_events(lines(resp))))
-            if prep.converted.stream:
-                if await until_disconnect(request, asyncio.wait({first}, timeout=FIRST_EVENT_GRACE_S)) is None:
-                    return Response(status_code=499)  # the client went away; nothing is sent
-                events = first.result() if first.done() else events_after(first)
+            read_first = gw.first_event(sse_events(lines(resp)))
+            if reply.stream:
+                first = guarded_task(read_first)
+                task, _ = first
+                if await until_disconnect(request.receive, asyncio.wait({task}, timeout=FIRST_EVENT_GRACE_S)) is None:
+                    return Disconnected(status_code=499)
+                events = task.result() if task.done() else events_after(task)
+                out = Stream(gw.sse_frames(reply, events), resp, first, media_type="text/event-stream",
+                             headers=API_HEADER)
                 streaming = True  # the response closes the upstream stream from here on
-                return Stream(gw.sse_frames(prep, events), resp, first, media_type="text/event-stream",
-                              headers=API_HEADER)
-            events = await until_disconnect(request, first)  # a non-stream response waits for it
-            text = None if events is None else await until_disconnect(request, gw.full_body(prep, events))
+                return out
+            events = await until_disconnect(request.receive, read_first)
+            text = None if events is None else await until_disconnect(request.receive, gw.full_body(reply, events))
             if text is None:
-                return Response(status_code=499)
+                return Disconnected(status_code=499)
             return Response(text, media_type="application/json", headers=API_HEADER)
         except Exception as e:  # vLLM's error, a broken upstream stream, or a processor failure
             err = e if isinstance(e, ApiError) else ApiError(500, error_body(str(e) or repr(e), "internal_error"))
-            log(f"{prep.id} failed: {err.status} {error_kind(err.body['error']['message'])}")
+            log(f"{reply.id} failed: {err.status} {error_kind(err.body['error']['message'])}")
             return JSONResponse(err.body, err.status, headers=API_HEADER)
         finally:
             if not streaming:
-                await close(resp, *([first] if first else []))
+                await close(resp, first)
 
     async def health(request):
         try:
@@ -898,7 +1067,9 @@ def make_app(gw: Gateway):
         if protocol not in PROTOCOLS:
             return JSONResponse(error_body(f"unknown protocol {protocol!r}"), 404)
         try:
-            prep = await prepare(protocol, await request.body())
+            prep = await until_disconnect(request.receive, prepare(protocol, await read_body(request), render=True))
+            if prep is None:
+                return Disconnected(status_code=499)
         except Fallback as f:
             return JSONResponse({**dict.fromkeys(RENDER_FIELDS), "fallback_reason": str(f)})
         except ApiError as e:
@@ -913,13 +1084,17 @@ def make_app(gw: Gateway):
         limits = httpx.Limits(max_connections=None, keepalive_expiry=2.0)
         async with httpx.AsyncClient(timeout=httpx.Timeout(None, connect=10.0), limits=limits) as client:
             client.headers.clear()  # a proxied request carries the client's headers only
-            yield
+            try:
+                yield
+            finally:
+                if gw._token_pool is not None:
+                    await asyncio.to_thread(gw.close_token_pool)
 
     routes = [Route(path, api, methods=["POST"]) for path in ROUTES]
     routes += [Route("/health", health, methods=["GET"]),
                Route("/dsv41/render/{protocol}", render, methods=["POST"]),
                Route("/{path:path}", passthrough, methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])]
-    return Starlette(routes=routes, lifespan=lifespan)
+    return Starlette(routes=routes, lifespan=lifespan, exception_handlers={ClientDisconnect: interrupted_upload})
 
 
 def _flag(env, name: str) -> bool:
@@ -942,7 +1117,7 @@ def main(argv=None) -> int:
     gw = Gateway(args.tokenizer, args.served_model_name, upstream=env.get(ENV_UPSTREAM) or DEFAULT_UPSTREAM,
                  max_model_len=int(env.get(ENV_MAX_MODEL_LEN) or DEFAULT_MAX_MODEL_LEN),
                  strict=_flag(env, ENV_STRICT), block_private_urls=_flag(env, ENV_BLOCK_PRIVATE_URLS),
-                 vision_no_pad=bool(args.vision_no_pad))
+                 vision_no_pad=bool(args.vision_no_pad), token_workers=int(env.get(ENV_TOKEN_WORKERS) or "1"))
     print(f"{LOG_ENGAGED} {d.__version__} upstream={gw.upstream} model={gw.served_name}", file=sys.stderr, flush=True)
     import uvicorn
 

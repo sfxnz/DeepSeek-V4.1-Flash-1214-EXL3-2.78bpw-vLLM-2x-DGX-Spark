@@ -45,7 +45,7 @@ def _need_hub():
     except ImportError as exc:
         print(
             "huggingface_hub is missing. Run this with the hf CLI venv, for example "
-            "/home/sfxnz/.hf-cli/venv/bin/python tools/publish_pack.py",
+            "~/.hf-cli/venv/bin/python tools/publish_pack.py",
             file=sys.stderr,
         )
         raise SystemExit(1) from exc

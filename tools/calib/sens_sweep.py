@@ -19,7 +19,7 @@ RECIPE = Path(__file__).resolve().parents[2]
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--panel", default="/home/sfxnz/projects/data/dsv41-1214/sens/sens_panel.jsonl")
+    ap.add_argument("--panel", default=f"{Path.home()}/projects/data/dsv41-1214/sens/sens_panel.jsonl")
     ap.add_argument("--r", default="0.05,0.15,0.35")
     ap.add_argument("--layers", default="0-39")
     ap.add_argument("--skip-layers", default="", help="layers already covered (e.g. by the gate passes)")
@@ -29,7 +29,7 @@ def main():
     ap.add_argument("--max-cost", type=int, default=480, help="stream-layers per pass incl. native 40")
     ap.add_argument("--extra", default="", help="extra cli.py sens args (e.g. --smooth-fp32)")
     ap.add_argument("--prefix", default="p")
-    ap.add_argument("--lock", default="/home/sfxnz/projects/data/dsv41-1214/spark1-gpu.lock")
+    ap.add_argument("--lock", default="/tmp/inference-hillclimb.lock")
     ap.add_argument("--mem", default="100g")
     a = ap.parse_args()
     a0, b0 = a.layers.split("-")
@@ -66,7 +66,7 @@ def main():
         lines.append(f"# {name}: {len(ps)} variants, cost {c} stream-layers")
         lines.append(f'if [ ! -s $D/{name}.json ]; then echo "=== {name} start $(date -Is)"; '
                      f"tools/calib/run_gpu.sh sens-{name} python3 tools/calib/cli.py sens --smooth --shared-noise --score-all "
-                     f"--panel {a.panel} {a.extra} {vs} --out $D/{name}.json > $D/{name}.log 2>&1; "
+                     f"--panel {shlex.quote(a.panel)} {a.extra} {vs} --out $D/{name}.json > $D/{name}.log 2>&1; "
                      f'echo "=== {name} rc=$? $(date -Is)"; fi')
     (out / "sweep.sh").write_text("\n".join(lines) + "\n")
     (out / "sweep.sh").chmod(0o755)

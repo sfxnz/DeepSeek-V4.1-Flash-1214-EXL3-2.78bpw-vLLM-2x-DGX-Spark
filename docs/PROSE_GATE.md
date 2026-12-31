@@ -9,18 +9,25 @@ token scores returned by the running model. It requires no top-k approximation.
 Use the same reference file for every candidate. Fix the repeat count in
 advance (default two), preserve failures and include all repeats in the
 decision. Do not re-score selected passages, retry until a pass, change the
-corpus or fit the quantization to these scores. A candidate passes the prose
-gate if **either** condition holds across the entire set of repeats.
+corpus or fit the quantization to these scores. A candidate must meet the
+**token-weighted NLL limit in every repeat**. A small perplexity difference
+cannot override this requirement.
 
-| Metric | Required result |
+| Metric | Interpretation |
 |---|---|
-| Passage perplexity | The largest absolute difference between served and reference perplexity across every passage and repeat is **below 0.05**. |
 | Token-weighted NLL | In every repeat, the served mean minus the reference mean is **at most +0.002 nats per token**. |
+| Passage perplexity | The report also checks whether every absolute passage difference is below 0.05. This diagnostic identifies individual outliers. |
 
 Perplexity for one passage is the exponential of that passage's mean negative
 log probability. The pooled perplexity and maximum signed increase are also
 reported for diagnosis. For NLL, the denominator is the number of scored
-tokens across the corpus. Neither rule drops an outlier or averages repeats.
+tokens across the corpus. The comparison keeps all passages and all repeats.
+
+With token scores, `versus_first_repeat` compares each later pass with the
+first at identical positions. It reports the number of changed values and
+the mean and maximum absolute change in log probability. Equal mean NLL
+can hide changes that cancel. Zero observed changes applies only to those
+scored positions and passes. It does not imply general determinism.
 
 The 1214 tokenizer supplies the IDs without special tokens. One BOS token
 (ID 0) is prepended. Target positions start at 17, after BOS and the first
@@ -81,9 +88,14 @@ benchmarks idle. The server must expose the recipe's default served model
 name. Each request sends the reference IDs to `/v1/completions` with
 `prompt_logprobs=0` and `return_token_ids=true`. The client checks the echoed
 IDs and reads every actual-token log probability by its ID.
+Set `PACK_REV` to the served pack's immutable 40-digit Git revision.
+Use the full serving container digest for `SERVE_IMAGE`. Set `CLOCK_MHZ`
+to the measured machine's verified clock lock. The caller supplies these pins.
+The public model name alone cannot authenticate a running server.
 
 ```bash
 python3 tools/prose_gate.py serve --url http://127.0.0.1:8001 --repeats 2 \
+  --pack-revision "$PACK_REV" --image-id "$SERVE_IMAGE" --clock-lock-mhz "$CLOCK_MHZ" \
   --reference "$RESULTS/reference.json" --out "$RESULTS/candidate.json"
 
 python3 tools/prose_gate.py compare --reference "$RESULTS/reference.json" \
@@ -95,9 +107,36 @@ pass, 1 for a measured failure and 2 for invalid input. A measured failure
 still saves the complete candidate results. Choose a fresh output file for
 each run. The comparator checks the reference byte digest, harness file
 digests, model, scoring offset and every passage's ordered token digest and
-count. It recomputes the verdict from the recorded scores. Save the launch
-configuration, pack revision and image digest with each measurement. The
-public model name alone cannot authenticate the weights in a server.
+count. New receipts include the actual-token scores in position order.
+The comparator recomputes each passage mean before it gives a verdict.
+Save the launch configuration and both hosts' memory and clock traces
+with each measurement. Discard captures that caused swap-out.
+
+## Isolate changes in serving
+
+Run the same `serve` command on the unchanged control and on the candidate.
+Use a different output file for each capture. Both `serve` commands judge
+quality against the original source. Exit code 1 preserves the scores for
+analysis even when the pack already exceeds the source limit.
+
+```bash
+python3 tools/prose_gate.py compare-control --reference "$RESULTS/reference.json" \
+  --control "$RESULTS/control.json" --served "$RESULTS/candidate.json"
+```
+
+This offline comparison measures only the change from the serving control.
+The two captures must share the same source reference, pack revision,
+image, endpoint, clock lock, scoring protocol and repeat count. The receipts
+store a digest of the endpoint URL. The command rejects a reused capture,
+missing token scores and older receipts without these pins. Each repeat
+must stay within +0.002 nats per token of the matching control repeat.
+Compare against both controls when the candidate runs between two controls.
+Each paired result includes `token_drift` at matched positions. Use two
+separate launches with the same settings to test restart repeatability.
+
+The `pass` field and exit code of `compare-control` apply to serving drift.
+The separate `candidate_vs_source_pass` field reports the source gate.
+A serving comparison cannot certify source quality.
 
 This corpus may have appeared in pretraining. Its relative scores describe
 these particular passages. The gate says nothing about KL, speculative

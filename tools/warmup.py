@@ -24,6 +24,7 @@ This is a first-request TTFT fix only: it does not change steady-state decode.
 from __future__ import annotations
 
 import argparse
+import json
 import secrets
 import sys
 import time
@@ -46,6 +47,39 @@ TOKENS_PER_CHAR = 0.27  # repo text on the V4.1 tokenizer, roughly
 
 def _prefill(nonce: str, doc: str) -> str:
     return f"[{nonce}]\n{doc}\n\nSummarize the text above in one sentence."
+
+
+def _fit_prefill(url: str, body: dict, limit: int | None, *, resolve: bool = False) -> None:
+    """Shrink only the nonce document when a small model window needs it."""
+    # A byte count screens out the normal large-window launch without another
+    # HTTP call. Only the tokenizer decides whether to shorten a document.
+    if not resolve and (limit is None or limit >= len(json.dumps(body)) + body["max_tokens"]):
+        return
+    endpoint = "/v1/chat/completions"
+    if not url.endswith(endpoint):
+        raise SystemExit("Cannot locate the tokenization endpoint for the warmup")
+    tokenize = url.removesuffix(endpoint) + "/tokenize"
+    message = body["messages"][0]
+    head, _, tail = message["content"].partition("\n")
+    doc, _, instruction = tail.rpartition("\n\n")
+    while True:
+        # e23 TokenizeChatRequest counts the rendered prompt even when it is
+        # larger than the serving window. Both listeners expose /tokenize.
+        request = {key: body[key] for key in ("model", "messages", "chat_template_kwargs")}
+        result = post(tokenize, request)
+        if not isinstance(result, dict):
+            raise SystemExit("Missing warmup tokenization result")
+        count, window = result.get("count"), result.get("max_model_len")
+        if (type(window) is not int or window <= 0 or type(count) is not int or count <= 0
+                or not isinstance(result.get("tokens"), list) or len(result["tokens"]) != count):
+            raise SystemExit("Invalid warmup token count or model window")
+        available = min(limit, window) if limit and limit > 0 else window
+        if count + body["max_tokens"] <= available:
+            return
+        if len(doc) < 2:
+            raise SystemExit("Model window cannot fit a nonce prefill and its reply")
+        doc = doc[:len(doc) // 2]
+        message["content"] = f"{head}\n{doc}\n\n{instruction}"
 
 
 def requests(nonce: str, vision: bool = True, mhc_buckets: bool = True) -> list[tuple[str, str | list, float, int]]:
@@ -76,6 +110,9 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8000/v1/chat/completions")
     ap.add_argument("--model", default="deepseek-ai/DeepSeek-V4.1-Flash-1214")
+    ap.add_argument("--max-model-len", type=int, help="Fit nonce prefills to this serving window")
+    ap.add_argument("--resolve-window", action="store_true", help="Also check the effective vLLM window")
+    ap.add_argument("--strict", action="store_true", help="Require content and the exact arithmetic answer")
     ap.add_argument("--no-vision", action="store_true", help="LANGUAGE_MODEL_ONLY=1 serve")
     ap.add_argument("--skip-mhc-buckets", action="store_true", help="Skip obsolete TileLang mHC bucket warmups when mhc_prefill_fused is on")
     args = ap.parse_args()
@@ -88,9 +125,14 @@ def main() -> int:
             "temperature": temperature,
             "chat_template_kwargs": {"thinking": False, "reasoning_effort": "low"},
         }
+        if label.startswith("prefill"):
+            _fit_prefill(args.url, body, args.max_model_len, resolve=args.resolve_window)
         t0 = time.monotonic()
         text = content_of(post(args.url, body))
         print(f"==> warmup {label}: {time.monotonic() - t0:.1f}s {text[:40]!r}")
+        if args.strict and (not text.strip() or (label == "greedy" and text.strip() != "323")):
+            print(f"Warmup verification failed for {label}", file=sys.stderr)
+            return 1
         if label == "greedy" and "323" not in text:
             print(f"WARNING: warmup 17*19 answered {text!r}, not 323", file=sys.stderr)
     return 0

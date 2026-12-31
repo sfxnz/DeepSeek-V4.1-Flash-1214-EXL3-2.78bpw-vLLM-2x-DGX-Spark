@@ -2,7 +2,7 @@
 """Stream GPU kernel events out of a gzipped torch-profiler trace.
 
 UMA-safe: ijson streaming under an RLIMIT_AS cap, never json.load (a 5M-event
-trace json.load'ed with the serve resident hung spark1, RESULTS.md Round 11).
+trace json.load'ed with the serve resident hung head, RESULTS.md Round 11).
 Run on an idle host, one rank's trace at a time.
 
 Output is a pickle of (names, rows):

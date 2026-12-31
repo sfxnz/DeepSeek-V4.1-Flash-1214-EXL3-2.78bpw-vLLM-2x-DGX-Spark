@@ -19,14 +19,17 @@
 # (N=2 profiles the c=2 decode shape: verify m=8, draft m=6). MAX_TOKENS (default
 # 512) shortens the profiled streams: with stacks on, the worker's host memory
 # grows ~85 MB per profiled step and is not returned (Round 3: 250 steps took
-# spark1 MemAvail from 23.6 to 1.8 GiB).
+# head MemAvail from 23.6 to 1.8 GiB).
 #
 # This script never stops the serve. Run ./stop.sh yourself afterwards.
 set -euo pipefail
 PORT="${PORT:-8000}"
 API="${API:-http://127.0.0.1:$PORT}"
 CONTAINER_NAME="${CONTAINER_NAME:-dsv41-flash-exl3}"
-WORKER_HOST="${WORKER_HOST:-spark2}"
+if [[ -z "${WORKER_HOST:-}" || "$WORKER_HOST" == -* || "$WORKER_HOST" =~ [[:space:][:cntrl:]] ]]; then
+  echo "Set WORKER_HOST to one worker SSH destination." >&2
+  exit 1
+fi
 TRACE_DIR="${TRACE_DIR:-/tmp/dsv41-traces}"
 OUT_DIR="${OUT_DIR:-$HOME/projects/data/dsv41-traces/$(date +%Y%m%d-%H%M%S)}"
 FLUSH_S="${FLUSH_S:-15}"

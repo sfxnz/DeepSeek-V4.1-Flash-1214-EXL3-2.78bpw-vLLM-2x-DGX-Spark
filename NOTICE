@@ -31,11 +31,34 @@ https://github.com/deepseek-ai/deepseek-recipe
 93b0fd229cc9ffa6b1a8c63d42b0bf741bbec170, MIT
 deepseek_recipe-0.2.0-cp310-abi3-manylinux_2_28_aarch64.whl
 SHA-256 7c31fa6ed6ff8319670fa6efdf682e724f4e78f76218f6d08dfc4c0d6f47a071
+gateway/parallel_tokenizer.py uses the same release and the tokenizer
+from the pinned sfxnz 1214 EXL3 pack (MIT) listed above.
+Tokenizer SHA-256 c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b
 The gateway fixtures under tests/fixtures/api_eval and api_gateway record
 the library's encoding and streaming behavior for local test requests.
 tools/api_gateway_fixtures.py uses static/tokenizers/v41/tokenizer.json
 at 935817c66f5d6e64838f419692545f06787e485f, identical to the release.
 SHA-256 81f64d1248a68ce3663e07ab3ee48b851e5df0e32d27cb98e4c9a268151e8d99
+
+Gateway request lifetime, disconnect handling and transport fixtures
+Alex Grönholm, AnyIO 4.15.1, MIT
+https://github.com/agronholm/anyio
+Tom Christie and Encode OSS Ltd, HTTPX 0.28.1 and HTTP Core 1.0.9, BSD-3-Clause
+https://github.com/encode/httpx
+https://github.com/encode/httpcore
+Tom Christie and Encode OSS Ltd, maintained by Marcelo Trylesinski,
+Starlette 1.6.0 and Uvicorn 0.52.4, BSD-3-Clause
+https://github.com/Kludex/starlette
+https://github.com/Kludex/uvicorn
+These versions identify the tested runtime in the pinned image. The
+gateway uses their interfaces. It does not vendor their source.
+
+Lucas Wilkinson and the vLLM project, Apache-2.0
+https://github.com/vllm-project/vllm/pull/52492
+https://github.com/vllm-project/vllm/commit/292187dd8ca1b1bfa195f25b2886262527269999
+The short-context rewrite in docker/patch/sm120_page.py restores the
+capture guard in the pinned attention implementation. The regression
+test exercises capture and replay on different sequence lengths.
 
 2. vLLM base image, interfaces and backports
 
@@ -46,14 +69,27 @@ subject to the NVIDIA CUDA EULA. The pinned image reports vLLM
 0.1.dev20904+g179dd0fa9.
 vllm/vllm-openai:deepseekv41-flash-0909@sha256:d84a123255b822fc22508635218000187221794f59c0694c33b0650d1e377d58
 
-benches/residency.py and tests/test_residency.py use sfxnz's in-tree
+benches/residency.py, retrieval_tail.py, revision.py, revision_answer.py
+and their tests use sfxnz's in-tree
 synthetic needle helpers (MIT).
 https://github.com/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark/blob/54e56d0c3cf4ab625939b7f5480499368f9e0374/tests/quality_eval.py
 The client and synthetic tests follow vLLM's completions, tokenization
 and cache metrics interfaces at 179dd0fa9 (vLLM project, Apache-2.0).
 https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm
-The optional window estimate follows the same revision of the KV planner.
+tools/kv_preflight.py and the optional window estimate follow the same
+revision of the KV planner. dspark_aux_only.py uses the NVIDIA
+DeepSeek V4.1, V2 GPUModelRunner and DSpark interfaces at the same
+revision (vLLM contributors, Apache-2.0).
 https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/v1/core/kv_cache_utils.py
+
+ordered_index49.py and tests/test_ordered_index.py use the DeepSeek V4.1
+attention and V2 metadata interfaces at 179dd0fa9 (vLLM contributors, Apache-2.0).
+https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/models/deepseek_v4_1
+The original kernel uses the installed Triton 3.7.1 compiler (MIT) for
+sort, gather and histogram operations.
+Copyright 2018-2020 Philippe Tillet and 2020-2022 OpenAI.
+https://github.com/triton-lang/triton
+No compiler source or binary is distributed with this option.
 
 The following docker/patch adapters and their test fixtures reference the
 pinned image's implementation and interfaces.
@@ -95,6 +131,10 @@ pinned image's implementation and interfaces.
 - fair_prefill.py and its CPU tests target the vLLM V1 scheduler and KV
   allocator interfaces at 179dd0fa9 (Apache-2.0). The tests exercise the
   pinned scheduler fixture already included in this repository.
+  https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/v1/core
+- prefix_recycle.py and its CPU checks use BlockPool and FreeKVCacheBlockQueue
+  in vLLM 179dd0fa9, copyright contributors to the vLLM project (Apache-2.0).
+  The optional native check reads those methods from a supplied source tree.
   https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/v1/core
 - rope_runtime.py uses the DeepSeek-V4.1 RoPE builder and
   DeepseekV4ScalingRotaryEmbedding interfaces in vLLM 179dd0fa9.
@@ -296,3 +336,8 @@ f8a363081c04248f061b7432c17afa0036156c00, Apache-2.0
 
 These comparison projects are external and are not required to serve the
 EXL3 recipe.
+
+Prose benchmark format and validation
+Sparkline by sfxnz, MIT
+https://github.com/sfxnz/sparkline/tree/20c4425859c28307a22e99bc17dec90501d39a7b
+The execution revision of historical run 0my1qry287mk was not recorded.

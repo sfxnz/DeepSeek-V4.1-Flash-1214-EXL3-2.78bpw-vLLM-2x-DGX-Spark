@@ -125,6 +125,44 @@ def _check_config(runner):
              "requires the untied 1214 target without adapters and DSpark or no draft")
 
 
+def _verify_head(head, layer):
+    """The output projection keeps equal TP2 shards after the input moves."""
+    rows = VOCAB // 2
+    state = getattr(head, "_dsv41_mxfp6", None)
+    if state is None:
+        _require(head.weight.shape == (rows, WIDTH), "unexpected output head shape")
+        return
+
+    # The MXFP6 loader can release both FP8 parameters after packing. Check
+    # the live projection itself before accepting those empty placeholders.
+    import dense_gemv_mxfp6 as mx6
+    import torch
+
+    name, kc, _ = mx6.CONFIGS[WIDTH, rows]
+    _require(isinstance(state, mx6._ArmedMx6) and state.is_mx4 is False
+             and state.key == (WIDTH, rows) and state.name == name == "lm_head"
+             and (state.n, state.k, state.kc) == (rows, WIDTH, kc),
+             "unexpected MXFP6 output head")
+    idx = head.shard_indices
+    start = layer.tp_rank * rows
+    _require(head.tp_size == 2 and head.tp_rank == layer.tp_rank
+             and head.num_embeddings_per_partition == rows
+             and idx.org_vocab_start_index == start and idx.org_vocab_end_index == start + rows
+             and idx.num_org_vocab_padding == 0, "unexpected MXFP6 output shard")
+    tile = state.w_tile
+    _require(tile is not None and tile.shape == (rows // 16, WIDTH // kc, mx6.tile_bytes_mx6(kc))
+             and tile.is_cuda and tile.device == layer.weight.device == head.weight.device
+             and tile.dtype == torch.uint8 and tile.is_contiguous()
+             and tile.data_ptr() != layer.weight.data_ptr(), "unexpected MXFP6 output tile")
+    if state.freed_fp8:
+        scale = getattr(head, "weight_scale", None)
+        _require(scale is not None and scale.shape == head.weight.shape == (0,)
+                 and head.weight.dtype == torch.float8_e4m3fn and scale.dtype == torch.uint8
+                 and scale.device == tile.device, "unexpected released FP8 output parameters")
+    else:
+        _require(head.weight.shape == (rows, WIDTH), "unexpected retained FP8 output head")
+
+
 def _verify(runner, bf16):
     target = getattr(runner.model, "language_model", runner.model)
     layer = target.model.embed_tokens
@@ -134,8 +172,8 @@ def _verify(runner, bf16):
              and idx.org_vocab_start_index == lo and idx.org_vocab_end_index == hi
              and idx.num_org_vocab_padding == 0 and layer.weight.shape == (hi - lo, WIDTH)
              and layer.weight.dtype == bf16 and layer.weight.is_contiguous()
-             and target.lm_head.weight is not layer.weight
-             and target.lm_head.weight.shape[0] == VOCAB // 2, "unexpected loaded input table")
+             and target.lm_head.weight is not layer.weight, "unexpected loaded input table")
+    _verify_head(target.lm_head, layer)
     if runner.speculative_config is not None:
         _require(runner.speculator.model.model.embed_tokens is layer,
                  "DSpark does not share the target input table")

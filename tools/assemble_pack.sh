@@ -7,7 +7,11 @@ set -euo pipefail
 CODEBOOK="${CODEBOOK:-mul1}"
 REV="${REV:-2.0bpw-${CODEBOOK}}"
 DST="${DST:-$HOME/.cache/huggingface/hub/models--sfxnz--DeepSeek-V4.1-Flash-EXL3/snapshots/$REV}"
-WORKER="${WORKER:-10.100.8.2}"
+WORKER="${WORKER:-${WORKER_HOST:-}}"
+if [[ -z "$WORKER" || "$WORKER" == -* || "$WORKER" =~ [[:space:][:cntrl:]] ]]; then
+  echo "Set WORKER or WORKER_HOST to one worker SSH destination." >&2
+  exit 1
+fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 log() { printf '==> %s\n' "$*"; }
 

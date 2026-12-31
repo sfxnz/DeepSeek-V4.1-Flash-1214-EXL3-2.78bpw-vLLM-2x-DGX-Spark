@@ -6,7 +6,7 @@ binaries and no MPI, and this uses the same libnccl the serve loads. Sizes
 double from --min to --max bytes. busbw = algbw * 2(n-1)/n, as in nccl-tests.
 
   run:     python3 -S nccl_allreduce_sweep.py run --rank R --world 2 \
-             --master 10.100.8.1:29531 --json /out/arm.json
+             --master 192.0.2.1:29531 --json /out/arm.json
   compare: python3 nccl_allreduce_sweep.py compare base.json cand.json
 
 tools/nccl_dualrail.sh drives both ranks per arm.

@@ -13,10 +13,9 @@ Two lossless mechanisms shave 8.4-10.4 ms directly off Short Cold TTFT:
      drains copy_event off the main worker thread in <2 us enqueue overhead -> zero
      rank0/rank1 RoCE skew!) and no active KV/EC connector modifies model_runner_output
      post-propose, push AsyncOutput to WorkerProc.handle_output() IMMEDIATELY before
-     entering speculator.propose(). Return an internal sentinel so _execute_worker_rpc
-     never double-enqueues. Because WorkerProc.worker_busy_loop is single-threaded,
-     Step 2's execute_model RPC still waits cleanly until propose() and
-     set_draft_tokens() finish -> zero race conditions, zero lost draft tokens!
+     entering speculator.propose(). The worker records one dispatch attempt per RPC.
+     The single-threaded worker loop waits for propose() and set_draft_tokens()
+     to finish before running the next execute_model RPC.
   2. Terminal-step draft skip (max_tokens == 1 or every request reaches max_seq_len):
      When EVERY request in input_batch reaches its max_seq_len on this step (pure CPU
      check via req_states.max_seq_len[idx] <= num_computed + num_sched; zero GPU sync),
@@ -25,8 +24,9 @@ Two lossless mechanisms shave 8.4-10.4 ms directly off Short Cold TTFT:
 Safety:
   - Strictly gated on type(runner.kv_connector) is KVConnector (no-op) and
     ec_connector_output is None so model_runner_output is finalized before flush.
-  - Self-disarms cleanly on any anchor drift or runtime error.
-  - Zero quality impact (0.000 KLD, exact same sampled tokens & draft tokens).
+  - A failure before dispatch goes to the usual RPC error queue. A failure during
+    or after dispatch must escape to the worker monitor. A second response would
+    be consumed by the next RPC.
 
 Attribution (AGENTS.md Sec 8):
   - Hooks vLLM GPUModelRunner / WorkerProc / AsyncOutput (vllm-project/vllm, Apache-2.0).
@@ -46,7 +46,6 @@ LOG_DISARMED = "dsv41: ttft early token0 DISABLED ->"
 ENV = "DSV41_TTFT_EARLY_TOKEN0"
 
 _TLS = threading.local()
-_EARLY_DISPATCHED = object()
 
 _STATE: dict[str, Any] = {
     "armed": False,
@@ -164,25 +163,36 @@ def install() -> str:
         if not is_sample_on_out_rank:
             return orig_rpc(self, rpc_request)
 
-        prev_proc = getattr(_TLS, "worker_proc", None)
-        _TLS.worker_proc = self
+        dispatch_started = False
+
+        def dispatch(output):
+            nonlocal dispatch_started
+            if dispatch_started:
+                raise RuntimeError("duplicate sample_tokens RPC response")
+            # handle_output can raise after committing the item to the queue.
+            # Mark the attempt before handing ownership to the worker.
+            dispatch_started = True
+            self.handle_output(output)
+
+        prev_dispatch = getattr(_TLS, "dispatch", None)
+        _TLS.dispatch = dispatch
         try:
-            # Mirror WorkerProc._execute_worker_rpc cleanly, suppressing duplicate handle_output
-            # when sample_tokens already flushed AsyncOutput early ahead of speculator.propose().
             func = getattr(self.worker, method)
             output = func(*_args, **_kwargs)
-            if output is not _EARLY_DISPATCHED:
-                self.handle_output(output)
+            if not dispatch_started:
+                dispatch(output)
         except Exception as e:
+            if dispatch_started:
+                raise
             import traceback
             from vllm.v1.executor.multiproc_executor import logger as mp_logger
 
             if hasattr(e, "add_note"):
                 e.add_note(traceback.format_exc())
             mp_logger.exception("WorkerProc hit an exception.")
-            self.handle_output(e)
+            dispatch(e)
         finally:
-            _TLS.worker_proc = prev_proc
+            _TLS.dispatch = prev_dispatch
 
     def _async_output_init(self, *args, **kwargs):
         orig_async_init(self, *args, **kwargs)
@@ -197,11 +207,11 @@ def install() -> str:
         state = self.execute_model_state
         input_batch = state.input_batch
         ec_out = getattr(state, "ec_connector_output", None)
-        worker_proc = getattr(_TLS, "worker_proc", None)
+        dispatch = getattr(_TLS, "dispatch", None)
 
         # Safe to flush early only when kv_connector is exact base no-op KVConnector and ec_out is None.
         can_flush_early = (
-            worker_proc is not None
+            dispatch is not None
             and type(self.kv_connector) is KVConnector
             and ec_out is None
         )
@@ -246,7 +256,7 @@ def install() -> str:
         def _wrapped_propose(*p_args, **p_kwargs):
             ao = slot["async_output"]
             if can_flush_early and ao is not None and not slot["flushed"]:
-                worker_proc.handle_output(ao)
+                dispatch(ao)
                 slot["flushed"] = True
                 _STATE["early_flushes"] += 1
                 if not _STATE["logged_early"]:
@@ -279,20 +289,16 @@ def install() -> str:
             return orig_propose(*p_args, **p_kwargs)
 
         prev_slot = getattr(_TLS, "capture_slot", None)
-        _TLS.capture_slot = slot
         spec.propose = _wrapped_propose
+        _TLS.capture_slot = slot
         try:
-            ret = orig_sample_tokens(self, grammar_output)
+            return orig_sample_tokens(self, grammar_output)
         finally:
+            _TLS.capture_slot = prev_slot
             if had_inst_propose:
                 spec.propose = orig_propose
             else:
                 getattr(spec, "__dict__", {}).pop("propose", None)
-            _TLS.capture_slot = prev_slot
-
-        if slot["flushed"]:
-            return _EARLY_DISPATCHED
-        return ret
 
     _execute_worker_rpc._dsv41_early_token0 = True
     _async_output_init._dsv41_early_token0 = True

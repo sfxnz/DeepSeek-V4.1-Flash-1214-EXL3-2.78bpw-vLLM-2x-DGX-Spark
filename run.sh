@@ -16,9 +16,10 @@ GATEWAY_WHEEL_URL="${GATEWAY_WHEEL_URL:-https://files.pythonhosted.org/packages/
 GATEWAY_WHEEL_SHA256="${GATEWAY_WHEEL_SHA256:-7c31fa6ed6ff8319670fa6efdf682e724f4e78f76218f6d08dfc4c0d6f47a071}"
 DSV41_GATEWAY_STRICT="${DSV41_GATEWAY_STRICT:-0}"
 DSV41_GATEWAY_BLOCK_PRIVATE_URLS="${DSV41_GATEWAY_BLOCK_PRIVATE_URLS:-0}"
+DSV41_GATEWAY_TOKEN_WORKERS="${DSV41_GATEWAY_TOKEN_WORKERS:-1}"
 MASTER_PORT="${MASTER_PORT:-29524}"
-HEAD_IP="${HEAD_IP:-10.100.8.1}"
-WORKER_HOST="${WORKER_HOST:-spark2}"
+HEAD_IP="${HEAD_IP:-}"
+WORKER_HOST="${WORKER_HOST:-}"
 IFACE="${IFACE:-enp1s0f1np1}"
 HCA="${HCA:-rocep1s0f1,roceP2p1s0f1}"
 TP="${TP:-2}"
@@ -126,7 +127,7 @@ DSV41_APISERVER_PREWARM="${DSV41_APISERVER_PREWARM:-1}"
 DSV41_POST_LOAD_TRIM="${DSV41_POST_LOAD_TRIM:-1}"
 VLLM_SPARSE_INDEXER_MAX_LOGITS_MB="${VLLM_SPARSE_INDEXER_MAX_LOGITS_MB:-256}"
 VLLM_MAX_STOP_STRINGS="${VLLM_MAX_STOP_STRINGS:-16}"
-DSV41_ENGRAM_CG_OVERLAP="${DSV41_ENGRAM_CG_OVERLAP:-1}"
+DSV41_ENGRAM_CG_OVERLAP="${DSV41_ENGRAM_CG_OVERLAP:-0}"
 ASYNC_SCHEDULING="${ASYNC_SCHEDULING:-1}"
 # END generated
 SKIP_MM_PROFILING="${SKIP_MM_PROFILING:-1}"
@@ -274,11 +275,13 @@ FORWARD_ENVS=(
   DSV41_MOE_PREFILL_BF16_OUT=
   DSV41_MOE_PREFILL_FP8=
   DSV41_MOE_PREFILL_RV17=1
-  DSV41_MOE_PREFILL_GU128=2
+  DSV41_MOE_PREFILL_GU128=0
   DSV41_MOE_PREFILL_GU128_SLAB=
   DSV41_DENSE_MXFP6=1
   DSV41_DENSE_MXFP6_SHAPES=
   DSV41_DENSE_MXFP6_FREE_FP8=1
+  DSV41_TRANSIENT_LM_UNPACK=0
+  DSV41_COMPACT_UMA=0
   DSV41_DENSE_MXFP4_SHAPES=
   DSV41_DRAFT_MXFP4=1
   DSV41_PREFILL_RS2=1
@@ -287,7 +290,7 @@ FORWARD_ENVS=(
   DSV41_PREFILL_FAST_PAD=1
   DSV41_PREFILL_CUDNN_SUBTILE=1
   DSV41_INDEXER_GROUPED_SPLITS=0
-  DSV41_UMA_SOFT_GIB=3
+  DSV41_UMA_SOFT_GIB=4
   DSV41_RMIX_REQUIRED=0
   DSV41_MOE_RMIX_FIXED=0
   DSV41_MOE_RMIX_FP16_DN=0
@@ -304,6 +307,8 @@ FORWARD_ENVS=(
   DSV41_DECODER_REPLAY_ROWS=
   DSV41_PREFIX_END_FALLBACK=
   DSV41_PREFIX_REPLY_RETAIN=
+  DSV41_PREFIX_RECYCLE_DUPLICATES=0
+  DSV41_PREFIX_EDIT_REPLAY=0
   DSV41_SCHED_PREFILL_CAP=
   DSV41_SCHED_DECODE_STEPS=
   DSV41_SCHED_FAIR_PREFILL=
@@ -326,6 +331,7 @@ FORWARD_ENVS=(
   DSV41_DSPARK_REFINE_PASS=0
   DSV41_DSPARK_CONF_GATE=0
   DSV41_DSPARK_ADAPTIVE=
+  DSV41_ORDERED_INDEX=0
   DSV41_DSPARK_TAU=
   DSV41_DSPARK_TAU_MATRIX=
   DSV41_DSPARK_VERIFY_MAX=
@@ -411,11 +417,13 @@ FORWARD_ENVS=(
   DSV41_HEAD_INPROC=1
   DSV41_API_INPROC=1
   DSV41_DSPARK_DEFER_VOCAB=0
+  DSV41_DSPARK_AUX_ONLY=0
   DSV41_ASYM_EMBED=0
   DSV41_ROPE_RUNTIME=0
   DSV41_PRIORITY_GRAPHS=0
   DSV41_GRAPH_CONCURRENCY=
   DSV41_CED_WAVEFRONT=0
+  DSV41_CED_CHUNK_WAVEFRONT=0
   DSV41_DSPARK_TIER_FAST=0
   DSV41_STARTUP_ZYGOTE=
   DSV41_DIRECT_LOADER=
@@ -480,6 +488,104 @@ for arg in "${serve_extras[@]}"; do
   fi
 done
 
+case "$DSV41_TRANSIENT_LM_UNPACK" in
+  0) ;;
+  1)
+    if [[ "$TP" != 2 || "$DSV41_DENSE_MXFP6" != 1 || "$DSV41_DENSE_MXFP6_FREE_FP8" != 1 ]]; then
+      echo "DSV41_TRANSIENT_LM_UNPACK=1 requires TP2 with a packed MXFP6 head and released FP8 tensors." >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "DSV41_TRANSIENT_LM_UNPACK must be 0 or 1." >&2
+    exit 1
+    ;;
+esac
+case "$DSV41_CED_CHUNK_WAVEFRONT" in
+  0) ;;
+  1)
+    if [[ "$DSV41_DECODER_REPLAY_ROWS" == 0 ]]; then
+      echo "DSV41_CED_CHUNK_WAVEFRONT requires decoder replay." >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "DSV41_CED_CHUNK_WAVEFRONT must be 0 or 1." >&2
+    exit 1
+    ;;
+esac
+
+case "$DSV41_DSPARK_AUX_ONLY" in
+  0) ;;
+  1)
+    if [[ "$SPEC" != dspark || "$TP" != 2 || "$NNODES" != 2 || "$DSV41_PATCH_STRICT" != 1 ]]; then
+      echo "DSV41_DSPARK_AUX_ONLY=1 requires SPEC=dspark TP=2 NNODES=2 DSV41_PATCH_STRICT=1." >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "DSV41_DSPARK_AUX_ONLY must be 0 or 1." >&2
+    exit 1
+    ;;
+esac
+
+case "$DSV41_MOE_PREFILL_GU128" in
+  0|1|2) ;;
+  *)
+    echo "DSV41_MOE_PREFILL_GU128 must be 0, 1 or 2." >&2
+    exit 1
+    ;;
+esac
+
+# Each item in launch_config occupies exactly one line.
+for setting in CONTAINER_NAME GATEWAY_CONTAINER_NAME SERVED_NAME WORKER_HOST; do
+  if [[ "${!setting}" =~ [[:cntrl:]] ]]; then
+    echo "Set $setting without control characters for graceful shutdown." >&2
+    exit 2
+  fi
+done
+
+# Keep custom modes available outside the fixed compact preset.
+if [[ "${ROLE:-}" != worker ]]; then
+  if [[ "$DSV41_ENGRAM_CG_OVERLAP" == 1 ]]; then
+    echo "Experimental DSV41_ENGRAM_CG_OVERLAP=1 uses a mapped CUDA graph wait without a device timeout." >&2
+  fi
+  if [[ "$DSV41_MOE_PREFILL_GU128" != 0 || "$DSV41_MOE_RMIX_FP16_DN" == 1 ]]; then
+    echo "Experimental mixed-K precision. Compare outputs with GU128=0 and FP16_DN=0 before deployment." >&2
+  fi
+fi
+
+case "$DSV41_PREFIX_EDIT_REPLAY" in
+  0) ;;
+  1)
+    if [[ "$SPEC" != dspark || "$TP" != 2 || "$NNODES" != 2 || "$DSV41_PATCH_STRICT" != 1 ||
+          "$DSV41_PREFIX_END_FALLBACK" != 1 || "$DSV41_PREFILL_DSPARK_SLICE" != 1 ||
+          "$DSV41_KV_PACKED_GROUPS" != 1 || "$BLOCK_SIZE" != 64 ||
+          ! "$DSV41_DECODER_REPLAY_ROWS" =~ ^[1-9][0-9]*$ ]] ||
+        ((10#$DSV41_DECODER_REPLAY_ROWS <= 2670)); then
+      echo "Prefix edit replay requires strict TP2 DSpark, packed 64-row blocks, prefix fallback, draft slicing and DSV41_DECODER_REPLAY_ROWS > 2670." >&2
+      exit 1
+    fi
+    if [[ ! "$PREFIX_CACHE_RETENTION_INTERVAL" =~ ^[0-9]+$ ]] ||
+        ((10#$PREFIX_CACHE_RETENTION_INTERVAL % 128 != 0 || 10#$PREFIX_CACHE_RETENTION_INTERVAL == 128)); then
+      echo "Prefix edit replay needs sparse retention. Set PREFIX_CACHE_RETENTION_INTERVAL to 0 or a multiple of 128 above 128." >&2
+      exit 1
+    fi
+    if [[ "$WARMUP" != 1 || "$AUDIT" != strict ]]; then
+      echo "Prefix edit replay requires WARMUP=1 and AUDIT=strict to verify matching target and draft state on both ranks." >&2
+      exit 1
+    fi
+    ;;
+  *) echo "DSV41_PREFIX_EDIT_REPLAY must be 0 or 1." >&2; exit 1 ;;
+esac
+case "$DSV41_PREFIX_RECYCLE_DUPLICATES" in
+  0|1) ;;
+  *)
+    echo "DSV41_PREFIX_RECYCLE_DUPLICATES must be 0 or 1." >&2
+    exit 1
+    ;;
+esac
+
 case "$DSV41_MOE_RMIX_FIXED,$DSV41_MOE_RMIX_FP16_DN" in
   0,0) ;;
   0,1|1,0|1,1)
@@ -520,13 +626,32 @@ esac
 
 # Gateway container env (API_GATEWAY=1, head only), never the vLLM ranks'. Every env a gateway/*.py file
 # reads must be listed (tests check it). The upstream and the window follow VLLM_PORT and MAX_MODEL_LEN;
-# the other two take their defaults from the generated block.
+# the other options take their defaults from the generated block.
 GATEWAY_ENVS=(
   DSV41_GATEWAY_UPSTREAM
   DSV41_GATEWAY_MAX_MODEL_LEN
   DSV41_GATEWAY_STRICT
   DSV41_GATEWAY_BLOCK_PRIVATE_URLS
+  DSV41_GATEWAY_TOKEN_WORKERS
 )
+if [[ "$API_GATEWAY" == 1 && ! "$DSV41_GATEWAY_TOKEN_WORKERS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "DSV41_GATEWAY_TOKEN_WORKERS must be a positive integer." >&2
+  exit 1
+fi
+# A dynamic port cannot be rediscovered from Docker argv by stop.sh.
+# Canonicalize decimal spellings before comparing the two listeners.
+fixed_port() {
+  local value="$1"
+  value="${value#"${value%%[!0]*}"}"
+  if [[ ! "$value" =~ ^[1-9][0-9]{0,4}$ ]] || (( value > 65535 )); then return 1; fi
+  printf '%s' "$value"
+}
+if [[ "${ROLE:-}" != worker ]]; then
+  PORT="$(fixed_port "$PORT")" || { echo "PORT must be a fixed TCP port." >&2; exit 2; }
+  if [[ "$API_GATEWAY" == 1 ]]; then
+    VLLM_PORT="$(fixed_port "$VLLM_PORT")" || { echo "VLLM_PORT must be a fixed TCP port." >&2; exit 2; }
+  fi
+fi
 DSV41_GATEWAY_UPSTREAM="http://127.0.0.1:$VLLM_PORT"
 DSV41_GATEWAY_MAX_MODEL_LEN="$MAX_MODEL_LEN"
 
@@ -644,6 +769,29 @@ if [[ -z "${SPEC_CONFIG:-}" ]]; then
       exit 1
       ;;
   esac
+elif [[ "${ROLE:-}" != worker && -z "$NUM_SPECULATIVE_TOKENS_PER_BATCH" &&
+        "$DSV41_DSPARK_BLOCK2" =~ ^[[:space:]]*1[[:space:]]*$ ]]; then
+  # Only custom configs reach this check. Generated drafts are one-hot.
+  # The worker also checks the final vLLM buffers after CLI overrides.
+  python3 -IBS - "$SPEC_CONFIG" "$DSV41_DSPARK_BLOCK2_DEPTH_BY_BATCH" <<'PY_BLOCK2'
+import json
+import sys
+
+try:
+    raw = json.loads(sys.argv[1]) if sys.argv[1] not in ("", "None") else None
+except (ValueError, RecursionError):
+    raise SystemExit("SPEC_CONFIG must be valid JSON.") from None
+# vLLM 179dd0fa9 normalizes option names in EngineArgs.create_speculative_config.
+spec = {key.replace("-", "_"): value for key, value in raw.items()} if isinstance(raw, dict) else {}
+if spec.get("draft_sample_method") == "probabilistic" or spec.get("rejection_sample_method") == "synthetic":
+    try:
+        active = any(int(item.rsplit(":", 1)[-1]) > 0 for item in sys.argv[2].split(",") if item.strip())
+    except ValueError:
+        raise SystemExit("Invalid DSV41_DSPARK_BLOCK2_DEPTH_BY_BATCH.") from None
+    if active:
+        raise SystemExit("Probabilistic drafts and synthetic acceptance use base-width buffers. "
+                         "Set DSV41_DSPARK_BLOCK2=0 for either mode.")
+PY_BLOCK2
 fi
 
 if [[ "$DSV41_DSPARK_RESIDENT" != 0 ]]; then
@@ -689,11 +837,6 @@ if [[ "$MAX_MODEL_LEN" -gt 1048576 && "$FORCE_UNSAFE_CTX" != 1 ]]; then
   echo "fp8 KV pin cannot hold --max-model-len $MAX_MODEL_LEN. Native window is 1048576. FORCE_UNSAFE_CTX=1 overrides." >&2
   exit 1
 fi
-# Physical UMA KV guard: total usable RAM minus ~100 GiB (97.7 GiB weights + OS/runtime floor).
-# Avoids arbitrary low caps while rejecting configurations that physically cannot fit in UMA.
-mem_total_kb="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 134217728)"
-max_phys_kv_bytes=$(( mem_total_kb * 1024 - 107374182400 ))
-if (( max_phys_kv_bytes < 8589934592 )); then max_phys_kv_bytes=8589934592; fi
 # Compare decimal lengths before values so oversized input cannot wrap in Bash.
 kv_exceeds_bytes() {
   local LC_ALL=C
@@ -707,14 +850,272 @@ if [[ ! "$DSV41_KV_PREALLOC_BYTES" =~ ^(0|[1-9][0-9]*)$ ]] || kv_exceeds_bytes "
   echo "DSV41_KV_PREALLOC_BYTES must be 0 or a byte count within KV_CACHE_MEMORY." >&2
   exit 2
 fi
-if [[ "$FORCE_UNSAFE_CTX" != 1 ]] && kv_exceeds_bytes "$KV_CACHE_MEMORY" "$max_phys_kv_bytes"; then
-  echo "KV_CACHE_MEMORY=$KV_CACHE_MEMORY exceeds physical UMA headroom (${max_phys_kv_bytes} B after ~100 GiB weights and OS floor). FORCE_UNSAFE_CTX=1 overrides." >&2
+# The e23 backing is a single int8 tensor in a 64-bit address space.
+# A nominal budget can exceed the actual backing with a block override.
+if [[ "$FORCE_UNSAFE_CTX" != 1 ]] && {
+  kv_exceeds_bytes "$DSV41_KV_PREALLOC_BYTES" 9223372036854775807 ||
+    { [[ -z "$EXTRA_ARGS" ]] && kv_exceeds_bytes "$KV_CACHE_MEMORY" 18446744073709551615; }
+}; then
+  echo "KV_CACHE_MEMORY configuration exceeds the 64-bit allocation range." >&2
   exit 1
 fi
 if [[ "$SPEC" == dspark && ! "$NUM_SPECULATIVE_TOKENS" =~ ^[1-9][0-9]*$ && "$FORCE_UNSAFE_CTX" != 1 ]]; then
   echo "NUM_SPECULATIVE_TOKENS=$NUM_SPECULATIVE_TOKENS must be a positive integer. FORCE_UNSAFE_CTX=1 overrides." >&2
   exit 1
 fi
+# Hash exactly the regular files transferred by tar. NUL delimiters keep
+# whitespace and unusual names unambiguous on both hosts.
+patch_files() {
+  find . -mindepth 1 \( -name '.*' -o -name __pycache__ -o -name '*.pyc' \) \
+    -prune -o -type f -print0 | LC_ALL=C sort -z
+}
+
+patch_digest() (
+  set -eo pipefail
+  cd "$1" || exit 1
+  if [[ -n "$(find . -type l -print -quit)" ]]; then
+    echo "Worker patch trees must not contain symlinks." >&2
+    exit 1
+  fi
+  patch_files | xargs -0 -r sha256sum -z | sha256sum | cut -d' ' -f1
+)
+
+# Price an isolated copy only if it contains the exact transfer payload.
+# Exclude local compiler caches on the reference side. Reject ignored files
+# in the staged tree, where the head and the worker could otherwise differ.
+reference_copy_digest() {
+  local root extra current baseline
+  for root in "$SCRIPT_DIR/docker/patch" "$PATCH_DIR"; do
+    [[ -d "$root" && ! -L "$root" && -f "$root/sitecustomize.py" && -f "$root/launch_drain.py" ]] || return 1
+    extra="$(cd -- "$root" && find . -mindepth 1 \( -name '.*' -o \( ! -type f ! -type d \) \) -print -quit)" || return 1
+    [[ -z "$extra" ]] || return 1
+  done
+  extra="$(cd -- "$PATCH_DIR" && find . -mindepth 1 \( -name __pycache__ -o -name '*.pyc' \) -print -quit)" || return 1
+  [[ -z "$extra" ]] || return 1
+  baseline="$(patch_digest "$SCRIPT_DIR/docker/patch")" || return 1
+  current="$(patch_digest "$PATCH_DIR")" || return 1
+  [[ "$baseline" =~ ^[a-f0-9]{64}$ && "$baseline" == "$current" ]] || return 1
+  printf '%s\n' "$current"
+}
+
+check_reference_copy() {
+  local observed
+  [[ -n "$reference_copy_sha" ]] || return 0
+  if [[ "$1" != "$reference_copy_sha" ]] || ! observed="$(reference_copy_digest)" ||
+      [[ "$observed" != "$reference_copy_sha" ]]; then
+    echo "Patch copy changed after admission. Retry with a stable checkout." >&2
+    return 1
+  fi
+}
+
+reference_copy_sha=""
+if [[ "${ROLE:-}" != worker && "$PATCH_DIR" != "$SCRIPT_DIR/docker/patch" ]]; then
+  reference_copy_sha="$(reference_copy_digest)" || reference_copy_sha=""
+fi
+
+# The alternative allocator and WO_A stream are one explicit profile.
+# Keep the original allocator and fallback behavior for every other launch.
+compact_image=sha256:484fd1cf7bd7c22b3acfe6f661e17cd03c2bc8996c95aebb870323bfa167c2ae
+case "$DSV41_COMPACT_UMA" in
+  0) ;;
+  1)
+    if [[ "$IMAGE" != dsv41-flash-exl3-sm121:e23-1214 || -n "$DSV41_IMAGE_ID" ||
+          "$MODEL" != sfxnz/DeepSeek-V4.1-Flash-1214-EXL3 || "$QUANTIZATION" != exl3 ||
+          "$TP" != 2 || "$NNODES" != 2 || "$SPEC" != dspark ||
+          "$DSV41_DENSE_MXFP6" != 1 || "$DSV41_DENSE_MXFP6_FREE_FP8" != 1 ||
+          -n "$DSV41_DENSE_MXFP6_SHAPES" || -n "$DSV41_DENSE_MXFP4_SHAPES" ||
+          "$DSV41_DRAFT_MXFP4" != 1 || "$LOAD_FORMAT" != auto || -n "$EXTRA_ARGS" ]]; then
+      echo "DSV41_COMPACT_UMA=1 needs the e23 TP2 DSpark pack with default dense MXFP6 and released FP8." >&2
+      exit 1
+    fi
+    if [[ "$DSV41_TRANSIENT_LM_UNPACK" != 1 || "$DSV41_DSPARK_AUX_ONLY" != 1 ||
+          "$DSV41_ENGRAM_CG_OVERLAP" != 0 || "$ASYNC_SCHEDULING" != 1 || "$ENFORCE_EAGER" != 0 ||
+          "$DSV41_PATCH_STRICT" != 1 || "$AUDIT" != strict || "$WARMUP" != 1 ||
+          "$FORCE_UNSAFE_CTX" != 0 || "$FORCE_UNSAFE_ENGRAM" != 0 || "$FORCE_UNSAFE_QUANT" != 0 ]]; then
+      echo "DSV41_COMPACT_UMA=1 needs DSV41_TRANSIENT_LM_UNPACK=1 DSV41_DSPARK_AUX_ONLY=1 DSV41_ENGRAM_CG_OVERLAP=0 with async graphs, strict warmup, audit and safety checks." >&2
+      exit 1
+    fi
+    if [[ "${ROLE:-}" == worker ]]; then
+      if [[ "$ORCHESTRATE" != 0 || "${DSV41_LAUNCH_REFERENCE:-0}" != 1 ||
+            -z "${DSV41_LAUNCH_ID:-}" || ! "${DSV41_PATCH_SHA:-}" =~ ^[a-f0-9]{64}$ ]]; then
+        echo "DSV41_COMPACT_UMA=1 needs the worker staged by the head." >&2
+        exit 1
+      fi
+    elif [[ "$ORCHESTRATE" != auto ||
+            ( "$PATCH_DIR" != "$SCRIPT_DIR/docker/patch" && -z "$reference_copy_sha" ) ]]; then
+      echo "DSV41_COMPACT_UMA=1 needs a paired launch with the reference patches." >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "DSV41_COMPACT_UMA must be 0 or 1." >&2
+    exit 1
+    ;;
+esac
+
+# Fail early only for the layout modeled from the pinned vLLM planner.
+# Each worker still checks its actual cache allocation during startup.
+known_1214_layout() {
+  local snap digest
+  if ! snap="$(resolve_snapshot)"; then
+    [[ "${VALIDATE_ONLY:-0}" == 1 && "$SNAPSHOT_SHA" == 72eafca558ce82ae241ee81e9937a64e843ce26c ]]
+    return
+  fi
+  [[ -f "$snap/config.json" ]] || return 1
+  digest="$(sha256sum <"$snap/config.json")" || return 1
+  [[ "${digest%% *}" == 1c078b3760f93676daf05b4b42335c1720bd4c15837bbe70dc9e8d3d5bbc9599 ]]
+}
+if [[ "${ROLE:-}" != worker && ( "$PATCH_DIR" == "$SCRIPT_DIR/docker/patch" || -n "$reference_copy_sha" ) &&
+      "$IMAGE" == dsv41-flash-exl3-sm121:e23-1214 &&
+      "$MODEL" == sfxnz/DeepSeek-V4.1-Flash-1214-EXL3 && "$TP" == 2 && "$NNODES" == 2 &&
+      "$BLOCK_SIZE" == 64 && ( "$KV_CACHE_DTYPE" == fp8 || "$KV_CACHE_DTYPE" == fp8_e4m3 ) &&
+      "$QUANTIZATION" == exl3 && "$DSV41_KV_PACKED_GROUPS" == 1 && "$DSV41_PATCH_STRICT" == 1 &&
+      "$SPEC" == dspark && "$DSV41_NVME_KV_OFFLOAD" == 0 && "$DSV41_SAM_DRAFT_EXT" == 0 && -z "$EXTRA_ARGS" && "$FORCE_UNSAFE_CTX" != 1 ]] &&
+    known_1214_layout; then
+  planner_image="$IMAGE"
+  # Offline validation models the reference image without contacting Docker.
+  [[ "${VALIDATE_ONLY:-0}" != 1 || "${VALIDATE_INSTALLED_IMAGE:-0}" == 1 ]] || planner_image=""
+  rc=0
+  python3 -B "$SCRIPT_DIR/tools/kv_preflight.py" --guard "$planner_image" "$KV_CACHE_MEMORY" "$MAX_MODEL_LEN" \
+    "$MAX_NUM_BATCHED_TOKENS" "${ASYNC_SCHEDULING:-1}" "$SPEC_CONFIG" || rc=$?
+  case "$rc" in
+    0) ;;
+    78) exit 1 ;;
+    *) if ((rc >= 128)); then exit "$rc"; fi
+       echo "KV preflight unavailable. Deferring to vLLM." >&2 ;;
+  esac
+fi
+# The remote preflight receives this script before it receives the patch tree.
+# Use the same host-only check during preflight and just before each docker run.
+# Reserve the current rank's backing once. Unverified layouts get no weight
+# estimate. The worker still checks IPC, overrides and the real allocation.
+check_uma_headroom() {
+  local phase="$1" rank=0 modeled=0 reference=0 stamp
+  if [[ "$FORCE_UNSAFE_CTX" == 1 ]]; then
+    echo "WARNING: FORCE_UNSAFE_CTX=1 skips the UMA preflight." >&2
+    return 0
+  fi
+  if [[ "${ROLE:-}" == worker ]]; then rank=1; fi
+  if [[ "$PATCH_DIR" == "$SCRIPT_DIR/docker/patch" ||
+        ( "$rank" == 0 && -n "${reference_copy_sha:-}" ) ||
+        ( "$rank" == 1 && "${DSV41_LAUNCH_REFERENCE:-0}" == 1 && -n "${DSV41_PATCH_SHA:-}" ) ]]; then
+    reference=1
+  fi
+  if [[ "$reference" == 1 && -z "$EXTRA_ARGS" && "$TP" == 2 && "$NNODES" == 2 &&
+        "$IMAGE" == dsv41-flash-exl3-sm121:e23-1214 &&
+        "$MODEL" == sfxnz/DeepSeek-V4.1-Flash-1214-EXL3 && "$LOAD_FORMAT" == auto &&
+        "$SPEC" == dspark && "$QUANTIZATION" == exl3 && "$DSV41_PATCH_STRICT" == 1 &&
+        "$DSV41_ENGRAM_DISK" == 1 && "$DSV41_ENGRAM_WKV_TP" == 1 &&
+        "$DSV41_DENSE_MXFP6" == 1 && "$DSV41_DRAFT_MXFP4" == 1 &&
+        -z "$DSV41_DENSE_MXFP6_SHAPES" && -z "$DSV41_DENSE_MXFP4_SHAPES" &&
+        "$DSV41_KV_PACKED_GROUPS" == 1 && "$DSV41_NVME_KV_OFFLOAD" == 0 &&
+        "$DSV41_SAM_DRAFT_EXT" == 0 && "$BLOCK_SIZE" == 64 &&
+        ( "$KV_CACHE_DTYPE" == fp8 || "$KV_CACHE_DTYPE" == fp8_e4m3 ) ]] && known_1214_layout; then
+    if ! stamp="$(timeout 10 docker image inspect --format '{{.Id}} {{index .Config.Labels "dsv41.recipe.kv_planner"}}' "$IMAGE" 2>/dev/null)"; then
+      if [[ "$phase" != static ]]; then
+        echo "Unable to verify the local image for UMA preflight." >&2
+        return 1
+      fi
+      stamp=""
+    fi
+    if [[ "${stamp%% *}" == sha256:484fd1cf7bd7c22b3acfe6f661e17cd03c2bc8996c95aebb870323bfa167c2ae ||
+          "${stamp#* }" == 179dd0fa9-packed-v1 ]]; then
+      modeled=1
+    fi
+  fi
+  # An exact build is required for the allocator option. The planner
+  # label alone does not establish the PyTorch version or option support.
+  if [[ "${DSV41_COMPACT_UMA:-0}" == 1 ]] &&
+     [[ "$modeled" != 1 || "${stamp%% *}" != "$compact_image" || "$ENFORCE_EAGER" != 0 ]]; then
+    echo "DSV41_COMPACT_UMA=1 needs the verified e23 image, reference patches, graph plan and weight layout." >&2
+    return 1
+  fi
+  python3 -IBS - "$phase" "$rank" "$modeled" "$KV_CACHE_MEMORY" "$DSV41_KV_PREALLOC_BYTES" \
+    "$DSV41_UMA_SOFT_GIB" "$DSV41_ASYM_EMBED" "$DSV41_DSPARK_RESIDENT" "$SPEC_CONFIG" "${DSV41_COMPACT_UMA:-0}" <<'PY_UMA'
+import json
+from pathlib import Path
+import re
+import sys
+
+
+def resident(rank, asym, mask):
+    # Original accounting for the pinned e23 vLLM 179dd0fa9 and vllm-exl3
+    # d3cfd39 interfaces. See NOTICE, dspark_resident.py and dense_gemv_mxfp6.py.
+    # TP2 only. The config digest fixes the 40 x 384 mixed-K bit schedule.
+    # 2 * sum(gu) + sum(d) across the pack, plus 3 pairs of FP16 scales.
+    h, local, vocab = 5120, 1152, 129280
+    mixed = 128102 * (h * local // 8) + 40 * 384 * 6 * (h + local)
+    shapes = ((h, 1792), (1280, 16384), (4096, 4096), (4096, h),
+              (h, 2304), (local, h))
+    # Each MXFP6 tile stores 16 x 32 values in 400 bytes. Include the TP
+    # output head once, BF16 gates and two sharded MXFP8 Engram projections.
+    dense = (40 * sum(k*n for k, n in shapes) + h * (vocab//2)) // 512 * 400
+    gates = 40 * 384 * h * 2 + 2 * 6144 * 12800 * 33 // 32
+    rows = (64, vocab - 64)[rank] if asym == "1" else vocab // 2
+    slots = 384 if mask == "0" else sum(bin(int(w, 16)).count("1") for w in mask.split(":"))
+    draft = slots * (h * local * 51 // 32)
+    return mixed + dense + gates + rows * h * 2 + draft
+
+
+def meminfo(text, key):
+    matches = re.findall(rf"^{key}:[ \t]+([0-9]+)[ \t]+kB[ \t]*$", text, re.M)
+    if len(matches) != 1:
+        raise SystemExit(f"UMA preflight needs a unique Linux {key} in kB.")
+    return int(matches[0]) * 1024
+
+
+def check(text, phase, rank, modeled, pin, pre, soft, asym, mask, spec, compact=False):
+    total = meminfo(text, "MemTotal")
+    available = total if phase == "static" else meminfo(text, "MemAvailable")
+    if total <= 0 or not 0 <= available <= total:
+        raise SystemExit("UMA preflight received inconsistent Linux memory counters.")
+    try:
+        keep = int(float(soft) * (1 << 30))
+    except (ValueError, OverflowError):
+        keep = -1
+    if keep < 0:
+        raise SystemExit("Invalid DSV41_UMA_SOFT_GIB.")
+    try:
+        draft = json.loads(spec) if modeled else None
+    except (ValueError, RecursionError):
+        draft = None
+    allowed = {"method", "draft_sample_method", "num_speculative_tokens", "num_speculative_tokens_per_batch_size"}
+    known = (isinstance(draft, dict) and draft.keys() <= allowed and draft.get("method") == "dspark"
+             and draft.get("draft_sample_method") == "greedy"
+             and type(draft.get("num_speculative_tokens")) is int and 1 <= draft["num_speculative_tokens"] <= 6)
+    if compact and not known:
+        raise SystemExit("DSV41_COMPACT_UMA=1 requires the reference DSpark speculator.")
+    weights = resident(rank, asym, mask) if known else 0
+    # With no overrides, e23 uses one shared int8 backing and rounds down
+    # by less than one block. At most 43 repeats of the widest 46,080 B
+    # unit fit this layout. Do not assume a fixed width for short contexts.
+    minimum = max(0, pin - 43 * 46080 + 1) if known else 0
+    if 0 < pre < minimum:
+        raise SystemExit(f"DSV41_KV_PREALLOC_BYTES={pre} cannot cover the shared backing of at least {minimum} bytes.")
+    kv = pre or minimum
+    description = (f"rank={rank} phase={phase} weights_min={weights} kv_min={kv} "
+                   f"MemTotal={total} reserve={keep}")
+    if weights + kv > total:
+        raise SystemExit(f"KV_CACHE_MEMORY configuration exceeds physical UMA headroom. {description}")
+    if phase != "static":
+        description += f" MemAvailable={available}"
+    if available <= weights + kv + keep:
+        raise SystemExit(f"Insufficient UMA above the configured soft reserve. {description}")
+    if phase == "static":
+        return
+    if not known:
+        print("WARNING: Unverified UMA layout. Only the early reservation and soft reserve were checked.",
+              file=sys.stderr)
+    print(f"==> UMA lower bound only. {description} remaining_after_reserve={available - weights - kv - keep} "
+          "Additional memory is required for runtime peaks.")
+
+
+if __name__ == "__main__":
+    phase, rank, modeled, pin, pre, soft, asym, mask, spec, compact = sys.argv[1:]
+    check(Path("/proc/meminfo").read_text(), phase, int(rank), modeled == "1",
+          int(pin), int(pre), soft, asym, mask, spec, compact == "1")
+PY_UMA
+}
 case "$AUDIT" in
   warn | strict | off) ;;
   *)
@@ -745,6 +1146,39 @@ if [[ "$API_GATEWAY" == 1 ]]; then
   VLLM_API_HOST=127.0.0.1
   VLLM_API_PORT="$VLLM_PORT"
 fi
+
+# Catch direct conflicts before either rank starts. The pinned vLLM parser
+# resolves --config and all other aliases in the head's launch_drain hook.
+check_listener_options() {
+  local i opt key value host="$VLLM_API_HOST" port="$VLLM_API_PORT" uds="" tracking=1
+  for i in "${!serve_extras[@]}"; do
+    opt="${serve_extras[i]}"
+    key="${opt%%=*}"
+    key="${key//_/-}"
+    if [[ "$key" == --disable-log* && --disable-log-stats == "$key"* ]]; then
+      echo "EXTRA_ARGS cannot disable scheduler metrics needed for graceful drain." >&2
+      return 2
+    fi
+    if [[ "$opt" == *=* ]]; then value="${opt#*=}"; else value="${serve_extras[i+1]:-}"; fi
+    case "$key" in
+      --host|--hos|--ho) host="$value" ;;
+      --port|--por) port="$value" ;;
+      --uds) uds="$value" ;;
+      --enable-ser*) if [[ --enable-server-load-tracking == "$key"* ]]; then tracking=1; fi ;;
+      --no-enable-ser*) if [[ --no-enable-server-load-tracking == "$key"* ]]; then tracking=0; fi ;;
+      --grpc|--headless)
+        echo "EXTRA_ARGS cannot replace the head's HTTP API." >&2
+        return 2 ;;
+    esac
+  done
+  # Defer any other integer syntax to the actual parser.
+  if [[ "$host" != "$VLLM_API_HOST" || ( "$port" =~ ^[0-9]+$ && "$(fixed_port "$port")" != "$VLLM_API_PORT" ) ||
+        ( -n "$uds" && "$uds" != None ) || "$tracking" != 1 ]]; then
+    echo "EXTRA_ARGS must preserve the HTTP listener and load tracking. Use PORT, VLLM_PORT and API_LOCAL_ONLY." >&2
+    return 2
+  fi
+}
+if [[ "${ROLE:-}" != worker && ${#serve_extras[@]} -gt 0 ]]; then check_listener_options; fi
 
 # Cudagraph capture sizes are targeted to the priority concurrency list DSV41_GRAPH_CONCURRENCY
 # (default 1-4). The graph list is independent of scheduler slots. For C8/C16,
@@ -869,7 +1303,67 @@ if [[ -z "${COMPILATION_CONFIG:-}" ]]; then
   COMPILATION_CONFIG='{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":['"$capture_list"'],"custom_ops":["all"]}'
 fi
 
+# Host-only wall time for a complete set of diagnostic probes. Require a
+# positive integer that fits the shell's signed seconds representation.
+LOG_PROBE_TIMEOUT="${LOG_PROBE_TIMEOUT-10}"
+if [[ ! "$LOG_PROBE_TIMEOUT" =~ ^[1-9][0-9]*$ ]] ||
+   ! printf -v probe_seconds '%d' "$LOG_PROBE_TIMEOUT" 2>/dev/null ||
+   [[ "$probe_seconds" != "$LOG_PROBE_TIMEOUT" ]]; then
+  echo "LOG_PROBE_TIMEOUT must be a positive whole number of seconds." >&2
+  exit 2
+fi
+
+# This experimental order check uses the adaptive mask and needs graph capture.
+case "$DSV41_ORDERED_INDEX" in
+  0) ;;  # Both ranks receive the explicit default. Keep the boot signature unchanged.
+  1)
+    if [[ "$TP" != 2 || "$NNODES" != 2 || "$SPEC" != dspark || "$BLOCK_SIZE" != 64 ||
+          "$DSV41_DSPARK_ADAPTIVE" != 1 || "$DSV41_DSPARK_CONF_GATE" != 0 ||
+          "$DSV41_DSPARK_TAIL_NGRAM" != 0 || "$DSV41_PATCH_STRICT" != 1 ||
+          "$WARMUP" != 1 || "$AUDIT" != strict || "$ENFORCE_EAGER" != 0 ]]; then
+      echo "DSV41_ORDERED_INDEX=1 requires TP2 DSpark adaptive verification, 64-token blocks, graphs, strict patches, WARMUP=1 and AUDIT=strict." >&2
+      exit 1
+    fi
+    if [[ "$ORCHESTRATE" != auto && ! ( "$ORCHESTRATE" == 0 && "${ROLE:-}" == worker &&
+          -n "${DSV41_LAUNCH_ID:-}" && "${DSV41_PATCH_SHA:-}" =~ ^[a-f0-9]{64}$ ) ]]; then
+      echo "DSV41_ORDERED_INDEX=1 requires a paired launch from the head." >&2
+      exit 1
+    fi
+    # The worker preflight runs before patch transfer. Both live ranks check the bytes.
+    ordered_source="$PATCH_DIR/ordered_index49.py"
+    if [[ "${ROLE:-}" == worker && "${PREFLIGHT_ONLY:-0}" == 1 ]]; then ordered_source=; fi
+    python3 -IBS - "$SPEC_CONFIG" "$COMPILATION_CONFIG" "$ordered_source" <<'PY_ORDERED_INDEX'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+try:
+    spec, graphs = map(json.loads, sys.argv[1:3])
+except ValueError:
+    raise SystemExit("DSV41_ORDERED_INDEX=1 needs valid speculative and compilation JSON.") from None
+if (not isinstance(spec, dict) or spec.get("method") != "dspark"
+        or type(spec.get("num_speculative_tokens")) is not int or spec["num_speculative_tokens"] < 2
+        or not isinstance(graphs, dict) or graphs.get("cudagraph_mode") not in ("FULL", "FULL_AND_PIECEWISE")
+        or graphs.get("cudagraph_capture_sizes") == []):
+    raise SystemExit("DSV41_ORDERED_INDEX=1 requires DSpark adaptive verification and full graph capture.")
+if sys.argv[3]:
+    src = Path(sys.argv[3])
+    if (src.is_symlink() or not src.is_file()
+            or hashlib.sha256(src.read_bytes()).hexdigest() != "320fa058949613e02d194f559e6f6eefa040d8f969088961ed94fcdd14d31d67"):
+        raise SystemExit("DSV41_ORDERED_INDEX=1 requires the matching ordered_index49.py.")
+PY_ORDERED_INDEX
+    ;;
+  *) echo "DSV41_ORDERED_INDEX must be 0 or 1." >&2; exit 1 ;;
+esac
+
+if [[ "$DSV41_COMPACT_UMA" == 1 && "$ENFORCE_EAGER" != 0 ]]; then
+  echo "DSV41_COMPACT_UMA=1 cannot use a fully eager plan." >&2
+  exit 1
+fi
 if [[ "${VALIDATE_ONLY:-0}" == "1" ]]; then
+  # Validation may run while another server is still live. Never use its free-memory snapshot.
+  if [[ "${VALIDATE_INSTALLED_IMAGE:-0}" == 1 ]]; then check_uma_headroom static; fi
   printf '==> validate-only spec=%s seqs=%s spec_tokens=%s quant=%s engram_disk=%s eager=%s lm_only=%s image=%s compilation_config=%s spec_config=%s\n' \
     "$SPEC" "$MAX_NUM_SEQS" "$NUM_SPECULATIVE_TOKENS" "$QUANTIZATION" "$DSV41_ENGRAM_DISK" "$ENFORCE_EAGER" "$LANGUAGE_MODEL_ONLY" "$IMAGE" "$COMPILATION_CONFIG" "$SPEC_CONFIG"
   exit 0
@@ -884,10 +1378,12 @@ detect_role() {
     printf '%s\n' "$ROLE"
     return
   fi
-  case "$(host_short)" in
-    spark2*) printf 'worker\n' ;;
-    *) printf 'head\n' ;;
-  esac
+  local worker="${WORKER_HOST##*@}"
+  if [[ -n "$worker" && "${worker,,}" == "$(host_short)" ]]; then
+    printf 'worker\n'
+  else
+    printf 'head\n'
+  fi
 }
 
 hf_bin() {
@@ -913,11 +1409,15 @@ maybe_drop_caches() {
 }
 
 ensure_image() {
+  # A layered build inherits its planner label. An older cache may lack the
+  # layout evidence needed to account for resident weights before launch.
+  local parent_planner
   log "Ensuring image $IMAGE"
   if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     if [[ "${AUTO_BUILD_IMAGE:-1}" == "1" && "${ROLE:-}" != "worker" && -f "$SCRIPT_DIR/docker/Dockerfile" ]]; then
       if [[ "$IMAGE" == "dsv41-flash-exl3-sm121:e23-1214" && -f "$SCRIPT_DIR/docker/Dockerfile.e23" ]] \
-        && docker image inspect "dsv41-flash-exl3-sm121:e22-perf7" >/dev/null 2>&1; then
+        && parent_planner="$(docker image inspect --format '{{index .Config.Labels "dsv41.recipe.kv_planner"}}' "dsv41-flash-exl3-sm121:e22-perf7" 2>/dev/null)" \
+        && [[ "$parent_planner" == 179dd0fa9-packed-v1 ]]; then
         log "Building $IMAGE (layered on e22-perf7 via docker/Dockerfile.e23)"
         docker build --memory 24g --memory-swap 24g -f "$SCRIPT_DIR/docker/Dockerfile.e23" -t "$IMAGE" "$SCRIPT_DIR/docker"
       elif [[ "$IMAGE" == "dsv41-flash-exl3-sm121:e22-perf7" && -f "$SCRIPT_DIR/docker/Dockerfile.e22" ]] \
@@ -1028,6 +1528,11 @@ print(("rmix" if q.get("expert_bits_per_expert") else "exl3") if q.get("quant_me
     echo "Mixed-K layout differs between head and worker snapshots." >&2
     return 1
   fi
+  if [[ "${DSV41_ORDERED_INDEX:-0}" == 1 && "$ENFORCE_EAGER" != 0 ]]; then
+    echo "DSV41_ORDERED_INDEX=1 requires a graph plan after snapshot validation." >&2
+    return 1
+  fi
+  check_uma_headroom launch
 }
 
 # deepseek-recipe for the gateway (API_GATEWAY=1, head only): the pinned wheel, sha256-checked before it is
@@ -1136,8 +1641,13 @@ start_local() {
   local serve_model
   serve_model="$(resolve_model)"
 
-  local img_id jit_host
-  img_id="$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null | sed 's/^sha256://' | cut -c1-12 || true)"
+  local img_id jit_host model_image="$IMAGE" allocator=expandable_segments:True
+  if [[ "$DSV41_COMPACT_UMA" == 1 ]]; then
+    # Use the inspected content ID even if a tag changes after preflight.
+    model_image="$compact_image"
+    allocator+=,large_segment_size_mb:12
+  fi
+  img_id="$(docker image inspect -f '{{.Id}}' "$model_image" 2>/dev/null | sed 's/^sha256://' | cut -c1-12 || true)"
   img_id="${img_id:-default}"
   jit_host="${JIT_CACHE_DIR}/${img_id}"
   mkdir -p "$jit_host"/{triton,vllm,flashinfer,inductor,nv,tilelang,deepgemm,cutedsl,dsv41}
@@ -1162,7 +1672,7 @@ start_local() {
     -e "FLASHINFER_CUDA_ARCH_LIST=12.1a"
     -e "FLASHINFER_DISABLE_VERSION_CHECK=1"
     -e "VLLM_ENGINE_READY_TIMEOUT_S=3600"
-    -e "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
+    -e "PYTORCH_CUDA_ALLOC_CONF=$allocator"
     -e "VLLM_PLUGINS=vllm_exl3"
     -e VLLM_NO_USAGE_STATS=1
     -e "NCCL_SOCKET_IFNAME=$IFACE"
@@ -1192,8 +1702,7 @@ start_local() {
   fi
   local host_ip="$HEAD_IP"
   if [[ "$rank" != "0" ]]; then
-    host_ip="$(ip -4 -o addr show "$IFACE" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)"
-    host_ip="${host_ip:-10.100.8.2}"
+    host_ip="$worker_ip"
   fi
   env_args+=(-e "VLLM_HOST_IP=$host_ip")
 
@@ -1303,6 +1812,12 @@ start_local() {
   # Hash the requested verification counts before a self-test cache hit
   # can lower them in child processes. Do not key on launch IDs or paths.
   # Only the digest of the extra CLI options reaches the cache key.
+  if [[ "$DSV41_COMPACT_UMA" == 1 ]]; then
+    verify_args+=("DSV41_COMPACT_UMA=1" "PYTORCH_CUDA_ALLOC_CONF=$allocator")
+  fi
+  if [[ "${DSV41_ORDERED_INDEX:-0}" == 1 ]]; then
+    verify_args+=("DSV41_ORDERED_INDEX=1")
+  fi
   local runtime_id
   runtime_id="$(printf '%s\0' "$TP" "$NNODES" "$rank" "$MAX_MODEL_LEN" "$MAX_NUM_SEQS" \
     "$MAX_NUM_BATCHED_TOKENS" "$KV_CACHE_DTYPE" "$BLOCK_SIZE" "$ENFORCE_EAGER" \
@@ -1330,7 +1845,7 @@ start_local() {
     "${vol_args[@]}" \
     "${env_args[@]}" \
     "${entry_args[@]}" \
-    "$IMAGE" \
+    "$model_image" \
     "${cmd_args[@]}" \
     "$serve_model" \
     --tensor-parallel-size "$TP" \
@@ -1393,29 +1908,12 @@ init_ssh_mux() {
 
 close_ssh_mux() {
   if [[ -n "${SSH_MUX_SOCK:-}" && -S "$SSH_MUX_SOCK" ]]; then
-    ssh -o "ControlPath=$SSH_MUX_SOCK" -O exit "$WORKER_HOST" >/dev/null 2>&1 || true
+    launch_probe worker "" close >/dev/null 2>&1 || true
     rm -f "$SSH_MUX_SOCK" 2>/dev/null || true
   fi
 }
 
 worker_ssh() { ssh "${SSH_MUX_OPTS[@]}" "$WORKER_HOST" "$@"; }
-
-# Hash exactly the regular files transferred by tar. NUL delimiters keep
-# whitespace and unusual names unambiguous on both hosts.
-patch_files() {
-  find . -mindepth 1 \( -name '.*' -o -name __pycache__ -o -name '*.pyc' \) \
-    -prune -o -type f -print0 | LC_ALL=C sort -z
-}
-
-patch_digest() (
-  set -eo pipefail
-  cd "$1" || exit 1
-  if [[ -n "$(find . -type l -print -quit)" ]]; then
-    echo "Worker patch trees must not contain symlinks." >&2
-    exit 1
-  fi
-  patch_files | xargs -0 -r sha256sum -z | sha256sum | cut -d' ' -f1
-)
 
 # This function runs on the worker. A completed bundle is immutable. An
 # interrupted upload leaves only its own unpublished staging directory.
@@ -1452,27 +1950,126 @@ publish_worker_patch $patch_sha $DSV41_LAUNCH_ID"
     worker_ssh "bash -euo pipefail -c $(printf '%q' "$script")"
 }
 
-# Never read logs from a replacement container with the same name.
+# Share the same monotonic deadline across a failed audit and its EXIT
+# cleanup. An ordinary readiness check gets a fresh, independent window.
+log_probe_deadline=""
+ready_deadline_cs=""
+begin_log_probes() {
+  [[ -z "$log_probe_deadline" ]] || return 0
+  log_probe_deadline="$(python3 -IBS -c \
+    'import sys, time; print(time.monotonic_ns() + int(sys.argv[1]) * 10**9)' "$LOG_PROBE_TIMEOUT")" \
+    || log_probe_deadline=1
+}
+
+# Only the read-only Docker client and SSH diagnostic channel can time out.
+# Never wrap launch, transfer, stop.sh or a container's grace period here.
+launch_probe() {
+  python3 -IBS - "$1" "$2" "$3" "${4:-}" "${DSV41_LAUNCH_ID:-}" \
+    "$WORKER_HOST" "$SSH_MUX_SOCK" "$LOG_PROBE_TIMEOUT" "$log_probe_deadline" "${ready_deadline_cs:-}" 8>&- <<'PY_PROBE'
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+where, name, action, destination, launch, host, socket, budget, shared, ready = sys.argv[1:]
+deadline = int(shared) if shared else time.monotonic_ns() + int(budget) * 10**9
+if action == "running" and ready:
+    # Clip this read-only probe to the earlier of its own timeout and
+    # the readiness budget. Cleanup has no readiness dependency.
+    now = time.monotonic_ns()
+    left = int(ready) * 10**7 - time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    deadline = min(deadline, now + left)
+
+
+def probe(argv, output, *, logs=False):
+    remaining = deadline - time.monotonic_ns()
+    if remaining <= 0:
+        raise TimeoutError
+    seconds, fraction = divmod(remaining, 10**9)
+    # The timeout process group contains only the probe client. Bound even
+    # an unresponsive client. No child inherits launch locks or output pipes.
+    subprocess.run(
+        ["timeout", "--kill-after=1s", f"{seconds}.{fraction:09d}s", *argv],
+        stdin=subprocess.DEVNULL, stdout=output, close_fds=True, check=True,
+        stderr=subprocess.STDOUT if logs else subprocess.DEVNULL,
+    )
+    if time.monotonic_ns() >= deadline:
+        raise TimeoutError
+
+
+def command(*args):
+    argv = ["docker", *args]
+    if where == "local":
+        return argv
+    # An existing mux is fine. A diagnostic must never spawn a new master.
+    return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+            "-o", "ControlMaster=no", "-o", "ControlPersist=no",
+            "-o", "ControlPath=" + (socket or "none"), "--", host, shlex.join(argv)]
+
+
+def collect():
+    if where not in ("local", "worker"):
+        raise ValueError
+    if action == "close" and where == "worker" and socket:
+        probe(["ssh", "-o", "ControlPath=" + socket, "-O", "exit", "--", host],
+              subprocess.DEVNULL)
+        return
+    if action not in ("all", "running", "logs") or not re.fullmatch("[a-zA-Z0-9-]+", launch):
+        raise ValueError
+    ps = ["ps", "--no-trunc", "--filter", "label=dsv41.recipe.launch=" + launch,
+          "--format", "{{.ID}} {{.Names}}"]
+    if action != "running":
+        ps.append("-a")
+    with tempfile.TemporaryFile() as output:
+        probe(command(*ps), output)
+        output.seek(0)
+        matches = []
+        for line in output:
+            if line.strip():
+                ident, candidate = line.decode("ascii").split()
+                if candidate == name:
+                    matches.append(ident)
+    if not matches and action != "logs":
+        return
+    if len(matches) != 1 or not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]*", matches[0]):
+        raise ValueError
+    if action != "logs":
+        print(matches[0])
+        return
+    # Never let a failed or partial receipt satisfy a marker check. Keep
+    # subprocess output anonymous until success, including when piped to tail.
+    with tempfile.TemporaryFile() as output:
+        probe(command("logs", matches[0]), output, logs=True)
+        output.seek(0)
+        if destination:
+            os.umask(0o077)
+            with open(destination, "xb") as saved:
+                shutil.copyfileobj(output, saved)
+        else:
+            shutil.copyfileobj(output, sys.stdout.buffer)
+
+
+try:
+    collect()
+except (OSError, ValueError, subprocess.SubprocessError):
+    sys.exit(2)
+PY_PROBE
+}
+
+# An empty successful listing is different from an unavailable Docker API.
 launch_container() {
-  local where="$1" name="$2" state="$3" names
-  local cmd=(docker ps --no-trunc --filter "label=dsv41.recipe.launch=$DSV41_LAUNCH_ID" --format '{{.ID}} {{.Names}}')
-  if [[ "$state" == all ]]; then cmd+=(-a); fi
-  if [[ "$where" == worker ]]; then
-    names="$(worker_ssh "$(printf '%q ' "${cmd[@]}")")" || return 2
-  else
-    names="$("${cmd[@]}")" || return 2
-  fi
-  awk -v name="$name" '$2 == name {print $1; found=1} END {exit !found}' <<<"$names"
+  local id
+  id="$(launch_probe "$1" "$2" "$3")" || return 2
+  [[ -n "$id" ]] || return 1
+  printf '%s\n' "$id"
 }
 
 launch_logs() {
-  local id
-  id="$(launch_container "$1" "$2" all)" || return 1
-  if [[ "$1" == worker ]]; then
-    worker_ssh "docker logs $(printf '%q' "$id")"
-  else
-    docker logs "$id"
-  fi
+  launch_probe "$1" "$2" logs "${3:-}"
 }
 
 # 0 = running, 1 = not running, 2 = unknown (ssh or docker failed).
@@ -1482,27 +2079,29 @@ worker_state() {
 
 save_worker_logs() {
   [[ -n "$WORKER_LOG" ]] && return 0
-  mkdir -p "$RUN_STATE"
-  WORKER_LOG="$RUN_STATE/worker-$(date +%Y%m%d-%H%M%S).log"
-  if launch_logs worker "$CONTAINER_NAME" >"$WORKER_LOG" 2>&1; then
+  WORKER_LOG="$RUN_STATE/worker-$DSV41_LAUNCH_ID.log"
+  if launch_logs worker "$CONTAINER_NAME" "$WORKER_LOG"; then
     echo "Worker logs saved to $WORKER_LOG" >&2
   else
-    echo "Could not read worker logs from $WORKER_HOST (partial output in $WORKER_LOG)" >&2
+    echo "Worker log collection failed or timed out." >&2
+    return 1
   fi
 }
 
 fail_worker_exited() {
   echo "Worker $CONTAINER_NAME on $WORKER_HOST is not running. Last worker logs:" >&2
-  save_worker_logs
-  tail -n 120 "$WORKER_LOG" >&2
+  begin_log_probes
+  if save_worker_logs; then tail -n 120 "$WORKER_LOG" >&2 || true; fi
   exit 1
 }
 
 save_local_logs() {
   local name="$1" label="$2" saved
-  saved="$RUN_STATE/$label-$(date +%Y%m%d-%H%M%S).log"
-  if launch_logs local "$name" >"$saved" 2>&1; then
+  saved="$RUN_STATE/$label-$DSV41_LAUNCH_ID.log"
+  if launch_logs local "$name" "$saved"; then
     echo "${label^} logs saved to $saved." >&2
+  else
+    echo "${label^} log collection failed or timed out." >&2
   fi
 }
 
@@ -1510,11 +2109,14 @@ save_local_logs() {
 # handles cleanup, including a failed SSH return after a successful start.
 HEAD_STARTED=0
 GATEWAY_STARTED=0
+LAUNCH_READY=0
 cleanup_worker_on_failure() {
-  local rc=$? scope=0
+  local rc=$? scope=0 stop_mode=--failed-launch
+  if [[ "$LAUNCH_READY" == 1 ]]; then stop_mode=--failed-audit; fi
   trap - EXIT
   if (( rc != 0 )); then
     echo "Launch failed (exit $rc). Draining this launch with ./stop.sh." >&2
+    begin_log_probes
     if [[ "$WORKER_STARTED" == 1 ]]; then
       scope=auto
       save_worker_logs || true
@@ -1523,7 +2125,7 @@ cleanup_worker_on_failure() {
     if [[ "$GATEWAY_STARTED" == 1 ]]; then save_local_logs "$GATEWAY_CONTAINER_NAME" gateway || true; fi
     DSV41_LAUNCH_ID="$DSV41_LAUNCH_ID" ORCHESTRATE="$scope" WORKER_HOST="$WORKER_HOST" \
       CONTAINER_NAME="$CONTAINER_NAME" GATEWAY_CONTAINER_NAME="$GATEWAY_CONTAINER_NAME" \
-      SERVED_NAME="$SERVED_NAME" "$SCRIPT_DIR/stop.sh" --failed-launch \
+      SERVED_NAME="$SERVED_NAME" "$SCRIPT_DIR/stop.sh" "$stop_mode" \
       || echo "Graceful cleanup incomplete. Check both nodes and retry ./stop.sh." >&2
   fi
   close_ssh_mux
@@ -1550,7 +2152,13 @@ require_worker_running() {
   worker_state || st=$?
   if [[ "$st" == 2 ]]; then
     echo "Worker status unknown on $WORKER_HOST. Retrying." >&2
-    sleep 1
+    if [[ -n "${ready_deadline_cs:-}" ]]; then
+      readiness_interval 100 || return 2
+      sleep "$ready_delay"
+      readiness_active || return 2
+    else
+      sleep 1
+    fi
     st=0
     worker_state || st=$?
   fi
@@ -1584,43 +2192,93 @@ wait_worker_launch() {
   log "No '$WORKER_LAUNCH_MARK' in the worker log after 120s. Worker is running. Starting head."
 }
 
-# Wait for 127.0.0.1:$1/health and /v1/models (listing SERVED_NAME) while container $2 runs: $3 s timeout (0.25 s polls).
+# Linux /proc/uptime exposes CLOCK_BOOTTIME in centiseconds. Use a shell
+# builtin for each read so the 250 ms readiness poll needs no extra process.
+readiness_clock() {
+  local uptime idle
+  if read -r uptime idle < /proc/uptime && [[ "$uptime" =~ ^([0-9]+)\.([0-9][0-9])$ ]]; then
+    ready_now_cs=$((10#${BASH_REMATCH[1]} * 100 + 10#${BASH_REMATCH[2]}))
+    return 0
+  fi
+  echo "Cannot verify the readiness clock." >&2
+  return 1
+}
+
+readiness_active() {
+  readiness_clock && (( ready_now_cs < ready_deadline_cs ))
+}
+
+readiness_interval() {
+  local limit="$1" left
+  readiness_active || return 1
+  left=$((ready_deadline_cs - ready_now_cs))
+  if (( left > limit )); then left=$limit; fi
+  # curl treats a zero --max-time as unlimited.
+  printf -v ready_delay '%d.%02d' "$((left / 100))" "$((left % 100))"
+}
+
+# Both rank checks and both HTTP probes share one elapsed budget. The poll
+# count remains a ceiling for clients that return early. Logs and graceful
+# cleanup keep their separate timeouts, including after caller cancellation.
 wait_ready() {
   local port="$1" name="$2" polls="$3" i body max_ticks
+  local start_cs ready_now_cs ready_deadline_cs ready_delay next_head_cs next_worker_cs
+  readiness_clock || exit 1
+  start_cs=$ready_now_cs
+  ready_deadline_cs=$((start_cs + 100 * polls))
+  next_head_cs=$((start_cs + 100))
+  next_worker_cs=$((start_cs + 1200))
   max_ticks=$((polls * 4))
   log "Waiting for http://127.0.0.1:${port}/health and /v1/models"
-  for i in $(seq 1 "$max_ticks"); do
-    if curl -sf --max-time 5 "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
-      body="$(curl -sf --max-time 5 "http://127.0.0.1:${port}/v1/models" || true)"
-      if [[ -n "$body" && "$body" == *"$SERVED_NAME"* ]]; then
-        if ! launch_container local "$name" running >/dev/null; then
-          echo "Could not verify $name is running for this launch." >&2
-          exit 1
-        fi
-        if [[ "$WORKER_STARTED" == 1 ]] && ! worker_state; then
-          echo "Could not verify the worker on $WORKER_HOST for this launch." >&2
-          exit 1
-        fi
-        log "Ready -> http://127.0.0.1:${port}/v1  (context=$MAX_MODEL_LEN)"
-        printf '%s\n' "$body"
-        echo
-        return 0
+  for ((i=1; i<=max_ticks; i++)); do
+    readiness_interval 500 || break
+    if curl -q -sf --noproxy '*' --max-time "$ready_delay" "http://127.0.0.1:${port}/health" >/dev/null 2>&1 &&
+       readiness_interval 500 &&
+       body="$(curl -q -sf --noproxy '*' --max-time "$ready_delay" "http://127.0.0.1:${port}/v1/models")" &&
+       [[ -n "$body" && "$body" == *"$SERVED_NAME"* ]]; then
+      readiness_active || break
+      if ! launch_container local "$name" running >/dev/null; then
+        readiness_active || break
+        echo "Could not verify $name is running for this launch." >&2
+        exit 1
       fi
+      readiness_active || break
+      if [[ "$WORKER_STARTED" == 1 ]] && ! worker_state; then
+        readiness_active || break
+        echo "Could not verify the worker on $WORKER_HOST for this launch." >&2
+        exit 1
+      fi
+      readiness_active || break
+      log "Ready -> http://127.0.0.1:${port}/v1  (context=$MAX_MODEL_LEN)"
+      printf '%s\n' "$body"
+      echo
+      return 0
     fi
-    if (( i % 4 == 0 )) && ! launch_container local "$name" running >/dev/null; then
-      echo "Container exited early: $name. Logs:" >&2
-      launch_logs local "$name" 2>&1 | tail -120 >&2 || true
-      exit 1
+    readiness_active || break
+    if (( i % 4 == 0 || ready_now_cs >= next_head_cs )); then
+      if ! launch_container local "$name" running >/dev/null; then
+        readiness_active || break
+        echo "Container exited early: $name. Logs:" >&2
+        begin_log_probes
+        launch_logs local "$name" 2>&1 | tail -120 >&2 || true
+        exit 1
+      fi
+      readiness_active || break
+      next_head_cs=$((ready_now_cs + 100))
     fi
-    if [[ "$WORKER_STARTED" == 1 ]] && (( i % 48 == 0 )); then
-      require_worker_running
+    if [[ "$WORKER_STARTED" == 1 ]] && (( i % 48 == 0 || ready_now_cs >= next_worker_cs )); then
+      require_worker_running || break
+      readiness_active || break
+      next_worker_cs=$((ready_now_cs + 1200))
     fi
-    sleep 0.25
+    readiness_interval 25 || break
+    sleep "$ready_delay"
     if (( i % 240 == 0 )); then
-      log "still loading... ($((i / 4))s) - docker logs -f $name"
+      log "still loading... ($(((ready_now_cs - start_cs) / 100))s) - docker logs -f $name"
     fi
   done
   echo "Timed out waiting for API. Recent logs:" >&2
+  begin_log_probes
   launch_logs local "$name" 2>&1 | tail -120 >&2 || true
   exit 1
 }
@@ -1672,17 +2330,25 @@ start_gateway() {
 audit_engagement() {
   [[ "$AUDIT" == off ]] && return 0
   local ts name logs=() envs=(ENFORCE_EAGER="$ENFORCE_EAGER" API_GATEWAY="$API_GATEWAY" NNODES="$NNODES")
-  ts="$(date +%Y%m%d-%H%M%S)"
+  local incomplete=0
+  ts="$DSV41_LAUNCH_ID"
   mkdir -p "$RUN_STATE"
-  launch_logs local "$CONTAINER_NAME" >"$RUN_STATE/audit-head-$ts.log" 2>&1 || true
+  begin_log_probes
+  launch_logs local "$CONTAINER_NAME" "$RUN_STATE/audit-head-$ts.log" || incomplete=1
   logs+=("head=$RUN_STATE/audit-head-$ts.log")
   if [[ "$WORKER_STARTED" == 1 ]]; then
-    launch_logs worker "$CONTAINER_NAME" >"$RUN_STATE/audit-worker-$ts.log" 2>&1 || true
+    launch_logs worker "$CONTAINER_NAME" "$RUN_STATE/audit-worker-$ts.log" || incomplete=1
     logs+=("worker=$RUN_STATE/audit-worker-$ts.log")
   fi
   if [[ "$API_GATEWAY" == 1 ]]; then
-    launch_logs local "$GATEWAY_CONTAINER_NAME" >"$RUN_STATE/audit-gateway-$ts.log" 2>&1 || true
+    launch_logs local "$GATEWAY_CONTAINER_NAME" "$RUN_STATE/audit-gateway-$ts.log" || incomplete=1
     logs+=("gateway=$RUN_STATE/audit-gateway-$ts.log")
+  fi
+  if (( incomplete )); then
+    echo "Launch log collection incomplete. Cannot verify patch engagement." >&2
+    if [[ "$AUDIT" == strict ]]; then exit 1; fi
+    log_probe_deadline=""
+    return 0
   fi
   for name in "${FORWARD_ENVS[@]%%=*}"; do
     envs+=("$name=${!name:-}")
@@ -1690,23 +2356,122 @@ audit_engagement() {
   # K-aware: the served pack's routed-expert K must be covered by the p2b dataflow kernel.
   local pack_args=()
   [[ -n "${SNAPSHOT:-}" ]] && pack_args=(--pack-config "$SNAPSHOT/config.json")
-  envs+=("DSV41_PATCH_DIR=$PATCH_DIR")
+  envs+=("DSV41_PATCH_DIR=$PATCH_DIR" "PREFIX_CACHE_RETENTION_INTERVAL=$PREFIX_CACHE_RETENTION_INTERVAL"
+         "DSV41_GATEWAY_TOKEN_WORKERS=$DSV41_GATEWAY_TOKEN_WORKERS")
   if ! env "${envs[@]}" python3 "$SCRIPT_DIR/tools/engagement_audit.py" --mode "$AUDIT" "${pack_args[@]}" "${logs[@]}"; then
-    echo "AUDIT=strict: a patch did not engage (see above). The serve is up; ./stop.sh tears it down." >&2
+    echo "AUDIT=strict: a patch did not engage. Draining the failed launch." >&2
     exit 1
   fi
+  log_probe_deadline=""
+}
+
+# A bad warmup response can be a warning only while this launch remains live.
+warmup_still_live() {
+  launch_container local "$CONTAINER_NAME" running >/dev/null || return 1
+  if [[ "$WORKER_STARTED" == 1 ]]; then worker_state || return 1; fi
+  curl -q -fsS --noproxy '*' --max-time 5 "http://127.0.0.1:$VLLM_API_PORT/health" >/dev/null || return 1
+  if [[ "$API_GATEWAY" == 1 ]]; then
+    launch_container local "$GATEWAY_CONTAINER_NAME" running >/dev/null || return 1
+    curl -q -fsS --noproxy '*' --max-time 5 "http://127.0.0.1:$PORT/health" >/dev/null || return 1
+  fi
+}
+
+# Check the actual HTTP surface that stop.sh needs. Startup need not be idle.
+# Only stop.sh closes admission, waits for zero and requests the device fence.
+check_drain_probes() {
+  local url="http://127.0.0.1:$VLLM_API_PORT" load
+  local probe=(curl -q -fsS --noproxy '*' --max-time 5)
+  load="$("${probe[@]}" "$url/load")" || return 1
+  [[ "$load" =~ ^\{[[:space:]]*\"server_load\"[[:space:]]*:[[:space:]]*(0|-?[1-9][0-9]*)[[:space:]]*\}$ ]] || return 1
+  "${probe[@]}" "$url/metrics" | awk '
+    /^vllm:num_requests_(running|waiting)(\{|[[:space:]])/ {
+      if ($NF !~ /^[0-9]+(\.0+)?$/) bad=1
+      if ($0 ~ /^vllm:num_requests_running/) running=1
+      else waiting=1
+    }
+    END {exit !(running && waiting && !bad)}
+  '
 }
 
 # First-request JIT (Triton, CuTeDSL, TileLang mHC split buckets) off the user's TTFT. Nonce prompts stay out of the prefix cache.
 warmup() {
   [[ "$WARMUP" == 1 ]] || return 0
-  local vision_args=() warmup_args=()
+  local vision_args=() warmup_args=(--max-model-len "$MAX_MODEL_LEN")
+  # Extra CLI options can reduce the window after the launcher sets it.
+  if (( ${#serve_extras[@]} )); then warmup_args+=(--resolve-window); fi
   [[ "$LANGUAGE_MODEL_ONLY" == 1 ]] && vision_args=(--no-vision)
   [[ "${DSV41_MHC_PREFILL_FUSED:-0}" == 1 ]] && warmup_args+=(--skip-mhc-buckets)
+  [[ "$AUDIT" == strict ]] && warmup_args+=(--strict)
   log "Warmup: greedy, t=0.7, nonce prefill and a small image (${vision_args[*]} ${warmup_args[*]:-full})"
   python3 "$SCRIPT_DIR/tools/warmup.py" --url "http://127.0.0.1:${PORT}/v1/chat/completions" --model "$SERVED_NAME" "${vision_args[@]}" "${warmup_args[@]}" \
-    || echo "WARNING: warmup failed. The serve is up; the first requests pay the JIT." >&2
+    || {
+      if [[ "$AUDIT" == strict || "$DSV41_PREFIX_EDIT_REPLAY" == 1 ]]; then
+        echo "Strict warmup failed. Draining this launch." >&2
+        return 1
+      fi
+      if ! warmup_still_live; then
+        echo "Lost launch health during warmup. Draining this launch." >&2
+        return 1
+      fi
+      echo "WARNING: warmup failed. The first requests pay the JIT." >&2
+    }
 }
+
+# Some eager paths first run their self-check on a user-shaped request.
+# Keep ownership and signal traps until strict verification has completed.
+finish_launch() {
+  LAUNCH_READY=1
+  start_gateway
+  if [[ "$AUDIT" == strict || "$DSV41_PREFIX_EDIT_REPLAY" == 1 || "$ENFORCE_EAGER" == 1 ]]; then
+    # First-use checks can disarm a patch during a real request.
+    warmup
+    audit_engagement
+  else
+    audit_engagement
+    warmup
+  fi
+  if ! check_drain_probes; then
+    echo "Missing direct API load tracking or scheduler metrics. Draining this launch." >&2
+    return 1
+  fi
+  trap - INT TERM
+  close_ssh_mux
+  trap - EXIT
+  log "Stop with: ./stop.sh"
+}
+
+fabric_ipv4() {
+  local addr=""
+  if [[ -n "${1:-}" ]]; then
+    addr="$(ip -4 -o route get "$1" oif "$IFACE" 2>/dev/null |
+      awk '{for (i=1; i<NF; i++) if ($i=="src") {print $(i+1); exit}}')" || addr=""
+  fi
+  if [[ -z "$addr" ]]; then
+    addr="$(ip -4 -o addr show "$IFACE" 2>/dev/null |
+      awk '$3=="inet" && !seen++ {split($4, a, "/"); print a[1]}')" || addr=""
+  fi
+  printf '%s\n' "$addr"
+}
+
+ROLE="$(detect_role)"
+if [[ "$ROLE" == worker ]]; then
+  if [[ -z "$HEAD_IP" ]]; then
+    echo "Set HEAD_IP on a manually launched worker." >&2
+    exit 1
+  fi
+  worker_ip="$(fabric_ipv4 "$HEAD_IP")"
+  if [[ -z "$worker_ip" || "$worker_ip" == "$HEAD_IP" ]]; then
+    echo "No distinct worker IPv4 address found. Check IFACE and HEAD_IP." >&2
+    exit 1
+  fi
+elif [[ -z "$HEAD_IP" ]]; then
+  HEAD_IP="$(fabric_ipv4)"
+  if [[ -z "$HEAD_IP" && "$NNODES" == 1 ]]; then HEAD_IP=127.0.0.1; fi
+  if [[ -z "$HEAD_IP" ]]; then
+    echo "Set IFACE or HEAD_IP to select the head fabric IPv4 address." >&2
+    exit 1
+  fi
+fi
 
 if [[ "${PREFLIGHT_ONLY:-0}" == "1" ]]; then
   if [[ "${ROLE:-}" == worker ]]; then
@@ -1719,7 +2484,12 @@ if [[ "${PREFLIGHT_ONLY:-0}" == "1" ]]; then
   exit 0
 fi
 
-ROLE="$(detect_role)"
+if [[ "$ROLE" == head && "$ORCHESTRATE" == auto && "$NNODES" -gt 1 ]]; then
+  if [[ -z "${WORKER_HOST:-}" || "$WORKER_HOST" == -* || "$WORKER_HOST" =~ [[:space:][:cntrl:]] ]]; then
+    echo "Set WORKER_HOST to one worker SSH destination." >&2
+    exit 1
+  fi
+fi
 log "role=$ROLE host=$(host_short)"
 
 # The SSH worker inherits the launch ID but never writes state under /tmp.
@@ -1733,6 +2503,14 @@ if [[ "$ROLE" == worker && "${SKIP_LOCAL_PREFLIGHT:-0}" == 1 && -n "${DSV41_LAUN
     exit 1
   fi
 else
+  if [[ "${DSV41_ORDERED_INDEX:-0}" == 1 && "$ROLE" != head ]]; then
+    echo "DSV41_ORDERED_INDEX=1 requires the worker staged by the head." >&2
+    exit 1
+  fi
+  if [[ "$DSV41_COMPACT_UMA" == 1 && "$ROLE" != head ]]; then
+    echo "DSV41_COMPACT_UMA=1 requires a paired launch from the head." >&2
+    exit 1
+  fi
   if [[ "$DSV41_ASYM_EMBED" == 1 && "$ROLE" != head ]]; then
     echo "DSV41_ASYM_EMBED=1 requires the worker staged by the head." >&2
     exit 1
@@ -1770,7 +2548,7 @@ if [[ "$ORCHESTRATE" == "auto" && "$ROLE" == "head" ]]; then
       COMPILATION_CONFIG MAX_NUM_BATCHED_TOKENS FORCE_UNSAFE_CTX FORCE_UNSAFE_ENGRAM
       FORCE_UNSAFE_QUANT LOAD_FORMAT QUANTIZATION SNAPSHOT_SHA HF_CACHE MODEL EXTRA_ARGS
       MM_PROCESSOR_CACHE_GB PREFIX_CACHE_RETENTION_INTERVAL API_GATEWAY VLLM_PORT DROP_HOST_CACHES
-      DSV41_SHORT_PROMPT_GRAPH_SIZE SKIP_MM_PROFILING WORKER_CPUSET ASYNC_SCHEDULING
+      DSV41_SHORT_PROMPT_GRAPH_SIZE SKIP_MM_PROFILING WORKER_CPUSET ASYNC_SCHEDULING AUDIT WARMUP
     )
     # Keep the script in memory and stream the same bytes for preflight and
     # launch. No shared executable on the worker can be replaced mid-boot.
@@ -1778,6 +2556,8 @@ if [[ "$ORCHESTRATE" == "auto" && "$ROLE" == "head" ]]; then
     patch_sha="$(patch_digest "$PATCH_DIR")"
     WORKER_PATCH_DIR=".cache/dsv41-1214/patches/$patch_sha"
     worker_env="ROLE=worker ORCHESTRATE=0 DSV41_PATCH_DIR=\$HOME/$WORKER_PATCH_DIR DSV41_PATCH_SHA=$patch_sha"
+    check_reference_copy "$patch_sha"
+    if [[ "$PATCH_DIR" == "$SCRIPT_DIR/docker/patch" || -n "$reference_copy_sha" ]]; then worker_env+=" DSV41_LAUNCH_REFERENCE=1"; fi
     # Preflight both nodes (image, weights, EXL3 config; the gateway's wheel on the head) before any container starts.
     log "Preflight $(host_short)"
     ensure_image
@@ -1808,6 +2588,7 @@ if [[ "$ORCHESTRATE" == "auto" && "$ROLE" == "head" ]]; then
       echo "Head patch tree changed during staging. Retry with a stable checkout." >&2
       exit 1
     fi
+    check_reference_copy "$patch_sha"
     begin_launch
     WORKER_STARTED=1
     log "Starting worker on $WORKER_HOST first"
@@ -1820,14 +2601,7 @@ if [[ "$ORCHESTRATE" == "auto" && "$ROLE" == "head" ]]; then
   SKIP_LOCAL_PREFLIGHT="$HEAD_PREFLIGHT_DONE" start_local 0
   start_gateway_bg
   wait_ready "$VLLM_API_PORT" "$CONTAINER_NAME" 3600
-  start_gateway
-  trap - INT TERM
-  trap close_ssh_mux EXIT
-  audit_engagement
-  close_ssh_mux
-  trap - EXIT
-  warmup
-  log "Stop with: ./stop.sh"
+  finish_launch
 elif [[ "$ROLE" == "worker" ]]; then
   refuse_foreign_serve
   check_container_names
@@ -1844,9 +2618,5 @@ else
   start_local 0
   start_gateway_bg
   wait_ready "$VLLM_API_PORT" "$CONTAINER_NAME" 3600
-  start_gateway
-  trap - EXIT INT TERM
-  audit_engagement
-  warmup
-  log "Stop with: ./stop.sh"
+  finish_launch
 fi

@@ -44,6 +44,9 @@ ENV_FLAG = "DSV41_DENSE_MXFP6"
 ENV_SHAPES = "DSV41_DENSE_MXFP6_SHAPES"
 ENV_DRAFT_MXFP4 = "DSV41_DRAFT_MXFP4"
 ENV_FREE_FP8 = "DSV41_DENSE_MXFP6_FREE_FP8"
+ENV_TRANSIENT_LM_UNPACK = "DSV41_TRANSIENT_LM_UNPACK"
+ENV_COMPACT_UMA = "DSV41_COMPACT_UMA"
+COMPACT_ALLOCATOR = "expandable_segments:True,large_segment_size_mb:12"
 
 PREBUILT_ROOT = Path("/opt/dsv41-dense-gemv-mxfp6")
 MODULE_PREFIX = "dsv41_dense_gemv_mxfp6_"
@@ -57,6 +60,9 @@ KB_BYTES_MX4 = 272  # 128B fp4_r0 + 128B fp4_r8 + 16B sc
 LOG_ENGAGED = "dense MXFP6 GEMV armed"
 LOG_DISARMED = ("; MXFP6 fallback stays", "dense MXFP6 GEMV disarmed")
 LOG_ENGAGED_DRAFT_MXFP4 = "draft MXFP4 GEMV armed"
+LOG_TRANSIENT_LM_ARMED = "transient MXFP6 lm_head unpack armed"
+LOG_TRANSIENT_LM_USED = "transient MXFP6 lm_head unpack used"
+LOG_WOA_STREAM = "WO_A packing stream "
 
 # (K, N) per rank at TP=2 -> (name, KC, ((max_m, W, S, MR), ...)).
 # Every (W, S, KC, MR) tuple matches a compiled entry in dense_gemv_mxfp6.cu kTableMx6.
@@ -903,12 +909,24 @@ class _UnpackWorkspace:
         self._w_bufs: dict = {}
         self._sc_bufs: dict = {}
 
+    @staticmethod
+    def _sizes(n, k, swizzle_128x4):
+        kb = k // 32
+        need_sc = (((n + 127) // 128) * 128 * (((kb + 3) // 4) * 4)) if swizzle_128x4 else (n * kb)
+        return n * k, need_sc
+
+    def has_swizzled_views(self, device, n, k):
+        need_w, need_sc = self._sizes(n, k, True)
+        with self._lock:
+            w = self._w_bufs.get(device)
+            sc = self._sc_bufs.get(device)
+            return w is not None and sc is not None and w.numel() >= need_w and sc.numel() >= need_sc
+
     def get_views(self, device, n: int, k: int, *, swizzle_128x4: bool = True):
         import torch
 
         kb = k // 32
-        need_w = n * k
-        need_sc = (((n + 127) // 128) * 128 * (((kb + 3) // 4) * 4)) if swizzle_128x4 else (n * kb)
+        need_w, need_sc = self._sizes(n, k, swizzle_128x4)
         with self._lock:
             w_buf = self._w_bufs.get(device)
             if w_buf is None or int(w_buf.numel()) < need_w:
@@ -938,6 +956,7 @@ class _ArmedMx6:
         "plans_bf16",
         "plans_quant",
         "freed_fp8",
+        "transient_lm",
     )
 
     def __init__(
@@ -963,6 +982,7 @@ class _ArmedMx6:
         self.plans_bf16 = plans_bf16
         self.plans_quant = plans_quant
         self.freed_fp8 = freed_fp8
+        self.transient_lm = None
 
     def plan(self, m: int, *, is_quant: bool):
         plans = self.plans_quant if is_quant else self.plans_bf16
@@ -1114,6 +1134,60 @@ def maybe_apply(layer, x, bias=None):
     return None
 
 
+class _TransientLmUnpack:
+    """Keep eager prompt scoring from permanently enlarging the shared scratch."""
+
+    def __init__(self):
+        self.capture_views = None
+        self.logged = False
+
+    def unpack(self, armed):
+        import torch
+
+        tile = armed.w_tile
+        if self.capture_views is None:
+            if _UNPACK_WS.has_swizzled_views(tile.device, armed.n, armed.k):
+                # Reuse a fully warmed buffer, including any graph references.
+                return armed.materialize_mxfp8(swizzle_128x4=True)
+            with torch.cuda.device(tile.device):
+                capturing = torch.cuda.is_current_stream_capturing()
+            if not capturing:
+                # Both the unpack kernel and the consuming GEMM use this stream.
+                views = unpack_to_mxfp8(tile, swizzle_128x4=True)
+                if not self.logged:
+                    _log(LOG_TRANSIENT_LM_USED)
+                    self.logged = True
+                return views
+            # A capture after eager warmup must keep stable addresses. Growing
+            # the shared scratch could invalidate earlier graphs of other layers.
+            self.capture_views = _UnpackWorkspace().get_views(tile.device, armed.n, armed.k)
+        w, sc = self.capture_views
+        return unpack_to_mxfp8(tile, out_w=w, out_sc=sc, swizzle_128x4=True)
+
+
+def _arm_transient_lm_unpack(layer, armed):
+    """Only the 1214 TP2 output head prepared by the LM hook is eligible."""
+    if os.environ.get(ENV_TRANSIENT_LM_UNPACK) != "1":
+        return
+    import torch
+
+    tile = armed.w_tile
+    key = (5120, 64640)
+    if (armed.name == "lm_head" and armed.key == key and _shape_state.get(key) == "ok"
+            and (armed.k, armed.n, armed.kc) == (*key, 512)
+            and armed.is_mx4 is False and armed.freed_fp8 is True
+            and not getattr(layer, "_dsv41_is_draft_layer", False)
+            and getattr(layer, "tp_size", None) == 2 and getattr(layer, "tp_rank", None) in (0, 1)
+            and getattr(layer, "num_embeddings_per_partition", None) == armed.n
+            and tile.shape == (armed.n // 16, armed.k // armed.kc, tile_bytes_mx6(armed.kc))
+            and tile.is_cuda and tile.device == layer.weight.device
+            and tile.dtype == torch.uint8 and tile.is_contiguous()):
+        armed.transient_lm = _TransientLmUnpack()
+        _log(LOG_TRANSIENT_LM_ARMED)
+    else:
+        _log("transient MXFP6 lm_head unpack skipped (unsupported head)")
+
+
 def _fallback_unpacked_mm(armed: _ArmedMx6, *, x2d=None, q=None, s=None, orig_shape, out_dtype, bias):
     """Unpack MXFP6/MXFP4 -> MXFP8 workspace and dispatch to cuDNN (>=512) or FlashInfer auto."""
     import flashinfer
@@ -1123,7 +1197,10 @@ def _fallback_unpacked_mm(armed: _ArmedMx6, *, x2d=None, q=None, s=None, orig_sh
     if q is None:
         q, s = mxfp8_e4m3_quantize(x2d, is_sf_swizzled_layout=True)
     m = int(q.shape[0])
-    w_f8, w_sf = armed.materialize_mxfp8(swizzle_128x4=True)
+    if armed.transient_lm is not None:
+        w_f8, w_sf = armed.transient_lm.unpack(armed)
+    else:
+        w_f8, w_sf = armed.materialize_mxfp8(swizzle_128x4=True)
 
     backend = "auto"
     a_in, sf_in = q, s
@@ -1149,6 +1226,67 @@ def _fallback_unpacked_mm(armed: _ArmedMx6, *, x2d=None, q=None, s=None, orig_sh
     if bias is not None:
         out = out + bias
     return out.view(*orig_shape[:-1], armed.n)
+
+
+class _WoaPackingStream:
+    """Keep permanent WO_A tiles on the stream of the first eager pack.
+
+    The paired worker boot packs the three draft layers on the load stream.
+    The target then packs on its execution stream. Never cache a weight or a
+    tensor view here. Both streams must belong to the same worker and device.
+    """
+
+    def __init__(self):
+        self.stream = None
+        self.thread = None
+        self.lock = threading.Lock()
+
+    def pack(self, torch, weight, scale, kc):
+        cuda = torch.cuda
+        if cuda.is_current_stream_capturing():
+            raise RuntimeError("cannot pack WO_A while capturing a graph")
+        if (not free_fp8_from_env() or kc != 512 or tuple(weight.shape) != (4096, 4096)
+                or tuple(scale.shape) != (4096, 128) or weight.dtype != torch.float8_e4m3fn
+                or scale.dtype != torch.float32 or not weight.is_contiguous() or not scale.is_contiguous()
+                or weight.device != scale.device or weight.device.type != "cuda"
+                or weight.device.index != cuda.current_device()):
+            raise RuntimeError("unexpected WO_A loader layout")
+        current = cuda.current_stream()
+        thread = threading.get_ident()
+        with self.lock:
+            if self.stream is None:
+                if (os.environ.get("DSV41_IMAGE_ID") != "484fd1cf7bd7"
+                        or str(torch.__version__) != "2.13.0+cu130"
+                        or cuda.get_device_capability() != (12, 1)
+                        or os.environ.get("PYTORCH_CUDA_ALLOC_CONF") != COMPACT_ALLOCATOR
+                        or os.environ.get("PYTORCH_ALLOC_CONF", COMPACT_ALLOCATOR) != COMPACT_ALLOCATOR):
+                    raise RuntimeError("compact WO_A needs e23, SM121 and expandable 12 MiB large segments")
+                self.stream, self.thread = current, thread
+            owner = self.stream
+            if thread != self.thread or owner.device != current.device or current.device != weight.device:
+                raise RuntimeError("WO_A bootstrap thread or device changed")
+        if owner == current:
+            tile, _ = pack_mxfp6(weight, scale, kc=kc)
+            return tile, "local"
+
+        # All earlier consumer work must finish before the load stream packs.
+        # Keep both sources alive until packing finishes and the tile alive
+        # across any later consumer reads. No host synchronization is needed.
+        with cuda.stream(owner):
+            if cuda.is_current_stream_capturing() or cuda.current_stream() != owner:
+                raise RuntimeError("WO_A packing stream unavailable")
+            owner.wait_stream(current)
+            weight.record_stream(owner)
+            scale.record_stream(owner)
+            tile, _ = pack_mxfp6(weight, scale, kc=kc)
+            tile.record_stream(current)
+        if cuda.current_stream() != current:
+            raise RuntimeError("WO_A consumer stream was not restored")
+        current.wait_stream(owner)
+        return tile, "handoff"
+
+
+_woa_packing_stream = _WoaPackingStream()
 
 
 def woa_apply(wo_a, x8, xs, weight_scale, z, recipe) -> bool:
@@ -1186,6 +1324,7 @@ def woa_apply(wo_a, x8, xs, weight_scale, z, recipe) -> bool:
 
         if torch.cuda.is_current_stream_capturing():
             return False
+        compact = os.environ.get(ENV_COMPACT_UMA, "0") == "1"
         try:
             g, d, k = WOA_GROUPS, WOA_D, WOA_K
             w = wo_a.weight
@@ -1193,7 +1332,11 @@ def woa_apply(wo_a, x8, xs, weight_scale, z, recipe) -> bool:
                 raise RuntimeError(f"unsupported wo_a weight/recipe {w.dtype} {tuple(w.shape)} {recipe}")
             s_raw = wo_a.weight_scale if hasattr(wo_a, "weight_scale") else wo_a.weight_scale_inv
             name, kc, buckets = WOA_CONFIG
-            w_tile, _ = pack_mxfp6(w.view(g * d, k), s_raw.view(g * d, k // 32), kc=kc)
+            if compact:
+                w_tile, placement = _woa_packing_stream.pack(
+                    torch, w.view(g * d, k), s_raw.view(g * d, k // 32), kc)
+            else:
+                w_tile, _ = pack_mxfp6(w.view(g * d, k), s_raw.view(g * d, k // 32), kc=kc)
             ext = _ext()
             plans = []
             for max_m, wr, stages, mr in buckets:
@@ -1224,7 +1367,13 @@ def woa_apply(wo_a, x8, xs, weight_scale, z, recipe) -> bool:
                     delattr(wo_a, "_dsv41_woa_cudnn_cache")
                 st.freed_fp8 = True
             _log(f"wo_a ({g}x{d}x{k}) {LOG_ENGAGED}: KC{kc}")
+            if compact:
+                _log(LOG_WOA_STREAM + placement)
         except Exception as exc:  # noqa: BLE001
+            if compact:
+                # A stream handoff can fail after a kernel has been enqueued.
+                # The FP8 tensors can also have been replaced by this point.
+                raise RuntimeError("compact WO_A packing failed") from exc
             wo_a._dsv41_mxfp6 = False
             _log(f"wo_a rejected ({exc!r}); MXFP6 fallback stays")
             return False
@@ -1234,6 +1383,14 @@ def woa_apply(wo_a, x8, xs, weight_scale, z, recipe) -> bool:
         return False
     gemv_mxfp6(st.w_tile, xq=x8, xs=xs, kc=st.kc, out=z.view(m, st.n), plan=pl, groups=WOA_GROUPS)
     return True
+
+
+def _pack_draft_lmhead_mx4(armed: _ArmedMx6):
+    """Convert once outside capture without growing the shared unpack workspace."""
+    # Both kernels use the current stream. Only the packed result survives this
+    # call, so post-capture trim can reclaim the 325 MiB linear MXFP8 staging.
+    unpack = unpack_mxfp4_to_mxfp8 if armed.is_mx4 else unpack_to_mxfp8
+    return pack_mxfp4(*unpack(armed.w_tile, swizzle_128x4=False))
 
 
 def _ensure_draft_lmhead_mx4(model):
@@ -1246,8 +1403,7 @@ def _ensure_draft_lmhead_mx4(model):
     try:
         mx6_st = getattr(lm_head, "_dsv41_mxfp6", None)
         if mx6_st is not None:
-            w_src, sc_src = mx6_st.materialize_mxfp8(swizzle_128x4=False)
-            w_tile4, meta4 = pack_mxfp4(w_src, sc_src)
+            w_tile4, meta4 = _pack_draft_lmhead_mx4(mx6_st)
             n_lh, k_lh, kc = meta4["n"], meta4["k"], meta4["kc"]
         elif lm_head.weight.dtype == torch.bfloat16:
             w_tile4, meta4 = pack_mxfp4_from_bf16(lm_head.weight.data)
@@ -1338,6 +1494,7 @@ def prepare_lmhead_from_dg(method, layer, scale_2d) -> bool:
             layer, scale_2d, is_mx4=False, ref_bf16=lambda x: method.apply(layer, x)
         )
         if armed is not None:
+            _arm_transient_lm_unpack(layer, armed)
             layer._dsv41_gemv = None
             return True
     except Exception as exc:  # noqa: BLE001
@@ -1395,6 +1552,7 @@ def install() -> str:
                             layer, scale_2d, is_mx4=False, ref_bf16=lambda x: method.apply(layer, x)
                         )
                         if armed is not None:
+                            _arm_transient_lm_unpack(layer, armed)
                             layer._dsv41_gemv = None
                             return
                     except Exception as exc:  # noqa: BLE001
@@ -1480,8 +1638,7 @@ def install() -> str:
                             try:
                                 mx6_st = getattr(lm_head, "_dsv41_mxfp6", None)
                                 if mx6_st is not None:
-                                    w_src, sc_src = mx6_st.materialize_mxfp8(swizzle_128x4=False)
-                                    w_tile4, meta4 = pack_mxfp4(w_src, sc_src)
+                                    w_tile4, meta4 = _pack_draft_lmhead_mx4(mx6_st)
                                     n_lh, k_lh, kc = meta4["n"], meta4["k"], meta4["kc"]
                                 elif lm_head.weight.dtype == torch.bfloat16:
                                     w_tile4, meta4 = pack_mxfp4_from_bf16(lm_head.weight.data)

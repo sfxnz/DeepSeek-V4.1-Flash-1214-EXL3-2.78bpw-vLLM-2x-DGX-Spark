@@ -7,7 +7,7 @@
 # - Post-Dec-4 Qwen4 2x-Spark wins:
 #     * In-CUDA-graph Engram AIO overlap (engram_cg_wait.cu + engram_cg_overlap.py, cudaHostAllocMapped + ld.acquire.sys)
 #     * NCCL 2.31.2 support in nccl_eager_twin.py (_NcclConfig23100)
-#     * Rank != 0 --mm-processor-cache-gb 0 (+256 MiB spark2) + DSV41_ASYNC_SCHEDULING=0 A/B toggle (uma_rank_env.py)
+#     * Rank != 0 --mm-processor-cache-gb 0 (+256 MiB worker) + DSV41_ASYNC_SCHEDULING=0 A/B toggle (uma_rank_env.py)
 #
 # Build only after Phase C releases /tmp/inference-hillclimb.lock:
 #   flock /tmp/inference-hillclimb.lock docker build --memory 24g --memory-swap 24g \

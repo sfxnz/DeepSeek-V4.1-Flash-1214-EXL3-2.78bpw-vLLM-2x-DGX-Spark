@@ -11,7 +11,7 @@ The retained sorted list holds EVERY expert tensor alive for the whole load.
 Under GB10 unified memory every dest.copy_(sharded) is an H2D from a pageable
 mmap view; the H2D pins the source pages and the kernel only releases them at
 tensor free. With the full list retained, pins accumulate linearly: measured
-(diag_v5, full 40-layer topology on spark2 GPU) stock peaks ≈27.6 GiB anon+swap
+(diag_v5, full 40-layer topology on worker GPU) stock peaks ≈27.6 GiB anon+swap
 (survives), G8 ≈53.3 GiB (dies at 59.4 GiB in the real boot, ×3 deterministic).
 
 Fix: drain the sorted list IN PLACE while AutoWeightsLoader consumes it - each

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import json
+import mmap
 import os
 from pathlib import Path
 import struct
@@ -29,7 +31,106 @@ def _one_tensor(path, name):
     path.write_bytes(struct.pack("<Q", len(raw)) + raw + struct.pack("<f", 2.0))
 
 
+def _mixed_shard(path, base):
+    header = {"layers.0.text": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
+              "vision.norm.weight": {"dtype": "F32", "shape": [1], "data_offsets": [4, 8]}}
+    raw = json.dumps(header).encode().ljust(base - 8)
+    path.write_bytes(struct.pack("<Q", len(raw)) + raw + struct.pack("<ff", 1.0, 2.0))
+
+
 class VisionIndexTests(unittest.TestCase):
+    @unittest.skipUnless(hasattr(os, "preadv"), "preadv required")
+    def test_headers_cover_short_exact_and_split_windows(self):
+        real_open = os.open
+        chunk = vision._ALIGN
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "mixed.safetensors"
+            for base in (256, chunk, chunk + 1, 2 * chunk + 17):
+                _mixed_shard(path, base)
+                with (
+                    self.subTest(base=base),
+                    mock.patch.object(os, "O_DIRECT", 1 << 29, create=True),
+                    mock.patch.object(os, "open", side_effect=lambda p, flags: real_open(p, os.O_RDONLY)) as direct,
+                    mock.patch.object(vision, "open", side_effect=AssertionError("buffered read"), create=True),
+                    mock.patch.object(vision, "_read_direct_window", wraps=vision._read_direct_window) as read,
+                ):
+                    entry, = vision._vision_plan(folder)
+                    self.assertEqual((entry.name, entry.start, entry.end), ("vision.norm.weight", base + 4, base + 8))
+                    direct.assert_called_once_with(path, os.O_RDONLY | os.O_DIRECT)
+                    windows = [(0, min(base + 8, chunk))]
+                    if base > chunk:
+                        windows.append((chunk, base))
+                    self.assertEqual([c.args[1:] for c in read.call_args_list], windows)
+
+    @unittest.skipUnless(hasattr(os, "preadv"), "preadv required")
+    def test_direct_header_io_failure_retries_complete_buffered_read(self):
+        real_open, real_read = os.open, os.preadv
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "mixed.safetensors"
+            base = vision._ALIGN + 257
+            _mixed_shard(path, base)
+            for failure in ("open", "first", "tail"):
+                def direct(p, flags):
+                    if failure == "open":
+                        raise OSError("direct I/O unavailable")
+                    return real_open(p, os.O_RDONLY)
+
+                def read(fd, buffers, offset):
+                    if failure == "first" or offset:
+                        return 8  # Too short even though the length field could fit.
+                    return real_read(fd, buffers, offset)
+
+                with (
+                    self.subTest(failure=failure),
+                    mock.patch.object(os, "O_DIRECT", 1 << 29, create=True),
+                    mock.patch.object(os, "open", side_effect=direct),
+                    mock.patch.object(os, "preadv", side_effect=read),
+                    mock.patch.object(os, "posix_fadvise", side_effect=OSError, create=True) as advise,
+                ):
+                    entry, = vision._vision_plan(folder)
+                    self.assertEqual((entry.start, entry.end), (base + 4, base + 8))
+                    if hasattr(os, "POSIX_FADV_RANDOM"):
+                        advise.assert_called_once_with(mock.ANY, 0, 0, os.POSIX_FADV_RANDOM)
+
+    @unittest.skipUnless(sys.platform == "linux" and hasattr(os, "O_DIRECT"), "Linux direct I/O required")
+    def test_direct_scan_neither_populates_nor_evicts_header_pages(self):
+        page = mmap.PAGESIZE
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.mincore.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
+
+        def resident(fd):
+            vec = (ctypes.c_ubyte * 16)()
+            with mmap.mmap(fd, len(vec) * page, access=mmap.ACCESS_COPY) as mapping:
+                addr = ctypes.addressof(ctypes.c_ubyte.from_buffer(mapping))
+                self.assertEqual(libc.mincore(addr, len(mapping), vec), 0)
+            return [flag & 1 for flag in vec]
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "mixed.safetensors"
+            _mixed_shard(path, 16 * page)
+            with path.open("rb") as fh:
+                fd = fh.fileno()
+                try:
+                    direct = os.open(path, os.O_RDONLY | os.O_DIRECT)
+                    try:
+                        vision._read_direct_window(direct, 0, 8).close()
+                    finally:
+                        os.close(direct)
+                    # Only this synthetic fixture is cold-started. Leave two warm pages.
+                    os.fsync(fd)
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
+                    for index in (0, 7):
+                        os.pread(fd, 1, index * page)
+                except OSError:
+                    self.skipTest("test filesystem lacks direct I/O or advisory cache control")
+                before = resident(fd)
+                if not any(before) or all(before):
+                    self.skipTest("test filesystem cannot prepare a partially cached fixture")
+                entry, = vision._vision_plan(folder)
+                self.assertEqual(entry.name, "vision.norm.weight")
+                self.assertEqual(resident(fd), before)
+
     def test_bad_mixed_shard_does_not_silently_disappear(self):
         with tempfile.TemporaryDirectory() as folder:
             _one_tensor(Path(folder) / "a.safetensors", "vision.norm.weight")
@@ -233,6 +334,7 @@ class VisionStreamingTests(unittest.TestCase):
     @unittest.skipUnless(hasattr(os, "preadv"), "preadv required")
     def test_late_direct_failure_does_not_replay_first_window(self):
         path = self.folder / "base.safetensors"
+        entries = vision._vision_entries([str(path)])
         real_open = os.open
         real_read = vision._read_direct_window
         calls = []
@@ -250,7 +352,7 @@ class VisionStreamingTests(unittest.TestCase):
             mock.patch.object(os, "O_DIRECT", 1 << 29, create=True),
             mock.patch.object(os, "open", side_effect=lambda p, flags: real_open(p, os.O_RDONLY)),
         ):
-            rows = list(vision.iter_vision_weights_odirect([str(path)]))
+            rows = list(vision._iter_vision_weights(entries))
         self.assertEqual(len(calls), 2)
         self.assertEqual(len(rows), 3)
         self.assertEqual(len(dict(rows)), 3)

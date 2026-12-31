@@ -7,6 +7,7 @@ import statistics
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -21,9 +22,26 @@ def sse(*events):
     ))
 
 
+PROMPT = bench.PHASES["prose"]
+THOUGHT = {"choices": [{"delta": {"reasoning_content": "thinking"}}]}
 CONTENT = {"choices": [{"delta": {"content": "several tokens per chunk"}, "finish_reason": "stop"}]}
 USAGE = {"usage": {"completion_tokens": 4, "prompt_tokens": 30,
                    "prompt_tokens_details": {"cached_tokens": 12}}}
+VERIFIED = {"phase": "prose", "temperature": 1.0, "domain": "prose", "thinking": True,
+            "requested_temperature": 1.0, "effective_temperature": None, "temperature_source": "direct_request",
+            "ignore_eos": False, "reasoning_chunks": 1, "reasoning_only": False}
+
+
+def direct():
+    return urllib.error.HTTPError("http://server/dsv41/render/chat", 404, "", {}, None)
+
+
+def render(temperature=1.0):
+    return io.BytesIO(json.dumps({
+        "thinking": True, "fallback_reason": None, "image_count": 0, "max_tokens": 200,
+        "prompt_token_ids": list(range(30)),
+        "sampling": {"temperature": temperature, "max_tokens": 200, "ignore_eos": False},
+    }).encode())
 
 
 class DistinctDecodeTests(unittest.TestCase):
@@ -36,49 +54,102 @@ class DistinctDecodeTests(unittest.TestCase):
                 self.assertEqual(bench.panel(phase, c), large[:c])
 
     def test_repeated_prompt_rejected_before_requests(self):
-        with mock.patch.object(bench, "stream_one") as request:
+        with mock.patch.object(bench, "prepare_request") as request:
             with self.assertRaises(ValueError):
-                bench.wave("unused", "model", ["text", "text"], 200, 2)
+                bench.wave("unused", "model", [PROMPT, PROMPT], 200, 2)
             request.assert_not_called()
 
     def test_strict_uses_first_send_to_last_finish_and_counts_all_tokens(self):
         # Staggered requests finish out of slot order, after different token counts.
-        def stream(url, model, prompt, max_tokens, ignore_eos):
-            self.assertFalse(ignore_eos)
-            start, end, n = {"a": (100, 110, 101), "b": (101, 108, 59)}[prompt]
-            return {"_start": start, "_end": end, "ttft_s": 2, "completion_tokens": n}
+        prompts = bench.panel("prose", 2)
 
-        with mock.patch.object(bench, "stream_one", stream):
-            rows, wall, adjusted = bench.wave("unused", "model", ["a", "b"], 200, 2)
+        def stream(url, prompt, max_tokens, phase, prepared):
+            slot = prompts.index(prompt)
+            self.assertEqual(phase, "prose")
+            self.assertEqual(prepared[1]["requested_temperature"], 1.0)
+            start, end, n = [(100, 110, 101), (101, 108, 59)][slot]
+            return {**VERIFIED, "_start": start, "_end": end, "ttft_s": 2, "completion_tokens": n}
+
+        with mock.patch.object(bench, "_stream_prepared", stream), \
+                mock.patch.object(bench.urllib.request, "urlopen", side_effect=[direct(), direct()]):
+            rows, wall, adjusted = bench.wave("http://server/v1/chat/completions", "model", prompts, 200, 2)
         self.assertEqual([r["slot"] for r in rows], [0, 1])
         self.assertEqual(wall, 10)
         self.assertEqual(bench.wall_rate(rows, wall), 16)
         self.assertEqual(adjusted, (100 + 58) / 8)
 
-    def test_uses_usage_not_chunks_and_omits_temperature_for_model(self):
+    def test_repeated_body_renders_once_before_streams_and_mixed_panels_stop(self):
+        url = "http://server/v1/chat/completions"
+        prompts = bench.panel("prose", 2)
+        with mock.patch.object(bench.urllib.request, "urlopen", side_effect=direct()) as render_call:
+            def stream(*args):
+                self.assertEqual(render_call.call_count, 1)
+                return {**VERIFIED, "_start": 1., "_end": 3., "ttft_s": .5, "completion_tokens": 4}
+
+            with mock.patch.object(bench, "_stream_prepared", stream):
+                rows, _, _ = bench.wave(url, "model", PROMPT, 200, 2)
+            self.assertEqual(len(rows), 2)
+        for other in (render(0.8), direct()):
+            with mock.patch.object(bench.urllib.request, "urlopen", side_effect=[render(), other]), \
+                    mock.patch.object(bench, "_stream_prepared") as stream, self.assertRaises(RuntimeError):
+                bench.wave(url, "model", prompts, 200, 2)
+            stream.assert_not_called()
+
+    def test_uses_usage_not_chunks_and_forwards_upper_temperature_bound(self):
         with mock.patch.object(bench.urllib.request, "urlopen",
-                               return_value=sse(CONTENT, USAGE, "[DONE]")) as call:
-            row = bench.stream_one("http://server", "model", "prompt", 200, False, None)
+                               side_effect=[direct(), sse(THOUGHT, CONTENT, USAGE, "[DONE]")]) as call:
+            row = bench.stream_one("http://server", "model", PROMPT, 200, temperature=1.0)
         body = json.loads(call.call_args.args[0].data)
-        self.assertNotIn("temperature", body)
+        self.assertEqual(body["temperature"], 1.0)
+        self.assertIs(body["chat_template_kwargs"]["thinking"], True)
         self.assertFalse(body["ignore_eos"])
         self.assertEqual(row["completion_tokens"], 4)
         self.assertEqual(row["cached_tokens"], 12)
-        self.assertEqual(row["chunks"], 1)
+        self.assertEqual(row["chunks"], 2)
         self.assertEqual(row["flags"], [])
 
     def test_bad_streams_cannot_score(self):
         for lines in (
-            (CONTENT, USAGE),  # Truncated before [DONE].
-            (CONTENT, "[DONE]"),  # Missing usage.
-            (CONTENT, {"error": {"message": "generation failed"}}, USAGE, "[DONE]"),
-            (CONTENT, {"usage": {"prompt_tokens": 8, "completion_tokens": 201}}, "[DONE]"),
-            ({"choices": [{"delta": {"content": "abc"}}]}, USAGE, "[DONE]"),
+            (THOUGHT, CONTENT, USAGE),  # Truncated before [DONE].
+            (THOUGHT, CONTENT, "[DONE]"),  # Missing usage.
+            (THOUGHT, CONTENT, {"error": {"message": "generation failed"}}, USAGE, "[DONE]"),
+            (THOUGHT, CONTENT, {"usage": {"prompt_tokens": 8, "completion_tokens": 201}}, "[DONE]"),
+            (THOUGHT, {"choices": [{"delta": {"content": "abc"}}]}, USAGE, "[DONE]"),
+            (CONTENT, USAGE, "[DONE]"),  # The server silently ignored the thinking switch.
+            ({"choices": [{"delta": {"reasoning": "  "}}]}, CONTENT, USAGE, "[DONE]"),
+            ({"choices": [{"delta": {"reasoning_content": 1}}]}, CONTENT, USAGE, "[DONE]"),
+            (THOUGHT, {"choices": [{"delta": {}, "finish_reason": "stop"}]}, USAGE, "[DONE]"),
+            (CONTENT, {"usage": {**USAGE["usage"], "completion_tokens_details": {"reasoning_tokens": 1}}},
+             "[DONE]"),  # A bare counter cannot replace observed reasoning.
         ):
             with self.subTest(lines=lines), mock.patch.object(
-                bench.urllib.request, "urlopen", return_value=sse(*lines)
+                bench.urllib.request, "urlopen", side_effect=[direct(), sse(*lines)]
             ), self.assertRaises(RuntimeError):
-                bench.stream_one("http://server", "model", "prompt", 200, False)
+                bench.stream_one("http://server", "model", PROMPT, 200)
+
+    def test_gateway_rejects_fallback_and_missing_or_contradictory_reasoning_usage(self):
+        for gateway, count in (("fallback", 1), ("api", None), ("api", True), ("api", 0),
+                               ("api", -1), ("api", 5), ("api", "1"), (None, 0)):
+            usage = dict(USAGE["usage"])
+            if count is not None:
+                usage["completion_tokens_details"] = {"reasoning_tokens": count}
+            reply = sse(THOUGHT, CONTENT, {"usage": usage}, "[DONE]")
+            reply.headers = {"x-dsv41-gateway": gateway}
+            with self.subTest(gateway=gateway, count=count), mock.patch.object(
+                bench.urllib.request, "urlopen", side_effect=[render() if gateway else direct(), reply]
+            ), self.assertRaises(RuntimeError):
+                bench.stream_one("http://server", "model", PROMPT, 200)
+
+    def test_length_limited_reasoning_is_marked_and_text_is_never_saved(self):
+        finish = {"choices": [{"delta": {}, "finish_reason": "length"}]}
+        with mock.patch.object(bench.urllib.request, "urlopen",
+                               side_effect=[direct(), sse(THOUGHT, finish, USAGE, "[DONE]")]):
+            row = bench.stream_one("http://server", "model", PROMPT, 4)
+        self.assertTrue(row["reasoning_only"])
+        self.assertEqual(row["reasoning_chunks"], 1)
+        self.assertEqual(row["flags"], [])
+        self.assertNotIn("reasoning_content", row)
+        self.assertNotIn("reasoning", row)
 
     def test_output_and_host_diagnostics(self):
         self.assertIn("loop", bench.output_flags("one two three four " * 20))
@@ -122,7 +193,7 @@ class DistinctDecodeTests(unittest.TestCase):
         def fake_wave(url, model, prompts, max_tokens, c, **kwargs):
             calls.append(c)
             wall = len(calls)
-            rows = [{"slot": i, "completion_tokens": 20, "decode_s": 2,
+            rows = [{**VERIFIED, "phase": "prose_long", "slot": i, "completion_tokens": 20, "decode_s": 2,
                      "decode_tok_s": 9.5, "ttft_s": 0.1, "finish_reason": "stop",
                      "wave_max_running": c, "flags": []} for i in range(c)]
             return rows, wall, 19 * c / (wall - 0.1)
@@ -143,6 +214,13 @@ class DistinctDecodeTests(unittest.TestCase):
             receipts = [json.loads(line) for line in output.read_text().splitlines()]
         self.assertEqual(calls, [c for c in (1, 4, 8, 16) for _ in range(7)])
         self.assertEqual(len(receipts), 24)
+        for record in rows + receipts:
+            self.assertEqual(record["domain"], "prose")
+            self.assertEqual(record["temperature"], 1.0)
+            self.assertEqual(record["temperature_source"], "direct_request")
+            self.assertIsNone(record["effective_temperature"])
+            self.assertEqual(record["phase"], "prose_long")
+            self.assertIs(record["thinking"], True)
         for i, row in enumerate(rows):
             c = row["concurrency"]
             self.assertFalse(row["ignore_eos"])
@@ -156,10 +234,14 @@ class DistinctDecodeTests(unittest.TestCase):
         def fake_urlopen(req, timeout):
             if isinstance(req, str):
                 return io.BytesIO(b"")
+            if req.full_url.endswith("/dsv41/render/chat"):
+                raise direct()
             body = json.loads(req.data)
             self.assertFalse(body["ignore_eos"])
-            self.assertEqual(body["temperature"], 0)
+            self.assertEqual(body["temperature"], 1.0)
+            self.assertIs(body["chat_template_kwargs"]["thinking"], True)
             return sse(
+                THOUGHT,
                 {"choices": [{"delta": {"content": "repeat " * 100}, "finish_reason": "stop"}]},
                 {"usage": {"prompt_tokens": 35, "completion_tokens": 100}},
                 "[DONE]",

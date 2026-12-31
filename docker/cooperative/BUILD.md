@@ -162,17 +162,12 @@ EXL3 GEMMs in flight on different streams deadlock (her boots 11-14,
 capture (runtime.py:80-82 asserts not stream-capturing; README table).
 No retry after a partial CUDA launch failure - it raises (runtime.py:149-151).
 
-### (e) Her measured claims + caveats
+### (e) Upstream prefill and caveats
 
-Claims (docs/cooperative-moe.md:26-34, paired A/B, TP2, 600k ctx, DSpark k=3):
+The upstream prefill test used TP2, 600K context and DSpark k=3 (docs/cooperative-moe.md, lines 26 to 34).
 
 | Workload | Stock | Coop | Δ |
 |---|---:|---:|---:|
-| Poetry decode (3-seed median) | 23.62 | 29.26 tok/s | **+23.9%** |
-| Coding decode (3-seed median) | 38.76 | 42.96 | +10.8% |
-| Incident reasoning (3-seed median) | 31.92 | 41.26 | +29.3% |
-| Reference C1 (greedy, 1 pass) | 31.45 | 40.23 | +27.9% |
-| Reference C2 combined (2 streams) | 45.87 | 61.06 | +33.1% |
 | Uncached 32K prefill | 1137.76 | 1135.35 | −0.2% (unchanged) |
 
 Caveats (same doc): stock reference had **one** repetition vs three for coop
@@ -273,10 +268,10 @@ stock overlay + footer; her `test_dispatch.py` →
 `{'status': 'pass', 'checks': 113}`; ptxas log shows all kernels compiled
 for `sm_121a`, 0 spill stores/loads on the rot kernel.
 
-Re-shipping to spark2 (when the coop boot is scheduled): her
+Re-shipping to worker (when the coop boot is scheduled): her
 `IMAGE_SHIP=rsync` path (quickstart §2 uses `docker pull` on both nodes -
 coop-e1 is local-only, so ship the tar:
-`docker save coop-e1 | ssh spark2 docker load`).
+`docker save coop-e1 | ssh -- "$WORKER_HOST" docker load`).
 
 ---
 

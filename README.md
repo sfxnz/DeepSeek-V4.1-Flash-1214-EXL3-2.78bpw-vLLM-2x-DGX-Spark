@@ -4,49 +4,57 @@
 
 # DeepSeek-V4.1-Flash-1214 EXL3 on 2x DGX Spark
 
-Serve [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) across two NVIDIA DGX Spark (GB10) nodes at tensor-parallel 2 using vLLM, Blackwell `sm_121a` kernels, DSpark speculative decoding, and the full DeepSeek API gateway (Chat Completions, Anthropic Messages, OpenAI Responses, tool calls, vision, reasoning).
-
-| Metric | Round 48 Default (`sm_121a`) | Notes |
-|---|---|---|
-| **C1 / C4 Decode** | **39.6 tok/s** C1 / **73.1 tok/s** C4 agg (`20.1 tok/s`/stream) | `:8000` gateway, Sparkline `0my1qry287mk` (`T=0.8`, Thinking On, `swap=0`, TTFT `317.8 ms`) |
-| **Cold Prefill (`pp_novel`)** | **2,951 / 4,398 / 5,000 / 4,961 tok/s** | 4K / 16K / 64K / 128K (`4,999.5` at 64K) |
-| **4x500K Packed KV Pool** | **3.50-3.75 GiB** (`swap=0`) | `81,556-87,381` pages, `4/4` exact 65K needle |
-| **Cold Startup (with warmup)** | **50.70 s** (`50.7-54.8 s`) | `-46.9%` vs stock (`100.1 s`) |
-| **Quality & Gateway Gates** | **PASS** (`70/70` gateway, `6/6` needle, `24/24` tools) | `nll=0.147926`, `vision=Red`, lossless |
+Serve [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) across two NVIDIA DGX Spark (GB10) nodes at tensor-parallel 2 using vLLM, DSpark speculative decoding, and the full DeepSeek API gateway (Chat Completions, Anthropic Messages, OpenAI Responses, tool calls, vision, reasoning).
 
 - **Weight pack:** [sfxnz/DeepSeek-V4.1-Flash-1214-EXL3](https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3) @ `72eafca558ce82ae241ee81e9937a64e843ce26c` (`main`, 2.780 bpw per-expert mixed-K {2,3,4} EXL3 MCG routed experts via ExLlamaV3 v1.7.4 `scaled_hessian=True` + on-manifold Hessians for layers 20 to 39, source BF16 `lm_head` with online MXFP8 toggle, NVMe Engram)
 - **Image:** `dsv41-flash-exl3-sm121:e23-1214` | **Served model:** `deepseek-ai/DeepSeek-V4.1-Flash-1214`
 - **Ecosystem:** [Sparkline](https://github.com/sfxnz/sparkline) (companion benchmark and cluster monitoring dashboard) | [spark-recipes](https://github.com/sfxnz/spark-recipes) (DGX Spark recipe index)
+- The [historical measurements](docs/BASELINE_1214.md) used an earlier build. The latest development checks used a smaller cache and missed the [source quality target](docs/PROSE_GATE.md). The 3.5 GiB default and four simultaneous 500K sessions still need end-to-end validation on this revision.
 
 ## Quick Start
+
+**Upgrading an existing server?** Run `./stop.sh` from the checkout that started it before you upgrade. Older servers cannot send the shutdown confirmation that this version requires. Set `WORKER_HOST` to the worker's SSH destination before starting the new version.
+
+Both nodes check memory before launch. The mapped Engram wait is off by default. Duplicate cache recycling, ordered indexing and the [compact memory profile](docs/compact.md) remain opt-in.
 
 The default branch is `main`. When testing a pull request, check out its branch before launch. On the head node, check the memory budget on both hosts before running `./run.sh`. The historical 6 GiB KV pool can exceed the memory available on a shared head. The [memory notes](#memory--kv-cache) distinguish the planner count from tested workload sizes.
 
 ```bash
 git clone https://github.com/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark.git
 cd DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark
+export WORKER_HOST="your-worker-ssh-alias"
 ./run.sh
 ```
 
 On the first launch, `./run.sh` performs these steps.
-1. Builds `dsv41-flash-exl3-sm121:e23-1214` on the head node (`docker/Dockerfile.e23`, layered on `e22-perf7`) and streams it to the worker. Set `AUTO_BUILD_IMAGE=0` to disable auto-build/sync.
+1. Builds `dsv41-flash-exl3-sm121:e23-1214` on the head node and streams it to the worker. The build uses the pinned base in `docker/Dockerfile` unless the cached `e22-perf7` image has the expected KV planner label. Set `AUTO_BUILD_IMAGE=0` to disable auto-build/sync.
 2. Downloads the `2.780 bpw` per-expert mixed-K weight pack on both nodes via `hf` with xet enabled (`SKIP_DOWNLOAD=1` skips downloads).
 3. Downloads and sha256-verifies the pinned `deepseek-recipe` 0.2.0 API gateway wheel on the head node.
 4. Launches TP=2 vLLM (on `127.0.0.1:8001`) + the DeepSeek API gateway (on `0.0.0.0:8000`), audits every patch, and runs warmup.
 
 ### Prerequisites
 - Two DGX Spark nodes with exclusive GPUs, Docker, and `hf` (or `huggingface-cli`) installed on both nodes.
-- Passwordless SSH from head to worker (`WORKER_HOST`) and ~450 GB free disk per node.
-- Direct ConnectX link up between the two nodes. Set `HEAD_IP` and `WORKER_HOST` for your pair. Check `IFACE=enp1s0f1np1`, and dual-rail RoCE `HCA=rocep1s0f1,roceP2p1s0f1` (`NCCL_CROSS_NIC=0`). Export those variables before `./run.sh` if your fabric differs (check active `(Up)` devices with `ibdev2netdev`).
+- Passwordless SSH from head to worker (set `WORKER_HOST`) and ~450 GB free disk per node.
+- Direct ConnectX link up between the two nodes. Set `HEAD_IP` to the head fabric address and `WORKER_HOST` to the worker SSH alias. The example uses `IFACE=enp1s0f1np1` and dual-rail RoCE `HCA=rocep1s0f1,roceP2p1s0f1` (`NCCL_CROSS_NIC=0`). Export those variables before `./run.sh` if your fabric differs (check active `(Up)` devices with `ibdev2netdev`).
+
+The head supplies `ROLE=worker` to the remote process. A local launch also
+selects the worker if its short hostname exactly matches the configured SSH
+host after removing the optional username. For an alias, start a manual worker with
+`ROLE=worker ORCHESTRATE=0` if the chosen configuration permits separate launches.
+Use the same local settings to stop a manual worker. For automatic launches,
+keep the recorded worker destination unchanged until both ranks have stopped.
+
+The head uses the first IPv4 address on `IFACE` unless you set `HEAD_IP`.
+The worker uses the route to that address on `IFACE`, then falls back to the
+first IPv4 address on that interface. Set `HEAD_IP` on a manual worker.
 
 ### Verify and Stop
 
 ```bash
 python3 smoke_chat.py
 python3 smoke_vision.py
+python3 bench_decode.py --phase prose --concurrency 1
 ```
-
-Stop a running server from its original checkout before upgrading. The new stop script requires a confirmation that older servers cannot send.
 
 Use the same checkout on the head node to stop both ranks and the gateway. The stop script restores custom container names from the launch record. It drains the gateway, rejects new direct requests with HTTP 503, then waits for active requests. A speculative batch can outlive the last client reply. Before signaling either rank, the script asks the engine to finish its pending batches and synchronize both devices. If the engine fails to confirm completion or `STOP_TIMEOUT` expires, admission stays closed. Check the remaining work and repeat the stop command after it finishes.
 
@@ -56,52 +64,53 @@ Use the same checkout on the head node to stop both ranks and the gateway. The s
 
 [Reproduce 71 gateway checks, 37 vision checks and 11 parallel tool and schema checks](docs/GATEWAY_PROOF.md) on an isolated local server. The [GB10 measurements and 1214 checks](docs/GB10_1214.md) cover distinct clients through C16, measured hardware limits, image order, tools, retrieval and open quality issues.
 
-## Performance on two DGX Sparks (Round 48 Blackwell sm_121a Breakthroughs)
+## Performance on two DGX Sparks
 
-Measured on two NVIDIA DGX Spark (GB10, `sm_121a`, `2,184-2,190 MHz` managed clock lock, ConnectX-7 RoCE) using the default `e23-1214` stack (`B6144`, `3.50-3.75 GiB` packed KV, `swap=0`). See [Round 48 breakthrough receipts](docs/ROUND48_BREAKTHROUGH.md) for full methodology, kernel breakdown, and qualification gates.
+[Round 48](docs/ROUND48_BREAKTHROUGH.md) measured the e23-1214 build with two GB10 GPUs. The cold prefill test used distinct text at the direct model endpoint. Startup included vision warmup.
 
-| Metric | Stock `e23-1214` Baseline | Round 48 Default (`sm_121a` Breakthroughs) | Delta |
-|---|---:|---:|---:|
-| **C1 / C4 Decode (`:8000`)** | *Suppressed (non-canonical)* | **`39.6 tok/s` C1 / `73.1 tok/s` C4 agg** (`T=0.8`, Thinking On, `0my1qry287mk`, `swap=0`, TTFT `317.8 ms`) | **verified** |
-| **Cold Prefill 4K / 16K / 64K / 128K (`pp_novel`)** | `2,711 / 3,721 / 4,273 / N/A tok/s` | **`2,951 / 4,398 / 5,000 / 4,961 tok/s`** (`4,999.5` at 64K) | **`+8.9% / +18.2% / +17.0%`** |
-| **Cold Startup (with full warmup incl. vision)** | `100.1 s` (`95.5 s` ready) | **`50.7 - 54.8 s`** | **`-46.9%`** |
-| **4x500K Packed KV Pool & Residency** | `6.0 GiB` | **`3.50-3.75 GiB` (`81,556-87,381` pages >= `79,393` for 4x500K)**, `4/4` exact 65K needle, `swap=0` | **`-2.5 GiB` UMA** |
-| **Quality, Tools, Vision & API Gateway** | `nll=0.1479`, `tools 24/24` | **PASS** (`nll=0.147926`, `tools 24/24`, `needle 6/6`, `vision=Red`, `70/70` live gateway checks) | **lossless** |
+| Historical measurement | Result |
+|---|---:|
+| Cold prefill at 4K, 16K, 64K and 128K | 2,951 / 4,398 / 5,000 / 4,961 tokens per second |
+| Startup with warmup | 50.7 to 54.8 s |
+| Packed cache per rank | 3.50 GiB, 81,555 pages including one reserved page |
+| Concurrent retrieval | 4/4 exact at 47,641 input tokens per request |
+
+The historical quick check measured 0.147926 nats per token against a reconstructed pack. Its reported difference of +0.00206 exceeds the current +0.002 limit. The [paired prose check](docs/PROSE_GATE.md) uses the released source weights and verifies each repeat. The short retrieval test does not qualify four 500,000-token sessions.
+
+### Sampled prose
+
+[Sparkline run 0my1qry287mk](evidence/manifest.json) requested temperature 0.8 with thinking on. This run did not log the effective temperature. The gateway served up to 256 output tokens per client. The [per-level records](evidence/0my1qry287mk.json) include token counts from the server. Per-stream rates use the arithmetic mean. Aggregate rates use the overlapping wall time.
+
+<!-- BEGIN generated measured from recipe.yaml - edit recipe.yaml and run kit/render.py -->
+| Phase | Concurrency | Decode tok/s (mean per stream) | Aggregate tok/s | TTFT p50 |
+|---|---|---:|---:|---:|
+| prose | 1 | 39.6 | 39.6 | 0.3178 s |
+| prose | 2 | 30.4 | 59.6 | 0.3467 s |
+| prose | 3 | 24.4 | 69.7 | 0.3943 s |
+| prose | 4 | 20.1 | 73.1 | 0.6929 s |
+<!-- END generated measured -->
 
 ### Key Blackwell sm_121a Breakthroughs
 
-1. **Native `sm_121a` MXFP6 E2M3 (4+2-bit) + MXFP4 E2M1 Dense GEMV (`dense_gemv_mxfp6.cu`):** Single contiguous lane-aligned kblock tile with `S=2` CTA staging and PDL (`215-276 GB/s` cold DRAM = 96% BW SOL, `38.9-39.2 dB` SQNR vs BF16, saving `~2.6 GiB/rank` UMA) plus `uint4` 128B-line unpack (`255 GB/s`).
+1. **Native `sm_121a` MXFP6 E2M3 (4+2-bit) + MXFP4 E2M1 Dense GEMV (`dense_gemv_mxfp6.cu`):** Single contiguous lane-aligned kblock tile with `S=2` CTA staging and PDL (`215-276 GB/s` cold DRAM = 96% BW SOL, `38.9-39.2 dB` SQNR vs BF16, saving about `2.6 GiB/rank` UMA) plus `uint4` 128B-line unpack (`255 GB/s`).
 2. **Zero-Split-K CUDA BF16->FP32 Warp Router GEMV (`router_gemv_cuda.cu`):** Replaces Triton `mm_f32_split` for `M<=8` (`1.06 ms` vs `2.84 ms` = `2.68x` faster, CUDA-graph-safe) and delegates `M>=9` to cuBLAS (`0.97 ms`).
 3. **cuDNN SM120 Non-2048 L2-Thrash Subtiling (`prefill_mxfp8_cudnn.py`, `prefill_cudnn_fast.py`):** Subtiles `M > 2048` into `M=2048` power-of-2 subtiles for `engram_wkv` (`3.34x`, `18.96 -> 5.55 ms`) and `wo_b` (`1.49x`), bit-exact with zero extra RAM.
 4. **TP-Symmetric SWA FP8 AllGather + `qkv_a` Handoff (`mhc_prefill_rs2.py`, `prefill_cudnn_fast.py`):** Halves RoCE AllGather payload across 26 SWA layers and supports arbitrary non-256-aligned chunks via `flashinfer.block_scale_interleave`.
-5. **Hybrid `gu64+gu128` MoE Prefill + `rv17b` Phase A + MLA `FAST_MODE` (`moe_prefill_tc.*`, `mla_prefill_fused_f8.*`):** Two-worklist zero-spill dispatch (`<=64` -> `gu64`, `>64` -> `gu128` `slab=16`), empty-bucket `K`-mask skip, and FP16 QK MMA + `uint4` SMEM rope MLA (`1.4x-2.0x` faster).
-6. **UMA-Safe Post-Load `kv_prealloc` (`kv_prealloc.py`, `drop_page_cache.py`):** Arms `_wrap_zeros()` after `orig_load()` plus post-load `gc.collect(); torch.cuda.empty_cache()` reclaim, eliminating the KV-allocation watchdog spike.
+5. **MoE prefill.** The reference e23 build uses 64-row tiles. Set `DSV41_MOE_PREFILL_GU128=1` to request the mixed 64/128-row kernel. Mode 2 forces 128 rows. Verify the self-check on both ranks.
+6. **KV allocation.** `kv_prealloc.py` checks the reserve before loading weights. The supported V2 worker hands one early allocation to the cache planner. Set `DSV41_KV_PREALLOC_BYTES=0` to allocate after planning.
 
-## Historical performance on two DGX Sparks
 
-The e23-1214 receipts predate this branch. The two GPUs ran at 2,177 to 2,184 MHz with `KV_CACHE_MEMORY=6442450944`, `DSV41_LMHEAD_MXFP8=1` and `DSV41_VISION_RANK0_ONLY=0`. [The original logs](docs/BASELINE_1214.md) cover three runs per decode cell. The short prose test forced generation past EOS at token 80. Treat `prose_long` as the more representative 200-token workload.
+### Measure distinct clients
 
-| Metric | `e23-1214` (2.780 bpw per-expert MCG) |
-|---|---|
-| **Decode** | *Suppressed; all public decode numbers require Non-Greedy Prose (`T=0.7-1.0`, Thinking On).* |
-| **Cold Prefill** (`WARMUP=1`, `pp_novel`, 4K / 16K / 64K) | **2,711.1 / 3,721.0 / 4,272.8 tok/s** (64K peak **4,407.1 tok/s**) |
-| **Short-Prompt Cold TTFT** (`:8000` gateway / `:8001` vLLM) | **80.1 ms / 83.5 ms** |
-| **KV planner** (500K window, chunk size 8192) | **2,278,965 tokens** with a 6 GiB FP8 pool. The four-stream soak tested 256K per stream. |
-| **Startup to readiness** (host page cache cleared) | **95.5 s** without warmup and **100.1 s** with warmup. These timings exclude the first user response. |
-| **Historical quality checks** | Smoke passed 9/9. API checks recorded zero violations. Estimated served KL was **0.018067**, above 0.01. |
+Keep the gateway on for end-to-end numbers. The command below measures six synchronized waves per client count with natural EOS and a 200-token budget. The JSONL reports total tokens divided by full wall time, per-stream decode, acceptance counters, output fingerprints, TTFT, observed scheduler concurrency and host load. Use the same settings on each side of a comparison.
 
-<!-- BEGIN generated measured from recipe.yaml - edit recipe.yaml and run kit/render.py -->
-| Phase | Concurrency | Decode tok/s (median per stream) | Aggregate tok/s | TTFT p50 |
-|---|---|---:|---:|---:|
-| prose_t08_think_on | 1 | 39.6 | 39.6 | 0.318 s |
-| prose_t08_think_on | 2 | 30.4 | 59.6 | 0.347 s |
-| prose_t08_think_on | 3 | 24.4 | 69.7 | 0.394 s |
-| prose_t08_think_on | 4 | 20.1 | 73.1 | 0.693 s |
-<!-- END generated measured -->
+The default scheduler has four slots. Extra clients can queue. Before reporting eight or sixteen active requests, check the scheduler setting and the observed `max_running` value in each wave. A missing value leaves concurrency unverified.
 
-### Benchmark decode (canonical protocol)
-
-Keep the gateway on for end-to-end numbers and benchmark decode with [Sparkline](https://github.com/sfxnz/sparkline) using **Non-Greedy Prose (`T = 0.7-1.0`, Thinking On)** with distinct prompts across concurrency levels. Do not publish greedy (`T = 0`), `thinking = false`, `code`, or `structured` decode numbers as speed metrics.
+```bash
+python3 bench_decode.py --url http://127.0.0.1:8000/v1/chat/completions \
+  --phase prose_long --distinct --concurrency 1 4 8 16 \
+  --runs 6 --max-tokens 200 --jsonl /tmp/dsv41-prose.jsonl
+```
 
 ## API & Thinking
 
@@ -115,9 +124,21 @@ Port `8000` serves the DeepSeek API via `dsv41-api-gateway` (`deepseek-recipe` 0
 
 - **Thinking:** Off by default. Enable per request with `"thinking": {"type": "enabled"}` (or `chat_template_kwargs`).
 - **Reasoning effort:** `minimal`/`low` = 50, `medium`/`high`/`xhigh` = 75 (default when thinking is on), `ultra`/`max` = 100.
-- **Fallback:** vLLM-only fields (`structured_outputs`, `guided_*`, `prompt_logprobs`, etc.) pass through to vLLM automatically (`x-dsv41-gateway: fallback`; set `DSV41_GATEWAY_STRICT=1` to disallow fallback).
-- **Concurrency** defaults to four running requests (`MAX_NUM_SEQS=4`). Each 500,000-token window (`MAX_MODEL_LEN=500000`) includes the chat template, image positions and generated tokens. Further requests can queue. The shared KV pool has room for four such reservations in the planner. The longest recorded four-way soak used 256K per request.
-- **Prefill and graphs** use `MAX_NUM_BATCHED_TOKENS=8192` (`2048` is the override for long prompts with `DSV41_PREFILL_EMPTY_CACHE_TOKENS=0`) and `DSV41_GRAPH_CONCURRENCY=1-4`. For eight or sixteen active requests, launch with `MAX_NUM_SEQS=8` or `MAX_NUM_SEQS=16` and size the shared pool for their actual lengths. Other slot counts also work. Uncaptured shapes use a compatible bucket or run eager. See [the two-node diagnostic](docs/TP2_DIAGNOSTICS.md#launch) for tiered C8/C16 graphs. Check unified memory on both hosts with `free -h`.
+- **Fallback** forwards the original request to vLLM for fields such as `structured_outputs`, `guided_json` and `prompt_logprobs`. Unsupported template options and grammars the gateway cannot enforce also use this path. Look for `x-dsv41-gateway: fallback` on the response.
+- **Strict mode** returns request conversion, tokenization and image processing errors directly when `DSV41_GATEWAY_STRICT=1`. Explicit fallback stays enabled. Context limits and missing declarations for required tools can produce errors in either mode.
+- **Media URLs** follow the gateway destination filter when `DSV41_GATEWAY_BLOCK_PRIVATE_URLS=1`. The native image path checks destinations and redirects. With that filter enabled, the proxy rejects recognized HTTP and HTTPS media URLs, including public URLs, with HTTP 400.
+- **Concurrency** defaults to four running requests (`MAX_NUM_SEQS=4`). Each 500,000-token window (`MAX_MODEL_LEN=500000`) includes the chat template, image positions and generated tokens. Further requests can queue. The four slots share the cache. Long requests can queue or trigger preemptions. Verify simultaneous residency with the workload below.
+- **Prefill and graphs** use `MAX_NUM_BATCHED_TOKENS=6144` (`2048` is the override for long prompts with `DSV41_PREFILL_EMPTY_CACHE_TOKENS=0`) and `DSV41_GRAPH_CONCURRENCY=1-4`. For eight or sixteen active requests, launch with `MAX_NUM_SEQS=8` or `MAX_NUM_SEQS=16` and size the shared pool for their actual lengths. Other slot counts also work. Uncaptured shapes use a compatible bucket or run eager. See [the two-node diagnostic](docs/TP2_DIAGNOSTICS.md#launch) for tiered C8/C16 graphs. Check unified memory on both hosts with `free -h`.
+
+### Verify the sampling settings
+
+The native chat converter can change the sampling temperature. With
+`deepseek-recipe` 0.2.0 and thinking enabled, a request for 0.8 rendered
+as 1.0 on this build. The prose benchmark requests 1.0 by default. It
+checks `/dsv41/render/chat` before timing, verifies the gateway header and
+compares the returned prompt count with the rendered count. Each record
+distinguishes the request from the rendered temperature. A direct listener
+without this route records the effective setting as unknown.
 
 ### Image token accounting
 
@@ -128,6 +149,20 @@ For explicit `detail: low`, deepseek-recipe 0.2.0 resizes in storage order and d
 `DSV41_VISION_NO_PAD=auto` selects the reference layout for `MODEL=sfxnz/DeepSeek-V4.1-Flash-1214-EXL3` and `MODEL=deepseek-ai/DeepSeek-V4.1-Flash-1214`. Other model IDs keep the old alignment. Set `DSV41_VISION_NO_PAD=1` for a renamed 1214 snapshot or `0` to reproduce the old behavior. `run.sh` passes the same setting to both ranks and the gateway. A separately launched gateway defaults to legacy accounting unless given `--vision-no-pad 1`.
 
 ## Memory & KV Cache
+
+Both launchers default to a 4 GiB reserve per host (`DSV41_UMA_SOFT_GIB=4`).
+The startup checks cover known pending allocations. Runtime scratch, graph
+capture and other processes can consume more. Watch both hosts during use.
+The [compact preset](docs/compact.md) also enables allocation pacing.
+
+The verified e23 TP2 launch checks whether its packed FP8 pool can admit one
+full request. For example, 500,000 tokens with 4,096 batched rows and
+asynchronous scheduling need 25,170 blocks plus the shared null block.
+Each rank needs at least 1,159,879,680 bytes in this configuration.
+Offline validation models the reference image. Live launches check the
+image ID or the planner label before rejecting a shortfall. Custom
+layouts defer to vLLM. Concurrent requests can
+share scratch space. Test the full workload before claiming residency.
 
 For the 1214 mixed-K pack, leave `DSV41_FAST_LOAD=1`,
 `DSV41_MOE_PREFILL_TC=1`, `DSV41_MOE_PREFILL_FP8=1` and `DSV41_PATCH_STRICT=1`
@@ -144,6 +179,35 @@ execution on both ranks. Neither choice reduces `MAX_NUM_SEQS`. Explicit
 The strict audit checks the ordered expert widths in all routed layers
 on both ranks using native P2B or, for an explicit opt-out, eager dispatch.
 
+If a strict audit fails after readiness, the launcher closes admissions
+and requests a synchronized stop. A blocked request leaves the ranks in
+place. Check the logs and retry `./stop.sh` after requests finish.
+
+The sparse indexer keeps the query path during graph capture. An eager
+short prompt can skip ranking when all compressed tokens fit.
+Mapped Engram replay defaults to off. With `DSV41_ENGRAM_CG_OVERLAP=1`,
+the host joins both parallel reads before full graph replay. The CUDA
+kernel waits for a ready flag without a timeout. Keep this experimental
+mode off when reliable shutdown matters.
+
+Set `DSV41_ORDERED_INDEX=1` to test ascending local attention indices on the
+TP2 DSpark profile. This option defaults to off. It requires adaptive
+verification, 64-token blocks, CUDA graphs, `WARMUP=1` and `AUDIT=strict`.
+The check preserves every selected ID. For up to 512 visible compressed
+entries it orders the full prefix and keeps the padding. For longer histories
+it sorts the 512 selected IDs only when each is distinct and in range.
+Malformed, masked and inactive rows keep their original order.
+
+Ties at the ranking cutoff can still change which IDs the model selects.
+A changed summation order can also affect outputs. Measure quality and
+speed on your workload before relying on this option.
+
+Each rank must report `ordered index49 armed` followed by
+`ordered index49 capture sources=8`. These markers confirm a synthetic
+self-check and graph capture. They give no count of live reorderings.
+Recheck complete model logs after the workload. Any later
+`ordered index49 BYPASS` or `ordered index49 DISABLED` invalidates the run.
+
 Two optional prefill switches target the 1214 mixed-K expert pack. Both require
 `DSV41_MOE_PREFILL_BF16_OUT=0` with the default FP8 tensor-core path.
 `DSV41_MOE_RMIX_FIXED=1` sums independent FP32 slots in router order.
@@ -158,8 +222,16 @@ tensor-core path uses the per-expert tables even below
 `DSV41_MOE_PREFILL_TC_MIN_ROWS`. An unavailable mixed-K kernel or an
 unsupported graph capture fails explicitly. Keep unsupported widths eager.
 Check the rank logs for the selected `fixed`, `fp16_dn` and `backend` values.
-Both switches off will reuse the original e23 kernel when its ABI and tile
-sizes match the audited source pair. Enabling either switch requires the
+With both switches off, the default `DSV41_MOE_PREFILL_GU128=0` allows
+the original e23 kernel when its ABI and tile sizes match. Set the flag to
+`1` for hybrid 64 and 128 row tiles or `2` for 128 rows only. Both modes
+require the newer extension. The first launch can compile it if missing.
+Changing tile size or down precision can change outputs, even with fixed
+slot order. With 2,044 synthetic rows in hybrid mode, the split path
+repeated its FP32 result but differed from the compatibility path.
+Set `DSV41_MOE_PREFILL_GU128=0` for a standalone GPU comparison of the
+launcher's 64-row setting. The compact preset also disables FP16 down.
+Check `gu128` in each rank's self-check log. Enabling either switch requires the
 new split-index entry point. That kernel reads the original inputs and
 uses one expert sort for either down precision. Fixed mode writes private
 FP32 slots. At 2,177 through 4,096 rows it retains the gate/up projections
@@ -175,7 +247,7 @@ Confirm `backend=split`, matching tile sizes and the current kernel module on bo
 
 The [small TP2 validation run](docs/TP2_DIAGNOSTICS.md) combines the experimental switches below and checks direct and gateway cancellation. Use `API_LOCAL_ONLY=1` to bind the HTTP listener to `127.0.0.1` in either topology.
 
-`DSV41_API_INPROC=1 ./run.sh` is an experimental way to reduce duplicate Python memory on the head. It runs EngineCore and rank zero in dedicated threads in vLLM's API process. The optional gateway remains separate. The default is off. Opting in sets `DSV41_HEAD_INPROC=1` and `DSV41_STARTUP_ZYGOTE=0` when unset. Explicit conflicts stop the launch.
+`DSV41_API_INPROC=1 ./run.sh` is an experimental way to reduce duplicate Python memory on the head. It runs EngineCore and rank zero in dedicated threads in vLLM's API process. The optional gateway remains separate. The e23 launch enables this by default. It sets `DSV41_HEAD_INPROC=1` and `DSV41_STARTUP_ZYGOTE=0` when unset. Explicit conflicts stop the launch.
 
 The supported path uses the pinned vLLM image, one API server, two nodes, TP2 and DSpark. Unsupported topologies retain vLLM's process manager. Check the head log for `API in-process EngineCore engaged` and `head in-process worker engaged` with the same PID, plus `rank-zero local SHM event wakeups engaged`. A fallback fails `AUDIT=strict`. Recheck C1 and concurrent throughput for GIL contention before increasing KV allocation.
 
@@ -189,13 +261,18 @@ The head owns token IDs 0 through 63 and the worker owns 64 through 129,279. DSp
 
 The lazy-vision 1214 model reported about **98.66 GiB** per rank at load on the tested e23-1214 image. The Engram tables stay on NVMe. Both ranks load the vision encoder and aligner on demand. Budget for their temporary weights (about 926 MiB per rank with the standard path), activations, CUDA graphs, driver memory, pinned buffers and host processes. On GB10 they all draw from the same memory pool. Check both hosts for swap-out and memory pressure before and during prefill, decode and image requests.
 
-| `KV_CACHE_MEMORY` | KV Tokens (500K ctx) | 500K Concurrency | Min `MemAvailable` (head / worker) | Soak Result |
-|---|---:|---:|---|---|
-| **`6.00 GiB` (`6442450944`, default)** | **`2,278,965`** | **`4.56×`** | **`4.28 / 3.85 GiB`** | **PASS (4x256K soak, 0 preemptions, 0 B of worker swap-out)** |
+The default pool contains 3.50 GiB per rank. With 6,144 batched rows and asynchronous scheduling, the planner estimates 1,460,407 tokens. The estimate charges each full request 27,922 pages including temporary storage. The scheduler can share temporary storage across requests.
 
-Set the per-rank byte budget with `KV_CACHE_MEMORY` and GPU memory utilization with `UTIL`. The launcher rejects duplicate memory flags in `EXTRA_ARGS`, including abbreviations and underscore spellings. An explicit KV pin takes precedence over utilization for cache sizing. A `--num-gpu-blocks-override` from the CLI or a vLLM config file must fit the available KV bytes on **both** ranks after any multimodal reservation. The planner checks the final backing size before sending it to workers. If you enable early reservation, each worker first deducts vLLM’s multimodal IPC allowance from its KV budget. Leave `DSV41_KV_PREALLOC_BYTES=0` for the default path. Budget separately for weights, activations and images.
+The earlier 6 GiB pool had an estimate of 2,278,965 tokens at 8,192 batched rows. The measured four-client test at that setting used 256K tokens per request.
 
-The four-window target is 2,000,000 total tokens. In the default 6 GiB pool on each Spark, the planner charges 30,674 pages per full request. Four reservations plus one shared null page leave 17,113 of the 139,810 pages unused. These pages stay allocated to KV. They add no memory for vision, the operating system or other sessions outside the server.
+Set the per-rank byte budget with `KV_CACHE_MEMORY` and GPU memory utilization with `UTIL`. The launcher rejects duplicate memory flags in `EXTRA_ARGS`, including abbreviations and underscore spellings. An explicit KV pin takes precedence over utilization for cache sizing. A `--num-gpu-blocks-override` from the CLI or a vLLM config file must fit the available KV bytes on **both** ranks after any multimodal reservation. The planner checks the final backing size before sending it to workers. If you enable early reservation, each worker first deducts vLLM’s multimodal IPC allowance from its KV budget. The preallocation budget defaults to the KV pin. Set `DSV41_KV_PREALLOC_BYTES=0` to disable early reservation. Budget separately for weights, activations and images.
+
+The four-window target totals 2,000,000 tokens. Test it on an idle instance. Check the memory reserve on both hosts first. This test forces 512 output tokens per client and checks the answer through the first EOS.
+
+```bash
+python3 benches/residency.py --run --concurrency 4 --prompt-tokens 499488 \
+  --output-tokens 512 --timeout 3600 --out residency.json
+```
 
 The [KV capacity audit](docs/KV_CAPACITY_AUDIT.md) gives the planner inputs. With a 6 GiB pool, a 4,096-token chunk yields 2,777,314 planned tokens (+21.9%). Reducing the chunk to 2,048 raises the planner count again. Shorter chunks also change prefill speed. Neither count establishes how many long requests can complete together. FP8 KV changes the numerical representation.
 
@@ -209,7 +286,7 @@ A [single-GPU synthetic test](docs/INDEXER_MEMORY.md) on GB10 measured a peak in
 
 ### Sharing long text prefills
 
-`DSV41_SCHED_FAIR_PREFILL=1` enables experimental sharing for concurrent text prompts. It is off by default and requires a positive `DSV41_SCHED_PREFILL_CAP`. The scheduler reserves current decode rows and DSpark input slots, then divides the remaining rows among eligible prompts. Short prompts leave spare rows for longer ones. The share can shrink again near the cache limit to leave room for in-flight attention windows.
+`DSV41_SCHED_FAIR_PREFILL=1` enables experimental sharing for concurrent text prompts. The ordinary launcher leaves sharing off. The compact preset enables it. Sharing requires a positive `DSV41_SCHED_PREFILL_CAP`. The scheduler reserves current decode rows and DSpark input slots, then divides the remaining rows among eligible prompts. Short prompts leave spare rows for longer ones. The share can shrink again near the cache limit to leave room for in-flight attention windows.
 
 Use the [controlled two-node procedure](docs/TP2_DIAGNOSTICS.md#launch) to compare the scheduler with its control. Look for `fair prefill armed` at startup and `fair prefill engaged` when the scheduler first reduces a share. A single request keeps its normal prefill budget. New workloads with images, blocked queues, unknown cache layouts or excessive combined demand start on the original scheduling path. A change to the pinned scheduler source disables sharing.
 
@@ -220,6 +297,51 @@ The scheduler wrapper also protects complete speculative verification rows and i
 This changes chunk boundaries and can delay the first reply while letting later sessions start earlier. Compare uncached cases at the same lengths and arrival times. Check exact retrieval, overlap after all prompts finish, preemptions, swap-out and first-token latency on every stream. A planner count alone cannot establish concurrent residency or numerical equivalence.
 
 `PREFIX_CACHE_RETENTION_INTERVAL` has no effect on these planner counts. Optional NVMe offload is excluded from the resident capacity figures.
+
+### Reuse across turns
+
+An idle conversation can lose its cached window even if no active request is preempted. A hit needs both the compressed prefix and its sliding window. Editing an earlier image or tool result can force a new prefill that duplicates many compressed pages.
+
+The experimental `DSV41_PREFIX_RECYCLE_DUPLICATES=1` switch gives an older free copy of a full compressed page first priority for reuse once an identical cache key is registered again. It leaves the pool size and live references unchanged. A warm hit still depends on which pages survive. Compare each client's `prompt_tokens_details.cached_tokens` and time to first token on the same sequence of edits. This switch defaults to off.
+
+#### Test late edits
+
+One changed token can invalidate the last saved sliding window. The
+experimental edit option saves earlier windows at offsets of 256, 512,
+1,024 and successive powers of two. Each window must fit in the exact
+suffix of the target model and its draft. A cache hit also needs an
+unchanged 64-token lookahead block. Early edits and evicted checkpoints
+still require prefill.
+
+For an isolated comparison, keep the settings below identical on each
+fresh launch. Use the same model snapshot, batch size and KV budget.
+First export `DSV41_PREFIX_EDIT_REPLAY=0`. Repeat with `1`, then `0`.
+
+```sh
+export DSV41_DECODER_REPLAY_ROWS=4334 PREFIX_CACHE_RETENTION_INTERVAL=0
+export AUDIT=strict WARMUP=1
+./serve.sh
+```
+
+Wait for both ranks to validate their target and draft settings. Run
+the following on the head with an idle service. Give each run a new
+output file. Wait for every request to finish before `./stop.sh`.
+
+```sh
+python3 benches/revision.py --run --target 120000 --output 1024 --out revision.json
+```
+
+The probe requests sampled prose at temperature 1.0 with thinking enabled.
+It measures the time from submission to the first reasoning or text delta.
+It also records the first visible answer time when the model reaches it.
+Compare identical prompt digests and edit positions. Check actual cache
+hits and the scheduler counters. The second request changes one token.
+The third repeats the revision. A repeat alone cannot establish edit
+latency. Check answer accuracy separately against a fresh cold request.
+
+A wider replay suffix increases prefill work and uses more temporary
+memory. Extra windows also compete with other sessions for free pages.
+Measure the longest cold input and concurrent use before adoption.
 
 ### Measure simultaneous context
 
@@ -280,7 +402,7 @@ hf download sfxnz/DeepSeek-V4.1-Flash-1214-EXL3 --revision 72eafca558ce82ae241ee
 # 2. Build the full image from scratch (or layer Dockerfile.e23 on e22-perf7)
 docker pull vllm/vllm-openai:deepseekv41-flash-0909@sha256:d84a123255b822fc22508635218000187221794f59c0694c33b0650d1e377d58
 docker build -f docker/Dockerfile -t dsv41-flash-exl3-sm121:e23-1214 docker
-# Layered upgrade from e22-perf7:
+# Optional layered build. Check the e22-perf7 planner label first.
 # docker build -f docker/Dockerfile.e23 -t dsv41-flash-exl3-sm121:e23-1214 docker
 ```
 
@@ -322,15 +444,15 @@ benches/micro.sh --contexts 4096 16384 65536 --runs 2
 | CUDA graphs | `FULL_AND_PIECEWISE`, capture sizes {1} ∪ {s·k, s·(k+1)} for the priority concurrency list `DSV41_GRAPH_CONCURRENCY=1-4` (default 1-4) capped at `--max-num-seqs` plus optional short-prompt graph `DSV41_SHORT_PROMPT_GRAPH_SIZE=0`: at uniform k=5 the default capture list is `[1,5,6,10,12,15,18,20,24]` (target FULL decode sizes `{6,12,18,24}`, routing `T >= 25` to eager `moe_prefill_tc_fp8`). To serve C8/C16, increase `MAX_NUM_SEQS`. For exact C8/C16 graphs, set the tiered schedule above and `DSV41_GRAPH_CONCURRENCY=1-4,8,16`. Uniform k=5 at C8/C16 has verify widths 48/96, above `P2B_WIDE_ROWS=32`, and is not a valid capture target (the EXL3 lock-buffer fallback is illegal inside capture). With per-batch tiers the capture sizes also add s·(k_c+1) for every tier k_c that can apply at c >= s. Uncaptured sizes use the next compatible bucket or run eager. Generated plans with no eligible draft width run eager (`ENFORCE_EAGER=0`, `DSV41_ALLOW_CUDA_GRAPHS=1`) |
 | Engram prefetch / census / gather | `DSV41_ENGRAM_PREFETCH=1` `DSV41_ENGRAM_CENSUS=1` `DSV41_ENGRAM_GATHER_V2=1` |
 | Engram prefill read-ahead | `DSV41_ENGRAM_WILLNEED=1` (gv2 calls with >= 512 rows fadvise their pages before the preadv loop) `DSV41_ENGRAM_PREFILL_AHEAD=1` (the next chunk's rows are read on 8 threads while the current chunk computes, and used only where they match the GPU's hash ids; `DSV41_ENGRAM_ASYNC_CHUNK0=1` default overlaps uncovered chunk-0 Table 0 with Layer 0 and Table 1 with Layers 0..13) `DSV41_ENGRAM_PREFILL_DIRECT=1` (512B O_DIRECT + Linux AIO QD=64 + in-block dedup for cold prefill rows, leaving page cache untouched; `0` restores buffered RWF_NOWAIT+DONTNEED) |
-| lm_head | BF16 default (`DSV41_LMHEAD_MXFP8=1`), or online-quantized MXFP8 when `DSV41_LMHEAD_MXFP8=1` on source BF16 `head.weight` |
-| Post-Dec-4 Qwen4 ports | `DSV41_ENGRAM_CG_OVERLAP=1` (in-CUDA-graph Engram AIO wait-copy), `ASYNC_SCHEDULING=1` (A/B toggle), NCCL 2.30.7 in e23 with support for 2.31.2 (`_NcclConfig23100`), `--mm-processor-cache-gb 0` on rank != 0 (`+256 MiB` on the worker) |
+| lm_head | The checkpoint stores BF16 `head.weight`. At load, `DSV41_LMHEAD_MXFP8=1` selects online MXFP8 conversion. The dense path can then pack MXFP6. |
+| Post-Dec-4 Qwen4 ports | `DSV41_ENGRAM_CG_OVERLAP=0` (mapped replay is opt-in), `ASYNC_SCHEDULING=1` (A/B toggle), NCCL 2.30.7 in e23 with support for 2.31.2 (`_NcclConfig23100`), `--mm-processor-cache-gb 0` on rank != 0 (`+256 MiB` on the worker) |
 | Weight-load stream feed | `DSV41_STREAM_FEED=1` `DSV41_ODIRECT_LOAD=1` `DSV41_ODIRECT_COLOAD=1` `DSV41_FAST_LOAD=1` `DSV41_DIRECT_LOADER=1` (striped 2-node 4K-aligned pinned 128 MiB O_DIRECT + direct-CUDA RoCE co-load with C++17 direct-slot EXL3 scatter: 18.87 GB/s = 99.3% of 19.0 GB/s SOL, 0 safe_open fallbacks; `DSV41_ODIRECT_COLOAD=0` reads every shard locally) |
 | Decode levers | `DSV41_WOA_PREPACK=1` (needs the `dsv41-flash-exl3-sm121:e23-1214` o_proj stage) `DSV41_DSPARK_SPARSE_MARKOV=1` `DSV41_DSPARK_SPARSE_MARKOV_TOPK=1024` `DSV41_DSPARK_MXFP4_GEMV=1` `DSV41_DSPARK_PER_BATCH_DRAFT=1` |
 | Round-3 kernel bundle | `DSV41_P2B_COOP=2` (coop dataflow MoE kernel widened to `P2B_WIDE_ROWS=32` in `dsv41-flash-exl3-sm121:e23-1214`) `DSV41_DENSE_GEMV=1` (`engram_wkv_tp`, `wo_b`, `wo_a M<=20`, `shared_down M<=24`) `DSV41_MHC_DET_SPLITS=16` (`T<=32`) `DSV41_ENGRAM_NATIVE_STAGE=1` (`DSV41_ENGRAM_NATIVE_MAX_TOKENS=32`, threaded for `n>=16`) `DSV41_ENGRAM_EARLY_HASH=1` `DSV41_ATTN_T2R_DEDUP=1` `DSV41_SWA_META_FUSED=1` `DSV41_SWA_META_BATCHED=1` `DSV41_MOE_PREP_FUSED=1` `DSV41_CANDIDATE_MASK_BOUNDED=1` `DSV41_INDEXER_WP_GEMV=1` (set one to `0` to turn it off) |
 | KP add-ons (round 35, on since perf2) | `DSV41_PM_QOS_US=20` (a CPU wake-up latency request through `/dev/cpu_dma_latency`, host-wide while the serve runs) `DSV41_ENGRAM_WKV_TP=1` (Engram wkv column-parallel, half the rows per rank) `DSV41_MHC_DET_OVERLAP=1` (det mHC prenorm GEMM + sinkhorn under the next all-reduce); `0` turns one off |
 | Prefill MoE | `DSV41_MOE_PREFILL_TC=1` `DSV41_MOE_PREFILL_BF16_OUT=1` `DSV41_MOE_PREFILL_FP8=1`. The mixed-K kernel in `dsv41-flash-exl3-sm121:e23-1214` uses per-expert bit widths, FP8 E4M3 tensor cores for gate, up and down, and BF16 atomic output. Its default boot check tests for finite outputs on a synthetic input. Measure numerical quality separately. Only uniform-K packs can use `DSV41_MOE_PREFILL_FP8=0` or `DSV41_MOE_PREFILL_TC=0`. |
-| Blackwell sm_121a breakthroughs (round 48) | `DSV41_DENSE_MXFP6=1` `DSV41_DENSE_MXFP6_FREE_FP8=1` `DSV41_DRAFT_MXFP4=1` (native 4+2-bit MXFP6 E2M3 target dense + lm_head at 96% BW SOL, MXFP4 E2M1 draft dense + draft lm_head, saving ~2.6 GiB/rank UMA), `DSV41_ROUTER_GEMV=1` `DSV41_ROUTER_GEMV_CUDA=1` (zero-split-K CUDA warp router GEMV for M<=8), `DSV41_PREFILL_RS2=1` `DSV41_PREFILL_RS2_FP8_AG=1` `DSV41_PREFILL_FAST_PAD=1` `DSV41_PREFILL_CUDNN_SUBTILE=1` (zero-alloc RS2 + TP-symmetric SWA FP8 AllGather + cuDNN M=2048 subtiling), `DSV41_MOE_PREFILL_RV17=1` `DSV41_MOE_PREFILL_GU128=2` (hybrid gu64+gu128 MoE prefill), `DSV41_MLA_PREFILL_F8_FAST=1` (FP16 QK MMA + uint4 SMEM rope MLA), `DSV41_API_INPROC=1` + automatic `DSV41_KV_PREALLOC_BYTES=$KV_CACHE_MEMORY` |
-| Startup & UMA hygiene | `DSV41_ENGRAM_TOKMAP_CACHE=1` (disk-cached compressed Engram token map), `DSV41_APISERVER_PREWARM=1` (background APIServer prewarm + deferred `freeze_gc_heap`), `DSV41_POST_LOAD_TRIM=1` (post-load + post-capture `gc.collect()` + `malloc_trim(0)`), `DSV41_STARTUP_ZYGOTE=1` (CUDA-clean forkserver zygote), `DSV41_FAST_KV_PLANNER=1` (memoized KV planner), `DSV41_BOOT_SELFTEST_CACHE=1` (content-addressed boot self-test cache), `DSV41_HEADLESS_INPROC=1` (in-process follower worker), `DSV41_VISION_RANK0_ONLY=0` + `DSV41_VISION_LAZY_LOAD=1` (on-demand O_DIRECT Vision + RoCE broadcast), `DSV41_ENGRAM_WKV_COLLAPSE=1` (5x Engram W_kv key collapse) |
+| Blackwell sm_121a breakthroughs (round 48) | `DSV41_DENSE_MXFP6=1` `DSV41_DENSE_MXFP6_FREE_FP8=1` `DSV41_DRAFT_MXFP4=1` (native 4+2-bit MXFP6 E2M3 target dense + lm_head at 96% BW SOL, MXFP4 E2M1 draft dense + draft lm_head, saving ~2.6 GiB/rank UMA), `DSV41_ROUTER_GEMV=1` `DSV41_ROUTER_GEMV_CUDA=1` (zero-split-K CUDA warp router GEMV for M<=8), `DSV41_PREFILL_RS2=1` `DSV41_PREFILL_RS2_FP8_AG=1` `DSV41_PREFILL_FAST_PAD=1` `DSV41_PREFILL_CUDNN_SUBTILE=1` (zero-alloc RS2 + TP-symmetric SWA FP8 AllGather + cuDNN M=2048 subtiling), `DSV41_MOE_PREFILL_RV17=1` `DSV41_MOE_PREFILL_GU128=0` (64-row gate and up tiles on the e23 kernel), `DSV41_MLA_PREFILL_F8_FAST=1` (FP16 QK MMA + uint4 SMEM rope MLA), `DSV41_API_INPROC=1` + automatic `DSV41_KV_PREALLOC_BYTES=$KV_CACHE_MEMORY` |
+| Startup & UMA hygiene | `DSV41_ENGRAM_TOKMAP_CACHE=1` (disk-cached compressed Engram token map), `DSV41_APISERVER_PREWARM=1` (background APIServer prewarm + deferred `freeze_gc_heap`), `DSV41_POST_LOAD_TRIM=1` (post-load + post-capture `gc.collect()` + `malloc_trim(0)`), `DSV41_STARTUP_ZYGOTE=1` (CUDA-clean forkserver zygote), `DSV41_FAST_KV_PLANNER=1` (memoized KV planner), `DSV41_BOOT_SELFTEST_CACHE=1` (compile history only, numerical checks repeat on every boot), `DSV41_HEADLESS_INPROC=1` (in-process follower worker), `DSV41_VISION_RANK0_ONLY=0` + `DSV41_VISION_LAZY_LOAD=1` (both ranks load vision weights on each uncached encoder call), `DSV41_ENGRAM_WKV_COLLAPSE=1` (5x Engram W_kv key collapse) |
 | Prefill mHC fusion | `DSV41_MHC_PREFILL_FUSED=1` (bit-exact fused `mhc_prefill_mega` + `li_mega` + `post_only`/`li_only` + Sinkhorn coef cubin for eager prefill T >= 25, prebuilt in `dsv41-flash-exl3-sm121:e23-1214`; zero TileLang JIT on warmup; self-checked bitwise at boot; `0` = stock TileLang) |
 | Decoder replay (CED prefill skip) | With `DSV41_DECODER_REPLAY_ROWS=2670`, layer 20 writes KV for every eager prefill row and the decoder keeps a suffix. At least 2,414 rows cover the causal receptive field. The 128-row chunk mode approximates it and 0 disables replay. A shared-prefix junction J can add up to 2,606 rows in [J-2542, J+64). Only valid SWA checkpoints can produce later prefix hits. |
 | Prefix-end fallback | `DSV41_PREFIX_END_FALLBACK=1`: SWA groups also keep the prefix-cache tail one 128-token hit unit below each prompt end (and shared-prefix junction), so every resend or follow-up that diverges at the prompt end hits within 192 tokens; e15 alone misses for about half of all prompt lengths (0 = stock) |
@@ -348,10 +470,11 @@ benches/micro.sh --contexts 4096 16384 65536 --runs 2
 | Structured outputs | xgrammar, pinned (`--structured-outputs-config '{"backend":"xgrammar"}'`): under `auto` the first structured request fixes the engine's only backend, and a `json_schema` that falls back to guidance makes every later required or named `tool_choice` fail until restart; a schema xgrammar cannot compile is a 400 instead |
 | Stop strings | up to 16 per request (`VLLM_MAX_STOP_STRINGS=16`, the DeepSeek API's limit; at vLLM's default of 4, a fifth stop string is a 400) |
 | Usage | `prompt_tokens_details.cached_tokens` (`--enable-prompt-tokens-details`); on `/v1/messages`, cached tokens move from `input_tokens` to `cache_read_input_tokens` |
-| API gateway | on (`API_GATEWAY=1`): `dsv41-api-gateway` on the head (no GPU, `--memory 3g`, `--restart on-failure:3`) serves the DeepSeek API (deepseek-recipe 0.2.0: Chat Completions, Anthropic Messages, Responses) on port 8000, in front of vLLM on `127.0.0.1:8001` (`VLLM_ENABLE_SCALE_OUT_ENDPOINTS=1` and `--max-logprobs 21` on both ranks); a request the API rejects or one with a vLLM-only field goes to vLLM unchanged (`x-dsv41-gateway: fallback`); `API_GATEWAY=0` serves vLLM on `0.0.0.0:8000` without either |
-| Gateway options | `DSV41_GATEWAY_STRICT=0` (1: the API's error instead of the vLLM fallback) `DSV41_GATEWAY_BLOCK_PRIVATE_URLS=0` (1: refuse image URLs that resolve to loopback, private, link-local, multicast or reserved addresses, redirects included) |
+| API gateway | The gateway is on by default (`API_GATEWAY=1`). It runs `dsv41-api-gateway` on the head without a GPU (`--memory 3g`, `--restart on-failure:3`). The gateway serves Chat Completions, Anthropic Messages and Responses via `deepseek-recipe` 0.2.0 on port `8000`. vLLM listens on `127.0.0.1:8001` with `VLLM_ENABLE_SCALE_OUT_ENDPOINTS=1` and `--max-logprobs 21` on both ranks. With `API_GATEWAY=0`, vLLM serves port `8000` directly. Set `API_LOCAL_ONLY=1` to bind the client listener to loopback in either mode. |
+| Text tokenization | `DSV41_GATEWAY_TOKEN_WORKERS=1`. Set 4 to split eligible long plain user messages across four CPU workers. Other requests use the native conversation encoder. |
+| Gateway options | `DSV41_GATEWAY_STRICT=0`. Set this to 1 to return preparation errors directly. Explicit fallback remains enabled. `DSV41_GATEWAY_BLOCK_PRIVATE_URLS=0`. Set this to 1 to filter native image destinations and redirects. Proxied requests then reject recognized HTTP and HTTPS media URLs, including public URLs. |
 | deepseek-recipe wheel | the PyPI wheel pinned by URL and sha256 in recipe.yaml (`GATEWAY_WHEEL_URL`, `GATEWAY_WHEEL_SHA256`), fetched on the head at the first gateway boot (never with `SKIP_DOWNLOAD=1`; a wheel already in `~/.cache/dsv41-gateway/` is used) and sha256-checked before it is unpacked there |
-| Post-ready | engagement audit of both ranks' logs and the gateway's (`AUDIT=warn`; `strict` exits with an error and leaves the servers running until `./stop.sh`, `off` skips), then greedy, t=0.7, ~3k/~1k/~300-token nonce prefill and small-image warmup requests through port 8000 (`WARMUP=1`) |
+| Post-ready | engagement audit of both ranks' logs and the gateway's (`AUDIT=warn`; `strict` attempts to drain the failed launch before returning an error, `off` skips), then greedy, t=0.7, ~3k/~1k/~300-token nonce prefill and small-image warmup requests through port 8000 (`WARMUP=1`) |
 | API | `http://<head>:8000/v1` |
 | Container | `dsv41-flash-exl3` (vLLM, both nodes), `dsv41-api-gateway` (API gateway, head) |
 | Master port | 29524 |
@@ -375,8 +498,8 @@ python3 tools/download_official.py
 python3 tools/calib/data/build.py --out <data dir>/calib
 python3 tools/build_pack_1214.py plan --alloc <alloc_expert_2.780.json> --hessian-mode real
 python3 tools/phase_c.py split --alloc <alloc_expert_2.780.json>
-# Run phase_c.py run on both nodes. Set HEAD_NODE to the head label used for the split.
-python3 tools/build_pack_1214.py assemble --node "$HEAD_NODE" --out <out dir> \
+# Run phase_c.py run on both hosts, then assemble:
+python3 tools/build_pack_1214.py assemble --node <head> --out <out dir> \
   --src ~/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/8108c1f477ea07125394e8be834696f6f9b13cfe
 ```
 
@@ -384,9 +507,31 @@ python3 tools/build_pack_1214.py assemble --node "$HEAD_NODE" --out <out dir> \
 
 ## Licenses and credits
 
+The optional `ordered_index49.py` uses the [vLLM project's DeepSeek V4.1
+attention interfaces](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/models/deepseek_v4_1)
+at `179dd0fa9` (Apache-2.0) and [Triton](https://github.com/triton-lang/triton)
+3.7.1 by Philippe Tillet, OpenAI and the Triton contributors (MIT).
+
+The benchmark fields follow [sfxnz/Sparkline](https://github.com/sfxnz/sparkline/tree/20c4425859c28307a22e99bc17dec90501d39a7b) (MIT). The historical receipt preserves the run ID and the measured protocol.
+
+The gateway uses [AnyIO 4.15.1](https://github.com/agronholm/anyio) by Alex Grönholm (MIT).
+The transport and server use [HTTPX 0.28.1](https://github.com/encode/httpx),
+[HTTP Core 1.0.9](https://github.com/encode/httpcore),
+[Starlette 1.6.0](https://github.com/Kludex/starlette) and
+[Uvicorn 0.52.4](https://github.com/Kludex/uvicorn) by Tom Christie and Encode OSS Ltd (BSD-3-Clause).
+Marcelo Trylesinski maintains Starlette and Uvicorn.
+
+The indexer restores the capture guard from [Lucas Wilkinson and the vLLM project](https://github.com/vllm-project/vllm/pull/52492),
+merged at [292187dd8](https://github.com/vllm-project/vllm/commit/292187dd8ca1b1bfa195f25b2886262527269999)
+under Apache-2.0. The local rewrite also handles the unguarded variant in the pinned image.
+
+The opt-in cache policies, including `prefix_recycle.py`, and their CPU checks use the [vLLM project's V1 block pool and free queue](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/v1/core) at `179dd0fa9` (Apache-2.0).
+
+`dspark_aux_only.py` checks the vLLM contributors' NVIDIA DeepSeek V4.1, V2 GPUModelRunner and DSpark interfaces at [`179dd0fa9`](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm) (Apache-2.0). `gateway/parallel_tokenizer.py` uses DeepSeek's deepseek-recipe 0.2.0 (MIT) and the tokenizer from the pinned sfxnz 1214 EXL3 pack (MIT).
+
 The [MIT license](LICENSE) covers the original recipe code. Upstream components retain their own terms. [NOTICE](NOTICE) lists the source files, license notices and artifact checksums.
 
-The residency benchmark and tests use the [sfxnz synthetic needle helpers](https://github.com/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark/blob/54e56d0c3cf4ab625939b7f5480499368f9e0374/tests/quality_eval.py) at `54e56d0` (MIT) and follow the [vLLM project's completion, tokenization and cache metrics interfaces](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm) at `179dd0fa9` (Apache-2.0). The optional page estimate follows the [per-worker KV planner](https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/v1/core/kv_cache_utils.py) at that same revision.
+The residency, retrieval-tail and document revision clients and their tests use the [sfxnz synthetic needle helpers](https://github.com/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark/blob/54e56d0c3cf4ab625939b7f5480499368f9e0374/tests/quality_eval.py) at `54e56d0` (MIT) and follow the [vLLM project's completion, tokenization and cache metrics interfaces](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm) at `179dd0fa9` (Apache-2.0). The optional page estimate follows the [per-worker KV planner](https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/v1/core/kv_cache_utils.py) at that same revision.
 
 ### Model, runtime and kernels
 
@@ -416,7 +561,7 @@ The base image is `vllm/vllm-openai:deepseekv41-flash-0909@sha256:d84a123255b822
 - `head_inproc.py` implements vLLM's `MultiprocExecutor` and `WorkerProc` startup and shutdown protocol, including the `MessageQueue` and `SpinCondition` shared-memory wakeup contract.
 - `api_inproc.py` uses the [vLLM project's EngineCoreProc, CoreEngineProcManager and AsyncMPClient](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/v1/engine) interfaces at `179dd0fa9` (Apache-2.0). `python3 tests/check_api_inproc_native.py /path/to/vllm` checks the pinned methods from a local package source tree. The CPU check used Brian Granger and Min Ragan-Kelley's [PyZMQ 27.3.0](https://github.com/zeromq/pyzmq) and Jim Crist-Harif's [msgspec 0.23.0](https://github.com/msgspec/msgspec), both BSD-3-Clause.
 - `asymmetric_embedding.py` targets the [vLLM vocabulary embedding](https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/model_executor/layers/vocab_parallel_embedding.py) and DSpark sharing interfaces at `179dd0fa9` (Apache-2.0). `tests/check_asymmetric_native.py` executes selected methods from that local source with CPU stand-ins.
-- `run.sh` and `kv_prealloc.py` check the cache budget using the [CLI parser](https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/utils/argparse_utils.py), [KV planner](https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/v1/core/kv_cache_utils.py) and [multimodal IPC allowance](https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/multimodal/gpu_ipc_memory.py) from the vLLM project at `179dd0fa9` (Apache-2.0).
+- `run.sh`, `tools/kv_preflight.py` and `kv_prealloc.py` check the cache budget using the [CLI parser](https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/utils/argparse_utils.py), [KV planner](https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/v1/core/kv_cache_utils.py) and [multimodal IPC allowance](https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/multimodal/gpu_ipc_memory.py) from the vLLM project at `179dd0fa9` (Apache-2.0).
 - `indexer_workspace.py` adapts the [vLLM DeepSeek V4.1 indexer](https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/models/deepseek_v4_1/attention.py) by the vLLM contributors at `179dd0fa9` (Apache-2.0). Its shared FP8 prefill gather has room for all the compressed rows the metadata builder packs together. The patch also shortens the lifetime of logits in [the sparse attention indexer](https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/model_executor/layers/sparse_attn_indexer.py) at the same revision and license. The CPU fixture contains its prefill loop. Chunk boundaries, candidate selection, logits widths and KV precision are unchanged.
 - `fair_prefill.py` and its CPU tests use the [vLLM scheduler and KV allocator interfaces](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/v1/core) at `179dd0fa9` (Apache-2.0). The local tests use the recipe's existing pinned scheduler fixture.
 - `rope_runtime.py` uses the [vLLM DeepSeek-V4.1 RoPE builder](https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/models/deepseek_v4_1/common) and `DeepseekV4ScalingRotaryEmbedding` from `179dd0fa9` (Apache-2.0). `tests/check_rope_native.py` reads those methods from a local copy of the same source.

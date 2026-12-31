@@ -20,9 +20,16 @@ flock -n 9 || { echo "refusing: GPU queue lock is held" >&2; exit 1; }
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE="${IMAGE:-dsv41-flash-exl3-sm121:e23-1214}"
-WORKER_HOST="${WORKER_HOST:-spark2}"
-HEAD_IP="${HEAD_IP:-10.100.8.1}"
+if [[ -z "${WORKER_HOST:-}" || "$WORKER_HOST" == -* || "$WORKER_HOST" =~ [[:space:][:cntrl:]] ]]; then
+  echo "Set WORKER_HOST to one worker SSH destination." >&2
+  exit 1
+fi
 IFACE="${IFACE:-enp1s0f1np1}"
+if [[ -z "${HEAD_IP:-}" ]]; then
+  HEAD_IP="$(ip -4 -o addr show "$IFACE" 2>/dev/null |
+    awk '$3=="inet" && !seen++ {split($4, a, "/"); print a[1]}')" || HEAD_IP=""
+  : "${HEAD_IP:?Set IFACE or HEAD_IP to select the head fabric IPv4 address}"
+fi
 PORT0="${NCCL_TWIN_PORT:-29661}"
 REPS="${REPS:-3}"
 ARMS="${ARMS:-$(python3 "$ROOT/tools/nccl_twin_check.py" arms)}"
@@ -92,12 +99,12 @@ for ((rep = 1; rep <= REPS; rep++)); do
       echo "  foreign GPU process ($foreign); waiting $(date -u +%T)"
       sleep 30
     done
-    printf '%s\n' "$pmon" >"$d/rep$rep.pmon.spark1.txt"
-    printf '%s\n' "$wpmon" >"$d/rep$rep.pmon.spark2.txt"
+    printf '%s\n' "$pmon" >"$d/rep$rep.pmon.head.txt"
+    printf '%s\n' "$wpmon" >"$d/rep$rep.pmon.worker.txt"
     echo "== rep $rep arm $arm (port $port)"
-    "${smi[@]}" >"$d/rep$rep.smi.spark1.csv" 2>/dev/null &
+    "${smi[@]}" >"$d/rep$rep.smi.head.csv" 2>/dev/null &
     monitor_pids+=("$!")
-    ssh -o BatchMode=yes "$WORKER_HOST" "${smi[*]}" >"$d/rep$rep.smi.spark2.csv" 2>/dev/null &
+    ssh -o BatchMode=yes "$WORKER_HOST" "${smi[*]}" >"$d/rep$rep.smi.worker.csv" 2>/dev/null &
     monitor_pids+=("$!")
     # Run the deadline inside each --rm container so SSH timeouts cannot
     # orphan a probe. Pass the local argv directly and quote only for SSH.

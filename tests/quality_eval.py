@@ -10,7 +10,8 @@ Components (vendored data in tests/quality/, see tests/quality/README.md):
              via /v1/completions prompt_logprobs. BOS is prepended and the first
              16 passage tokens are not scored. --full scores the set twice
              and records the repeat noise (repeat_abs_delta); --quick scores
-             it once to stay near 8 min. Prefill path only.
+             it once to stay near 8 min. Prefill smoke test only.
+             Use tools/prose_gate.py for strict paired NLL qualification.
   decode     decode-path probe: greedy 128 tokens with logprobs on 8 passage
              prefixes, then the same tokens re-scored through prompt_logprobs.
              Reports the decode-vs-prefill |dlogprob| distribution.
@@ -788,6 +789,8 @@ def main(argv=None) -> int:
         add_golden(sc, base)
     result["gates"] = gates(result, base)
     result["pass"] = all(g["pass"] for g in result["gates"])
+    if "nll" in result["components"]:
+        result["nll_scope"] = "smoke test only, use tools/prose_gate.py for paired NLL"
     for g in result["gates"]:
         print(f"{'PASS' if g['pass'] else 'FAIL'} {g['gate']} value={g['value']} limit={g['limit']}")
     if args.out:
@@ -800,6 +803,8 @@ def main(argv=None) -> int:
 def headline(result: dict) -> dict:
     c = result["components"]
     h = {"mode": result["mode"], "pass": result["pass"], "elapsed_s": result["elapsed_s"]}
+    if "nll_scope" in result:
+        h["nll_scope"] = result["nll_scope"]
     for key, path in (("nll", "nll.mean_nll"), ("nll_repeat_delta", "nll.repeat_abs_delta"),
                       ("decode_median_dlp", "decode.median_abs_dlogprob"),
                       ("decode_gen_nll", "decode.gen_nll_prefill"),

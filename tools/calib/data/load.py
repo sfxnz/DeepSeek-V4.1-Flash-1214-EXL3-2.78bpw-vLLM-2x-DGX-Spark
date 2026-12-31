@@ -1,6 +1,6 @@
 """Loader for the DeepSeek-V4.1-Flash-1214 calibration (`calib`) and held-out (`panel`) token sets.
 
-Files (default root /home/sfxnz/projects/data/dsv41-1214/calib, override with DSV41_CALIB_ROOT):
+Files (default root ~/projects/data/dsv41-1214/calib, override with DSV41_CALIB_ROOT):
     calib.jsonl, panel.jsonl   one JSON record per sequence (schema below)
     images/<sha256>.<ext>      original image bytes, referenced by records
     manifest.json              counts per set/domain, sources, revisions, seeds
@@ -40,7 +40,7 @@ import os
 from pathlib import Path
 from typing import Iterator
 
-DEFAULT_ROOT = Path(os.environ.get("DSV41_CALIB_ROOT", "/home/sfxnz/projects/data/dsv41-1214/calib"))
+DEFAULT_ROOT = Path(os.environ.get("DSV41_CALIB_ROOT", f"{Path.home()}/projects/data/dsv41-1214/calib"))
 IMAGE_TOKEN_ID = 129264
 TEXT, IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = -1, 0, 1, 2, 3
 DOMAINS = ("chat", "code", "math", "tool", "structured", "multilingual", "long", "encyclopedic", "image")

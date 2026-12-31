@@ -7,7 +7,7 @@
  * its read (it returns EAGAIN with the page under I/O), so the WILLNEED pass
  * submits nothing new, and every sleep in the pread loop pays the CPU's idle
  * exit on wakeup (LPI-2/3: 231/433 us here). B0c census at c~4: ~11 us per
- * miss on spark1, ~37 on spark2, whose 7.4 ms stage sets the step.
+ * miss on head, ~37 on worker, whose 7.4 ms stage sets the step.
  *
  * eng_gather_tables_bf16 takes every table of the step in one call:
  *   1. the same probe per row for every table, so all missing pages of the step

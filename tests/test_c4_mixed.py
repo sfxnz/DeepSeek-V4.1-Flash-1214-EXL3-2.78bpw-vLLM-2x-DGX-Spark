@@ -1,4 +1,4 @@
-"""tools/c4_mixed.py arithmetic: ITL windows, stalls, identity verdicts (no server)."""
+"""Offline scheduler stall, prefill and identity checks for tools/c4_mixed.py."""
 
 from __future__ import annotations
 
@@ -19,19 +19,13 @@ class WindowTests(unittest.TestCase):
     def test_intervals_and_the_open_stall(self) -> None:
         tl = {"s1": [(1.0, 3), (1.1, 2), (1.2, 4), (4.2, 3)], "s2": [(1.05, 1), (1.15, 2)]}
         st = cm.window_stats(tl, 1.0, 5.0)
-        # s1: 0.1, 0.1, 3.0 (its chunk at t0 is the start, not a sample); s2: 0.1
-        self.assertEqual(st["chunks"], 4)
-        self.assertAlmostEqual(st["itl_p50_s"], 0.1)
-        self.assertAlmostEqual(st["itl_p99_s"], 3.0)
+        self.assertEqual(set(st), {"t0", "t1", "seconds", "max_stall_s"})
         # s2 has been silent since 1.15: a 3.85 s stall at the window end beats s1's 3.0 s gap
         self.assertAlmostEqual(st["max_stall_s"], 3.85)
-        self.assertAlmostEqual(st["decode_tok_s_per_stream"]["s1"], 9 / 4.0)
-        self.assertAlmostEqual(st["decode_tok_s_per_stream_min"], 3 / 4.0)  # s2: 1 + 2 tokens in (1, 5]
+        self.assertAlmostEqual(cm.window_stats({"s1": tl["s1"]}, 1.0, 5.0)["max_stall_s"], 3.0)
 
     def test_a_window_without_chunks_is_one_long_stall(self) -> None:
         st = cm.window_stats({"s1": [(0.5, 2)]}, 1.0, 9.0)
-        self.assertEqual(st["chunks"], 0)
-        self.assertIsNone(st["itl_p50_s"])
         self.assertAlmostEqual(st["max_stall_s"], 8.5)
 
     def test_percentile_is_nearest_rank(self) -> None:
@@ -73,14 +67,35 @@ class IdentityTests(unittest.TestCase):
             self.assertFalse(off["solo_exact"])  # same tokens, a logprob moved: not exact
             self.assertEqual(off["verdicts"], {"identical": 2})
 
+    def test_compare_drops_legacy_decode_rates_but_retains_prefill_and_stalls(self):
+        old = {
+            "mode": "run", "requests": {"s0": self.rec(["abc"])},
+            "windows": {"base": {"max_stall_s": 1.0, "turn_ttft_s": [2.0], "itl_p50_s": 0.1,
+                                 "decode_tok_s_per_stream_min": 4.0}},
+            "prefills": {"p1": {"prefill_tok_s": 50.0, "decode_tok_s": 4.0}},
+            "mem_min_mib": {"all": 8192},
+        }
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "legacy.json"
+            path.write_text(json.dumps(old))
+            report = cm.compare_mode(SimpleNamespace(files=[path, path], tie=0.25))
+        self.assertEqual(report["windows"]["base"]["max_stall_s"], (1.0, 1.0))
+        self.assertEqual(report["prefills"]["p1"][0]["prefill_tok_s"], 50.0)
+        self.assertNotIn("decode_tok_s", json.dumps(report))
+        self.assertNotIn("itl_", json.dumps(report))
+
 
 class HygieneTests(unittest.TestCase):
+    def test_no_endpoint_or_host_in_recorded_args(self):
+        args = SimpleNamespace(url="private", out="private", worker_host="private", seed=4300)
+        self.assertEqual(cm.recorded_args(args), {"seed": 4300})
+
     def test_stdlib_only_at_top_level(self) -> None:
         tree = ast.parse((ROOT / "tools" / "c4_mixed.py").read_text())
         top = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
         mods = {a.name for n in top if isinstance(n, ast.Import) for a in n.names}
         mods |= {n.module for n in top if isinstance(n, ast.ImportFrom)}
-        self.assertLessEqual(mods, {"__future__", "argparse", "json", "math", "statistics", "subprocess", "sys",
+        self.assertLessEqual(mods, {"__future__", "argparse", "json", "math", "os", "statistics", "subprocess", "sys",
                                     "threading", "time", "urllib.request", "pathlib"})
 
     def test_every_request_carries_a_cache_salt_and_greedy(self) -> None:

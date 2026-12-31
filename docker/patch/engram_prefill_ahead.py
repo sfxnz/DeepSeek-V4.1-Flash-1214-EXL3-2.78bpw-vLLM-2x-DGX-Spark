@@ -53,7 +53,8 @@ scheduler will give it; a read-ahead of up to TOKENS would make the next stage w
 rows it does not use yet (and read them again a step later).
 
 Hook points: wraps EngramDiskStager.__init__ / stage() (same signature) and
-DeepseekV41ModelState.prepare_inputs (records the batch stage() is called for). Installed
+DeepseekV41ModelState.prepare_attn / prepare_inputs. Deferred copies need a
+confirmed eager batch because replay can skip the Python embed hooks. Installed
 before the native stage, so stage() calls of at most DSV41_ENGRAM_NATIVE_MAX_TOKENS tokens
 never reach this wrapper while that stage is armed. Top-level imports are stdlib only.
 """
@@ -383,11 +384,21 @@ class Gather:
 
     def submit_table(self, t: int, hash_ptr: int, runs, out_ptr: int, cancel=None) -> list:
         """Submit all blocks for a single table `t` to the gather pool."""
-        return [
-            self.pool.submit(self._one, t, b0, min(b, b0 + TOK_BLOCK), flags, hash_ptr, out_ptr, cancel)
-            for a, b, flags in runs
-            for b0 in range(a, b, TOK_BLOCK)
-        ]
+        return self._submit(((t, out_ptr),), hash_ptr, runs, cancel)
+
+    def _submit(self, targets, hash_ptr, runs, cancel):
+        try:
+            return [
+                self.pool.submit(self._one, t, b0, min(b, b0 + TOK_BLOCK), flags, hash_ptr, out_ptr, cancel)
+                for t, out_ptr in targets
+                for a, b, flags in runs
+                for b0 in range(a, b, TOK_BLOCK)
+            ]
+        except BaseException:
+            # submit can enqueue before thread creation fails. Join even the
+            # writers whose futures were never returned to the caller.
+            self.pool.shutdown(wait=True, cancel_futures=True)
+            raise
 
     def run(self, hash_ptr: int, runs, outs, cancel=None) -> list:
         """runs: [(a, b, flags)] token ranges; outs: one output address per table.
@@ -395,12 +406,8 @@ class Gather:
         Returns summed stats (engram_native.c order) and raises the first worker error.
         A set `cancel` skips blocks not yet started (stats[0] then falls short).
         """
-        futs = [
-            self.pool.submit(self._one, t, b0, min(b, b0 + TOK_BLOCK), flags, hash_ptr, outs[t], cancel)
-            for t in range(len(self.tables))
-            for a, b, flags in runs
-            for b0 in range(a, b, TOK_BLOCK)
-        ]
+        targets = ((t, outs[t]) for t in range(len(self.tables)))
+        futs = self._submit(targets, hash_ptr, runs, cancel)
         total, err = [0] * NSTATS, None
         for f in futs:
             try:
@@ -425,11 +432,16 @@ class Gather:
             o_ptr = out_ptr + b0 * self.lh * dim * 2
             if self.direct_ready and aio is not None and (flags & FLAG_DONTNEED):
                 dw_fd, ds_fd, align = self._direct_tables[t]
+                # An interrupted error drain can leave completions in this
+                # queue. Reuse it only on success. close() still owns it.
+                active, aio = aio, None
                 rc = self.lib.eng_gather_bf16_aio(
-                    aio, align, dw_fd, w_off, ds_fd, s_off, dim, sb, v0, v1,
+                    active, align, dw_fd, w_off, ds_fd, s_off, dim, sb, v0, v1,
                     h_ptr, stride, b1 - b0, self.hv, self.lh,
                     self.lut_ptr, o_ptr, sw.ctypes.data, ss.ctypes.data, st,
                 )
+                if not rc:
+                    aio = active
             else:
                 rc = self.lib.eng_gather_bf16(
                     w_fd, w_off, s_fd, s_off, dim, sb, v0, v1,
@@ -503,7 +515,12 @@ class AheadCore:
         items = [(slot, start) + token_window(token_rows[idx], start, length, self.depth)
                  for _, idx, start, length, slot in plan]
         job = Job(plan)
-        job.future = self.coord.submit(self._run, job, items)
+        try:
+            job.future = self.coord.submit(self._run, job, items)
+        except BaseException:
+            job.cancel.set()
+            self.coord.shutdown(wait=True, cancel_futures=True)
+            raise
         self.job = job
         return job
 
@@ -740,6 +757,7 @@ class Ahead:
         t2 = time.perf_counter()
         defer = (
             self.async_c0
+            and getattr(st, "_pa_eager", False)
             and bool(runs)
             and _STATE["verify_left"] <= 0
             and not torch.cuda.is_current_stream_capturing()
@@ -846,19 +864,66 @@ def _make_stage(orig_stage, torch, image_sentinel_mask):
         if _STATE["armed"]:
             try:
                 pa.launch(batch, cur[1])
-            except Exception as exc:  # noqa: BLE001 - nothing was staged from it yet
+            except Exception as exc:  # noqa: BLE001
                 _disarm(exc)
-                pa.close()
+                # The next read failed to start. The current step may still
+                # need both H2D copies. Never discard them and report success.
+                try:
+                    for t, engram in enumerate(self.engrams):
+                        pa.finish_table(t, engram)
+                finally:
+                    pa.close()
         return ret
 
     stage._dsv41_prefill_ahead = True
     return stage
 
 
+def _bind_inputs(msc, eager_mode):
+    """Only defer to embed when V2 selected eager execution for this exact batch."""
+    import functools
+    import weakref
+
+    orig_attn = msc.prepare_attn
+    orig_inputs = msc.prepare_inputs
+
+    @functools.wraps(orig_attn)
+    def prepare_attn(self, input_batch, cudagraph_mode, block_tables, slot_mappings,
+                     attn_groups, kv_cache_config, for_capture=False):
+        self._dsv41_pa_batch = None
+        result = orig_attn(self, input_batch, cudagraph_mode, block_tables, slot_mappings,
+                           attn_groups, kv_cache_config, for_capture=for_capture)
+        if cudagraph_mode is eager_mode and not for_capture:
+            try:
+                self._dsv41_pa_batch = weakref.ref(input_batch)
+            except TypeError:
+                pass  # Unknown batch types stay synchronous.
+        return result
+
+    @functools.wraps(orig_inputs)
+    def prepare_inputs(self, input_batch, req_states):
+        eager = getattr(self, "_dsv41_pa_batch", None)
+        self._dsv41_pa_batch = None
+        stager = self.engram_stager
+        if stager is None:
+            return orig_inputs(self, input_batch, req_states)
+        stager._pa_cur = (input_batch, req_states)
+        stager._pa_eager = eager is not None and eager() is input_batch
+        try:
+            return orig_inputs(self, input_batch, req_states)
+        finally:
+            stager._pa_cur = None
+            stager._pa_eager = False
+
+    msc.prepare_attn = prepare_attn
+    msc.prepare_inputs = prepare_inputs
+
+
 def install() -> str:
     """Wrap EngramDiskStager (__init__ builds the state, stage() reads ahead) and
     DeepseekV41ModelState.prepare_inputs (records the batch stage() is called for)."""
     import torch
+    from vllm.config.compilation import CUDAGraphMode
     from vllm.models.deepseek_v4_1.common import engram as eng
     from vllm.models.deepseek_v4_1.common.mm_preprocess import (
         IMAGE_PAD_ID,
@@ -902,21 +967,8 @@ def install() -> str:
         except Exception as exc:  # noqa: BLE001
             _disarm(exc)
 
-    msc = ms_mod.DeepseekV41ModelState
-    orig_inputs = msc.prepare_inputs
-
-    def prepare_inputs(self, input_batch, req_states):
-        stager = self.engram_stager
-        if stager is None:
-            return orig_inputs(self, input_batch, req_states)
-        stager._pa_cur = (input_batch, req_states)
-        try:
-            return orig_inputs(self, input_batch, req_states)
-        finally:
-            stager._pa_cur = None
-
+    _bind_inputs(ms_mod.DeepseekV41ModelState, CUDAGraphMode.NONE)
     cls.__init__ = __init__
     cls.stage = _make_stage(orig_stage, torch, image_sentinel_mask)
-    msc.prepare_inputs = prepare_inputs
     return (f"EngramDiskStager wrapped (read-ahead tokens={os.environ.get('DSV41_ENGRAM_PREFILL_AHEAD_TOKENS') or 'max'}, "
             f"threads={threads()}, verify={_STATE['verify_left']})")

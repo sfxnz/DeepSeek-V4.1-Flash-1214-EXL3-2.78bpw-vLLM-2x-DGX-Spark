@@ -8,7 +8,7 @@ per-call alloc/dequant chain), called from prepare_inputs
 (engram.stage <- model_state.py:85). Data is page-cached (census read_w
 0.09-0.12 ms, pf_hit 100%); the cost is loop/syscall/pool-dispatch count.
 
-Probe on spark1 (hot cache, real geometry w=256B s=8B rows, R=51):
+Probe on head (hot cache, real geometry w=256B s=8B rows, R=51):
   stock _read_rows (pool, 8 futures)      0.636 ms/call
   pool submit+result overhead alone       0.105 ms/call
   inline per-row pread, NO pool (102 sys) 0.053 ms/call

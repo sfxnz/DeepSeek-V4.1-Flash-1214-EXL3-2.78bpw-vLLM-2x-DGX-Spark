@@ -24,16 +24,16 @@
 #     deliberately stricter than her observed low-water.
 #   - Her weights are Engram-on-disk too? NO - her pack bundles Engram in
 #     the checkpoint (HF_ENGRAM_REPO separate ~190G; her kit defaults
-#     ENGRAM_DIR=./engram-src). Disk: 609G free on spark1 - CHECK spark2
+#     ENGRAM_DIR=./engram-src). Disk: 609G free on head - CHECK worker
 #     disk before enabling AUTO_DOWNLOAD=1 there.
 #   - Measurement: ours tools/four_numbers.sh (HTTP-only, any port) -
 #     no GPU/docker access needed. Port: her default 8888 (PORT=8888).
 
 # ── Her .env (deliberate deviations from her .env.example defaults) ──
 IMAGE=ghcr.io/miaai-lab/deepseek-v4.1-flash-exl3-2x-dgx-sparks:2.9bpw   # her validated public tag (digest sha256:2f0cf3ad…; local already)
-SKIP_PULL=1          # image already pulled on spark1 (ID 4cdba4e9…); rsync-ship to spark2 via her IMAGE_SHIP=rsync or docker save|load
+SKIP_PULL=1          # image already pulled on head (ID 4cdba4e9…); rsync-ship to worker via her IMAGE_SHIP=rsync or docker save|load
 HF_MODEL_REPO=Mia-AiLab/DeepSeek-V4.1-Flash-EXL3-2.9bpw   # her pack; in HF cache both sparks
-DSPARK_TOKENS=3      # [DEVIATION: her default 5] her measured optimum for interactive decode (k=3 28 tok/s vs k=5 25, .env.example "DSPARK_TOKENS=3" note); quickstart bench used k=3
+DSPARK_TOKENS=3      # Match the upstream quickstart, which overrides the default of 5.
 # Capture sizes '1 2 3 4 6 8 12 18 24' = her start.sh:185 default - nothing to set. [KEEP STOCK]
 MAX_NUM_BATCHED_TOKENS=1536   # [KEEP] her validated default (vision-on requires >=1536)
 LANGUAGE_MODEL_ONLY=0         # [KEEP] her default; vision validated 2026-09-13 (her .env.example)
@@ -67,7 +67,7 @@ GPU_MEM_UTIL=0.88
 # EXL3_OVERLAY_HOST: unset (stock overlay; her start.sh:168 default → overlay/exl3.py of her kit)
 # DSV41_COOPERATIVE_MOE: unset (does nothing without the overlay anyway)
 # PREFIX_CACHE_RETENTION_INTERVAL: leave at her repo default (her HEAD defaults 4096 -mia-exl3-ref commit 0b5654d; fine)
-# NCCL pins: her .env.example CX7 section - MUST be adapted to our spark1/spark2 wiring (HEAD_CX7_IF etc.) at boot time; not a lever, wiring.
+# NCCL pins: her .env.example CX7 section - MUST be adapted to our head/worker wiring (HEAD_CX7_IF etc.) at boot time; not a lever, wiring.
 
 # ── Boot B delta (LATER, separate boot; adds ONLY this) ──
 # EXL3_OVERLAY_HOST=/opt/dsv41/coop/exl3-coop.py   # in coop-e1 image (sha d5291f08…); stage overlay+artifacts identically on BOTH ranks first (BUILD.md §3)

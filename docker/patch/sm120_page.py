@@ -417,14 +417,10 @@ def dspark_tail_ngram_start_pos(env_flag: int, env_pos: int = 3) -> int | None:
 
 
 def skip_indexer_for_short_context(
-    max_seq_len: int, compress_ratio: int, topk: int
+    max_seq_len: int, compress_ratio: int, topk: int, *, capturing: bool = False
 ) -> bool:
-    """Skip Lightning Indexer GEMM when every compressed token fits in topk.
-
-    vLLM also requires ``not is_current_stream_capturing()``, so CUDA graphs
-    bake in the full 32-head indexer even for a 61-token short prefill.
-    """
-    if int(compress_ratio) <= 0:
+    """Skip the indexer only when the current eager request fits in topk."""
+    if capturing or int(compress_ratio) <= 0:
         return False
     return int(max_seq_len) // int(compress_ratio) <= int(topk)
 
@@ -433,20 +429,35 @@ INDEXER_SKIP_OLD = """            if (
                 indexer_metadata.max_seq_len // self.compress_ratio <= self.topk_tokens
                 and not torch.cuda.is_current_stream_capturing()
             ):"""
-INDEXER_SKIP_NEW = """            if (
+INDEXER_SKIP_UNGUARDED = """            if (
                 self.compress_ratio > 0
                 and indexer_metadata.max_seq_len // self.compress_ratio
                 <= self.topk_tokens
             ):"""
+INDEXER_SKIP_NEW = """            if (
+                self.compress_ratio > 0
+                and indexer_metadata.max_seq_len // self.compress_ratio
+                <= self.topk_tokens
+                and not torch.cuda.is_current_stream_capturing()
+            ):"""
 
 
+# Restore the captured index query guard from Lucas Wilkinson and vLLM.
+# https://github.com/vllm-project/vllm/pull/52492 (292187dd8, Apache-2.0)
 def patch_indexer_short_context_source(src: str) -> str:
-    """Let the short-context indexer skip run during CUDA graph capture."""
-    if INDEXER_SKIP_NEW in src:
-        return src
-    if INDEXER_SKIP_OLD not in src:
-        raise ValueError("short-context indexer skip not found")
-    return src.replace(INDEXER_SKIP_OLD, INDEXER_SKIP_NEW, 1)
+    """Keep full index queries in captured vLLM DeepseekV4Indexer.forward.
+
+    V2 PIECEWISE captures prepare attention with short dummy sequences.
+    Baking a None query into the sparse attention break would skip ranking
+    on every replay, including long contexts with the same query shape.
+    The stream check runs in Python at capture time. Eager calls still use
+    their own metadata. The replayed break consumes the live batch lengths.
+    """
+    variants = (INDEXER_SKIP_OLD, INDEXER_SKIP_UNGUARDED, INDEXER_SKIP_NEW)
+    if sum(src.count(guard) for guard in variants) != 1:
+        raise ValueError("expected exactly one short-context indexer skip")
+    original = next(guard for guard in variants if guard in src)
+    return src.replace(original, INDEXER_SKIP_NEW, 1)
 
 
 def scale_markov_bias(bias, scale: float):

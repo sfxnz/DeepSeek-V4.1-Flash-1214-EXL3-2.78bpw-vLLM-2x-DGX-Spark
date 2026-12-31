@@ -1,7 +1,7 @@
 """EXL3 substitution path: reconstruct routed experts from an EXL3 pack and compare with the MXFP4
 source they were encoded from. With the September 2.0bpw-mcg-viterbi pack vs the September source,
 the recorded relerr is ~0.26 (results manifest), so this checks orientation, K detection, Hadamard and
-scale handling of Exl3Pack.reconstruct. Needs GPU + exllamav3 + both checkpoints (spark2 has layers 20-39
+scale handling of Exl3Pack.reconstruct. Needs GPU + exllamav3 + both checkpoints (worker has layers 20-39
 of the September source); skipped otherwise. Env: CALIB_PACK, CALIB_PACK_SRC, CALIB_SWAP_LAYER.
 """
 

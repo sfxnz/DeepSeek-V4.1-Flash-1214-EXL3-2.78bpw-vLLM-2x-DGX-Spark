@@ -399,8 +399,11 @@ def swizzle_packed_ue8m0_reference(sf_u8_2d, m: int, k: int):
     )
 
 
-def _disarm_dense(reason: str) -> None:
+def _disarm_dense(reason: str, *, paired: bool = False) -> None:
+    if _STATE.get("rs2_bound") and not paired:
+        raise RuntimeError("Local cuDNN disarm would change TP2 SWA collectives")
     if _STATE["dense_armed"]:
+        _STATE["dense_declined"] = paired
         _STATE["dense_armed"] = False
         print(f"dsv41: prefill mxfp8 cudnn dense DISABLED -> auto/b12x ({reason})", flush=True)  # LOG_DISARMED
 
@@ -432,12 +435,51 @@ def _dense_self_check_metrics(output: Any, ref: Any) -> tuple[bool, float, float
     return ok, max_abs, rel_rms, tol_abs
 
 
+def _can_check_projection(layer, *, woa: bool) -> bool:
+    """Only the first shared eager text projection may vote on a TP path.
+
+    Loading, local probes, vision and draft layers can run on one rank.
+    The packed QKV fallback bypasses this kernel when its FP8 is freed.
+    Engram WKV is then the first shared target projection still using it.
+    """
+    import torch
+
+    if torch.cuda.is_current_stream_capturing():
+        return False
+    dist = getattr(torch, "distributed", None)
+    if dist is None:
+        return not _STATE.get("rs2_bound")
+    if not dist.is_available() or not dist.is_initialized():
+        return False
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.forward_context import get_forward_context, is_forward_context_available
+
+    if (not is_forward_context_available()
+            or get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE
+            or getattr(layer, "_dsv41_is_draft_layer", False)):
+        return False
+    prefix = "." + str(getattr(layer, "prefix", ""))
+    if woa:
+        return prefix.endswith(".layers.0.attn.wo_a")
+    import dense_gemv_mxfp6 as packed
+
+    qkv = (5120, 1792)
+    if (packed.enabled_from_env() and packed.free_fp8_from_env()
+            and qkv in (packed.shapes_from_env() | packed.dense_mxfp4_shapes_from_env())):
+        return prefix.endswith(".layers.1.engram.wkv")
+    return prefix.endswith(".layers.0.attn.fused_wqa_wkv")
+
+
 def _tp_all_ok(local_ok: bool, device: Any) -> bool:
     """Synchronize a one-time self-check verdict across TP ranks to prevent collective desync."""
     import torch
 
+    if getattr(torch, "cuda", None) is not None and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("cuDNN verdict during CUDA graph capture")
     dist = getattr(torch, "distributed", None)
     if dist is None or not dist.is_available() or not dist.is_initialized():
+        if _STATE.get("rs2_bound"):
+            raise RuntimeError("cuDNN verdict lacks a TP process group")
         return local_ok
     group = None
     world_size = 1
@@ -447,11 +489,12 @@ def _tp_all_ok(local_ok: bool, device: Any) -> bool:
         tp_group = get_tp_group()
         world_size = int(getattr(tp_group, "world_size", 1))
         group = getattr(tp_group, "device_group", None)
-    except Exception:  # noqa: BLE001
-        try:
-            world_size = int(dist.get_world_size())
-        except Exception:  # noqa: BLE001
-            return local_ok
+    except ImportError:
+        if _STATE.get("rs2_bound") or str(device) != "cpu":
+            raise
+        world_size = int(dist.get_world_size())
+    if _STATE.get("rs2_bound") and world_size == 2 and group is None:
+        raise RuntimeError("cuDNN verdict lacks the TP2 device group")
     if world_size <= 1:
         return local_ok
     flag = torch.tensor([1 if local_ok else 0], dtype=torch.int32, device=device)
@@ -886,6 +929,7 @@ def _install_dense() -> str:
     orig_apply = cls.apply_weights
     _STATE["dense_armed"] = True
     _STATE["dense_checked"] = False
+    _STATE["dense_declined"] = False
     _STATE["min_m"] = min_m()
 
     def apply_weights(self, layer, x, bias=None):
@@ -910,9 +954,11 @@ def _install_dense() -> str:
         backend = select_mm_backend(
             m, k, n, is_capturing=False, armed=_STATE["dense_armed"], threshold_m=_STATE["min_m"]
         )
-        if backend != "cudnn":
+        if (backend != "cudnn"
+                or (not _STATE["dense_checked"] and not _can_check_projection(layer, woa=False))):
             return orig_apply(self, layer, x, bias)
 
+        voting = False
         try:
             m_bucket = select_cudnn_bucket(m)
             if weight.numel() == 0 and mx6_st is not None:
@@ -988,6 +1034,7 @@ def _install_dense() -> str:
                     backend="auto",
                 )
                 local_ok, max_abs, rel_rms, tol_abs = _dense_self_check_metrics(output, ref)
+                voting = True
                 all_ok = _tp_all_ok(local_ok, output.device)
                 if not all_ok:
                     reason = (
@@ -996,7 +1043,7 @@ def _install_dense() -> str:
                         if not local_ok
                         else f"peer TP rank failed self-check M={m} M_b={m_bucket} K={k} N={n}"
                     )
-                    _disarm_dense(reason)
+                    _disarm_dense(reason, paired=True)
                     output = ref
                 else:
                     _STATE["dense_checked"] = True
@@ -1006,7 +1053,13 @@ def _install_dense() -> str:
                         flush=True,
                     )
         except Exception as exc:  # noqa: BLE001
-            _disarm_dense(repr(exc)[:240])
+            if voting or isinstance(exc, (MemoryError, getattr(torch, "OutOfMemoryError", MemoryError))):
+                raise
+            if not _STATE["dense_checked"]:
+                _tp_all_ok(False, weight.device)
+                _disarm_dense(repr(exc)[:240], paired=True)
+            else:
+                _disarm_dense(repr(exc)[:240])
             return orig_apply(self, layer, x, bias)
 
         if bias is not None:
@@ -1106,6 +1159,7 @@ def _install_woa() -> str:
             or m < threshold_m
             or einsum_recipe != (1, 1, 32)
             or torch.cuda.is_current_stream_capturing()
+            or (not _STATE["woa_checked"] and not _can_check_projection(wo_a, woa=True))
         ):
             if fused is not None:
                 raise RuntimeError("Fused MLA handoff reached an ineligible wo_a projection")
@@ -1117,26 +1171,16 @@ def _install_woa() -> str:
                 tma_aligned_scales=tma_aligned_scales,
             )
 
-        # On first eager call per layer, fix_o_proj_woa_fp8 requants emulated BF16 wo_a in-place
-        # to float8_e4m3fn [n_groups, o_lora_rank, k] + float32 weight_scale [n_groups, o_lora_rank, k//32].
-        if fused is None and wo_a.weight.dtype == torch.bfloat16 and hasattr(o_proj_mod, "_woa_try_requant"):
-            o_proj_mod._woa_try_requant(wo_a, n_groups, o_lora_rank)
-
-        cached = None
-        if wo_a.weight.dtype == torch.float8_e4m3fn:
-            cached = _get_woa_swizzled_weights(wo_a, n_groups, o_lora_rank)
-        if cached is None:
-            if fused is not None:
-                raise RuntimeError("Fused MLA handoff lost its wo_a weights")
-            return orig_fn(
-                o, positions, cos_sin_cache, wo_a, wo_b,
-                n_groups=n_groups, heads_per_group=heads_per_group,
-                nope_dim=nope_dim, rope_dim=rope_dim,
-                o_lora_rank=o_lora_rank, einsum_recipe=einsum_recipe,
-                tma_aligned_scales=tma_aligned_scales,
-            )
-
         try:
+            if fused is None and wo_a.weight.dtype == torch.bfloat16 and hasattr(o_proj_mod, "_woa_try_requant"):
+                o_proj_mod._woa_try_requant(wo_a, n_groups, o_lora_rank)
+            cached = None
+            if wo_a.weight.dtype == torch.float8_e4m3fn:
+                cached = _get_woa_swizzled_weights(wo_a, n_groups, o_lora_rank)
+            if cached is None:
+                if fused is not None:
+                    raise RuntimeError("Fused MLA handoff lost its wo_a weights")
+                raise RuntimeError("cuDNN wo_a weights unavailable")
             w_cols, w_sfs = cached
             if fused is not None:
                 if not _STATE["woa_checked"]:
@@ -1154,17 +1198,34 @@ def _install_woa() -> str:
             try:
                 _project_groups(flashinfer.mm_mxfp8, x_q_gtd, x_sf_g, w_cols, w_sfs, z_g, "cudnn")
             except Exception as exc:  # noqa: BLE001
-                if fused is None:
+                if fused is None or isinstance(exc, (MemoryError, getattr(torch, "OutOfMemoryError", MemoryError))):
                     raise
                 # Stock MLA did not produce BF16 o. Overwrite every group from
                 # the actual FP8 payload, including any partially written result.
                 _disarm_woa(f"retrying fused input via auto after {repr(exc)[:240]}")
                 _project_groups(flashinfer.mm_mxfp8, x_q_gtd, x_sf_g, w_cols, w_sfs, z_g, "auto")
             z = z_g[:, :m, :].transpose(0, 1).contiguous().flatten(1)
+            if fused is None and not _STATE["woa_checked"]:
+                # Compute the reference locally. No WO_B reduction before the vote.
+                ref = orig_fn(
+                    o, positions, cos_sin_cache, wo_a, _LocalProjection(wo_b),
+                    n_groups=n_groups, heads_per_group=heads_per_group,
+                    nope_dim=nope_dim, rope_dim=rope_dim,
+                    o_lora_rank=o_lora_rank, einsum_recipe=einsum_recipe,
+                    tma_aligned_scales=tma_aligned_scales,
+                )
+                diff = z.float() - ref.float()
+                max_abs = float(diff.abs().max().item())
+                rms = float(torch.sqrt((diff * diff).mean()).item())
+                ref_rms = float(torch.sqrt((ref.float() ** 2).mean()).item()) + 1e-12
+                rel_rms = rms / ref_rms
+                local_ok = bool(torch.isfinite(z).all().item() and rel_rms <= 0.02)
         except Exception as exc:  # noqa: BLE001
-            _disarm_woa(repr(exc)[:240])
-            if fused is not None:
+            if fused is not None or isinstance(exc, (MemoryError, getattr(torch, "OutOfMemoryError", MemoryError))):
                 raise
+            if not _STATE["woa_checked"]:
+                _tp_all_ok(False, o.device)
+            _disarm_woa(repr(exc)[:240])
             return orig_fn(
                 o, positions, cos_sin_cache, wo_a, wo_b,
                 n_groups=n_groups, heads_per_group=heads_per_group,
@@ -1176,19 +1237,6 @@ def _install_woa() -> str:
         # Compare local projections before wo_b. Both a success and a local
         # fallback must enter the same number of tensor-parallel collectives.
         if fused is None and not _STATE["woa_checked"]:
-            ref = orig_fn(
-                o, positions, cos_sin_cache, wo_a, _LocalProjection(wo_b),
-                n_groups=n_groups, heads_per_group=heads_per_group,
-                nope_dim=nope_dim, rope_dim=rope_dim,
-                o_lora_rank=o_lora_rank, einsum_recipe=einsum_recipe,
-                tma_aligned_scales=tma_aligned_scales,
-            )
-            diff = z.float() - ref.float()
-            max_abs = float(diff.abs().max().item())
-            rms = float(torch.sqrt((diff * diff).mean()).item())
-            ref_rms = float(torch.sqrt((ref.float() ** 2).mean()).item()) + 1e-12
-            rel_rms = rms / ref_rms
-            local_ok = bool(torch.isfinite(z).all().item() and rel_rms <= 0.02)
             all_ok = _tp_all_ok(local_ok, z.device)
             if not all_ok:
                 reason = (

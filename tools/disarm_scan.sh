@@ -6,7 +6,7 @@
 # did, on both ranks, on 2026-09-24). Any hit makes a capture invalid for an
 # A/B. Read-only: only the matching lines leave the container.
 #
-#   tools/disarm_scan.sh     # "== spark1 ==" / "== spark2 ==" sections
+#   tools/disarm_scan.sh     # "== head ==" / "== worker ==" sections
 #
 # K-aware: the head section also lists the served pack's routed-expert (K_gu, K_d)
 # that the image's p2b dataflow kernel does not take (tools/engagement_audit.py
@@ -17,7 +17,10 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 CONTAINER_NAME="${CONTAINER_NAME:-dsv41-flash-exl3}"
-WORKER_HOST="${WORKER_HOST:-spark2}"
+if [[ -z "${WORKER_HOST:-}" || "$WORKER_HOST" == -* || "$WORKER_HOST" =~ [[:space:][:cntrl:]] ]]; then
+  echo "Set WORKER_HOST to one worker SSH destination." >&2
+  exit 1
+fi
 
 mapfile -t markers < <(python3 -c 'import sys; sys.path.insert(0, "tools"); import engagement_audit as a; print("\n".join(sorted(set(a.expectations({})[1]))))')
 pat=""
@@ -55,7 +58,7 @@ coverage() {
   return "$rc"
 }
 
-scan spark1 bash -c "$cmd"
+scan head bash -c "$cmd"
 coverage || found=1
-scan spark2 ssh -o ConnectTimeout=10 -o BatchMode=yes "$WORKER_HOST" "$cmd"
+scan worker ssh -o ConnectTimeout=10 -o BatchMode=yes "$WORKER_HOST" "$cmd"
 exit "$found"

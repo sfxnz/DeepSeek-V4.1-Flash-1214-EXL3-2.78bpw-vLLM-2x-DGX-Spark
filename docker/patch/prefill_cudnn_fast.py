@@ -250,6 +250,8 @@ def reset_scratch_pools() -> None:
 
 
 def _disarm_dense_fast(reason: str) -> None:
+    if _STATE.get("rs2_bound"):
+        raise RuntimeError("cuDNN fast-pad failure would change TP2 collectives")
     if _STATE["dense_fast_armed"]:
         _STATE["dense_fast_armed"] = False
         print(f"{LOG_DISARMED} dense fast pad ({reason})", flush=True)
@@ -546,11 +548,13 @@ def fused_woa_transpose_mxfp8(z_g, m: int, m_bucket: int, *, use_pool: bool = Tr
 
 
 def _stash_wob_handoff(wo_b, stub_ptr: int, m: int, m_bucket: int, k: int, a_pad, sf_pad, out_dtype) -> None:
+    _TLS.wob_done = False
     _TLS.wob_handoff = (wo_b, stub_ptr, m, m_bucket, k, a_pad, sf_pad, out_dtype)
 
 
 def _clear_wob_handoff() -> None:
     _TLS.wob_handoff = None
+    _TLS.wob_done = False
 
 
 def _consume_wob_handoff(layer, x, m: int, k: int):
@@ -575,12 +579,19 @@ def stash_qkv_handoff(
     out_dtype,
 ) -> None:
     """Arm a 1-shot pre-quantized MXFP8 cuDNN handoff for SWA fused_wqa_wkv."""
+    _TLS.qkv_done = False
     _TLS.qkv_handoff = (qkv_layer, stub_ptr, m, m_bucket, k, a_pad, sf_pad, out_dtype)
 
 
 def clear_qkv_handoff() -> None:
     """Clear any pending 1-shot qkv_a handoff."""
     _TLS.qkv_handoff = None
+    _TLS.qkv_done = False
+
+
+def qkv_handoff_completed() -> bool:
+    """A cleared slot alone does not prove a matching projection ran."""
+    return bool(getattr(_TLS, "qkv_done", False)) and not has_pending_qkv_handoff()
 
 
 def has_pending_qkv_handoff() -> bool:
@@ -644,7 +655,7 @@ def _wob_handoff_eligible(wo_b, m: int, k: int, o_lora_rank: int, cudnn_mod) -> 
         return False
     if not (cudnn_mod._STATE.get("dense_armed") and cudnn_mod._STATE.get("dense_checked")):
         return False
-    if not cudnn_mod._STATE.get("woa_checked"):
+    if not (cudnn_mod._STATE.get("woa_armed") and cudnn_mod._STATE.get("woa_checked")):
         return False
     if m < cudnn_mod._STATE.get("min_m", cudnn_mod.DEFAULT_MIN_M):
         return False
@@ -690,13 +701,14 @@ def _install_dense_fast() -> str:
     _STATE["dense_fast_checked"] = False
 
     def apply_weights_fast(self, layer, x, bias=None):
-        if not _STATE["dense_fast_armed"] or not cudnn_mod._STATE.get("dense_armed"):
+        wob_pending = getattr(_TLS, "wob_handoff", None) is not None
+        qkv_pending = has_pending_qkv_handoff()
+        if (not _STATE["dense_fast_armed"] or not cudnn_mod._STATE.get("dense_armed")
+                or torch.cuda.is_current_stream_capturing()):
             _clear_wob_handoff()
             clear_qkv_handoff()
-            return prev_apply(self, layer, x, bias)
-        if torch.cuda.is_current_stream_capturing():
-            _clear_wob_handoff()
-            clear_qkv_handoff()
+            if wob_pending or qkv_pending:
+                raise RuntimeError("cuDNN handoff reached an ineligible projection")
             return prev_apply(self, layer, x, bias)
 
         weight = layer.weight
@@ -707,14 +719,21 @@ def _install_dense_fast() -> str:
             n, k = int(weight.shape[0]), int(weight.shape[1])
 
         # Fast paths: direct wo_a -> wo_b handoff and RS2 SWA FP8 AllGather -> qkv_a handoff.
-        if isinstance(x, torch.Tensor) and x.ndim >= 2 and k > 0:
+        if wob_pending or qkv_pending:
+            if (wob_pending and qkv_pending or not isinstance(x, torch.Tensor)
+                    or x.ndim < 2 or k <= 0 or int(x.shape[-1]) != k):
+                raise RuntimeError("cuDNN handoff input mismatch")
             m_cand = int(x.numel() // k)
             handoff = _consume_wob_handoff(layer, x, m_cand, k)
             hit_key = "wob_hits"
             if handoff is None:
                 handoff = consume_qkv_handoff(layer, x, m_cand, k)
                 hit_key = "qkv_hits"
-            if handoff is not None:
+            if handoff is None:
+                # Neither stub contains the BF16 activations. Returning to
+                # prev_apply here could project an unrelated tensor.
+                raise RuntimeError("cuDNN handoff owner, pointer or shape mismatch")
+            else:
                 m_bucket, a_pad, sf_pad, out_dtype = handoff
                 if weight.numel() == 0 and mx6_st is not None:
                     w_contig, w_scale_h = mx6_st.materialize_mxfp8(swizzle_128x4=True)
@@ -757,8 +776,13 @@ def _install_dense_fast() -> str:
                     output = output_pad[:m_cand]
                 if bias is not None:
                     output = output + bias
+                result = output.view((*x.shape[:-1], n))
                 _STATE[hit_key] += 1
-                return output.view((*x.shape[:-1], n))
+                if qkv_pending:
+                    _TLS.qkv_done = True
+                else:
+                    _TLS.wob_done = True
+                return result
 
         # Let prefill_mxfp8_cudnn run its own first-call dense self-check so its LOG_ENGAGED prints.
         if not cudnn_mod._STATE.get("dense_checked"):
@@ -955,6 +979,7 @@ def _install_woa_wob_handoff() -> str:
                 tma_aligned_scales=tma_aligned_scales,
             )
 
+        entered_wob = False
         try:
             w_cols, w_sfs = cached
             if fused is not None:
@@ -972,7 +997,7 @@ def _install_woa_wob_handoff() -> str:
             try:
                 cudnn_mod._project_groups(flashinfer.mm_mxfp8, x_q_gtd, x_sf_g, w_cols, w_sfs, z_g, "cudnn")
             except Exception as exc:  # noqa: BLE001
-                if fused is None:
+                if fused is None or isinstance(exc, (MemoryError, getattr(torch, "OutOfMemoryError", MemoryError))):
                     raise
                 cudnn_mod._disarm_woa(f"retrying fused input via auto after {repr(exc)[:240]}")
                 cudnn_mod._project_groups(flashinfer.mm_mxfp8, x_q_gtd, x_sf_g, w_cols, w_sfs, z_g, "auto")
@@ -987,6 +1012,7 @@ def _install_woa_wob_handoff() -> str:
                 s_eq = float((sf_pad == ref_s).float().mean().item())
                 if a_eq < 0.999 or s_eq < 0.9999:
                     _disarm_wob_handoff(f"self-check mismatch M={m} M_b={m_bucket} a_eq={a_eq:.6f} s_eq={s_eq:.6f}")
+                    entered_wob = True
                     return wo_b(z_ref)
                 _STATE["wob_handoff_checked"] = True
                 print(
@@ -998,14 +1024,19 @@ def _install_woa_wob_handoff() -> str:
             z_stub = z_g.reshape(-1)[: m * total_k].view(m, total_k)
             _stash_wob_handoff(wo_b, int(z_stub.data_ptr()), m, m_bucket, total_k, a_pad, sf_pad, torch.bfloat16)
             try:
-                return wo_b(z_stub)
+                entered_wob = True
+                result = wo_b(z_stub)
+                if not _TLS.wob_done:
+                    raise RuntimeError("cuDNN wo_b did not consume the handoff")
+                return result
             finally:
                 _clear_wob_handoff()
         except Exception as exc:  # noqa: BLE001
             _clear_wob_handoff()
             _disarm_wob_handoff(repr(exc)[:240])
-            if fused is not None:
-                # Re-run safe non-fused wo_b path from z_g if available, else raise.
+            if (fused is not None or entered_wob
+                    or isinstance(exc, (MemoryError, getattr(torch, "OutOfMemoryError", MemoryError)))):
+                # The input is a stub or wo_b may already have reduced.
                 raise
             return prev_fn(
                 o, positions, cos_sin_cache, wo_a, wo_b,

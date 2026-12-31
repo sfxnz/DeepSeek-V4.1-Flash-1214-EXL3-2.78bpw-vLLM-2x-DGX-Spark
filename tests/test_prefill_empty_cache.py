@@ -321,13 +321,25 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(h.last, "out")
         self.assertEqual(h.releases_at, [5])
 
+    def test_recipe_growth_limit_releases_only_above_the_boundary(self) -> None:
+        # The standalone hook has a separate 150 MiB fallback.
+        env = {**HOLD, "DSV41_PREFILL_EMPTY_CACHE_GROWTH_MIB": "1024"}
+        for growth, steps in ((1024, [8]), (1025, [4, 8])):
+            with self.subTest(growth=growth):
+                def pool(i):
+                    return 1536 * MIB, growth * MIB if i == 4 else 0
+
+                with Harness(env, 3.5, pool) as h:
+                    h.run(prompt_steps("a", 65000))
+                self.assertEqual(h.releases_at, steps)
+
     def test_defaults_on_in_recipe_and_forwarded(self) -> None:
         run = (ROOT / "run.sh").read_text()
         recipe = (ROOT / "recipe.yaml").read_text()
         for name, value in (
             ("DSV41_PREFILL_EMPTY_CACHE_HOLD", "1"),
             ("DSV41_PREFILL_EMPTY_CACHE_FLOOR_GIB", "3"),
-            ("DSV41_PREFILL_EMPTY_CACHE_GROWTH_MIB", "150"),
+            ("DSV41_PREFILL_EMPTY_CACHE_GROWTH_MIB", "1024"),
             ("DSV41_PREFILL_EMPTY_CACHE_COUNT_PCP", "1"),
         ):
             self.assertIn(f'{name}="${{{name}:-{value}}}"', run)

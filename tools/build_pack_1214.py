@@ -38,8 +38,8 @@ assembly every other shard (vision + aligner 1, embed 2, DSpark/MTP 44-46 with
 source MXFP4 drafter experts, Engram 47-48) hard-linked from the source blobs.
 
 Work units: one per routed-expert shard (model-00003..00042 = layers 0..39)
-plus the lm_head shard (00043). Shared state lives on spark1 under OUT/state
-exactly as in requant_full.py (atomic mkdir claims, spark1 ascending, spark2
+plus the lm_head shard (00043). Shared state lives on head under OUT/state
+exactly as in requant_full.py (atomic mkdir claims, head ascending, worker
 descending over ssh), plus state/alloc.json and state/build.json pinning the
 allocation and encoder settings for every worker.
 
@@ -105,11 +105,10 @@ from requant_full import (  # noqa: E402
     utcnow,
 )
 
-OUT = Path("/home/sfxnz/projects/data/dsv41-1214/pack-build")
+OUT = Path(f"{Path.home()}/projects/data/dsv41-1214/pack-build")
 PACK_DIR = "models--" + PACK_REPO.replace("/", "--")
 IMAGE = "dsv41-quant174"
 CONTAINER_PREFIX = "dsv41-1214-build"
-STATE_HOST = "spark1"
 CODEBOOK = "mcg"
 SIGMA_REG = 0.010
 SCALED_HESSIAN = True
@@ -123,7 +122,7 @@ LMHEAD_KEYS = ("lm_head.weight", "lm_head.weight_scale")
 # Gate limits per K, fixed before the run: broken-encode catchers, not quality targets.
 # relerr = ||W - Q||_F / ||W||_F against the dequantized MXFP4 source; proxy =
 # tr(E^T H E) / tr(W^T H W) with the supplied (undamped) Hessian. Basis (GPU smoke,
-# spark2 2026-10-17, 1017 layer 0 experts 0-7, data/dsv41-1214/recipe-tooling/gpu-smoke):
+# worker 2026-10-17, 1017 layer 0 experts 0-7, data/dsv41-1214/recipe-tooling/gpu-smoke):
 # H = I relerr K3 0.132 / K4 0.069 (Sept K2 pack 0.262); real-H mode on SYNTHETIC
 # Hessians relerr K2 0.293-0.297 / K3 0.148-0.150 / K4 0.075-0.077. relerr limits are
 # ~1.25x (mean) and ~1.5x (max) the real-H values; proxy limits are ~1.3x the H = I
@@ -285,7 +284,7 @@ def rank_gib(src_hdrs: dict[str, dict], alloc: dict, tp: int = 2) -> dict:
 
 
 def node_split(units: dict[str, dict], cost: dict[str, float]) -> dict[str, list[str]]:
-    """Expected unit split: spark1 ascending, spark2 descending, equal speed, meeting by cost."""
+    """Expected unit split: head ascending, worker descending, equal speed, meeting by cost."""
     asc = ordered(units, "asc")
     total, run, cut = sum(cost[u] for u in asc), 0.0, len(asc)
     for i, u in enumerate(asc):
@@ -293,7 +292,7 @@ def node_split(units: dict[str, dict], cost: dict[str, float]) -> dict[str, list
             cut = i
             break
         run += cost[u]
-    return {"spark1": asc[:cut], "spark2": asc[cut:]}
+    return {"head": asc[:cut], "worker": asc[cut:]}
 
 
 def build_plan(src_hdrs: dict[str, dict], weight_map: dict, alloc: dict, sec_per_tensor: float,
@@ -1041,8 +1040,8 @@ def cmd_status(args) -> int:
 
 
 def launch_argv(node: str, order: str, *, out: Path = OUT, alloc: str, hessians: str | None,
-                hessian_mode: str = "real", hf_cache: str = "/home/sfxnz/.cache/huggingface",
-                state_host: str | None = None, ssh_dir: str = "/home/sfxnz/.ssh", gpu_lock: str | None = None,
+                hessian_mode: str = "real", hf_cache: str = f"{Path.home()}/.cache/huggingface",
+                state_host: str | None = None, ssh_dir: str = f"{Path.home()}/.ssh", gpu_lock: str | None = None,
                 image: str = IMAGE, memory: str = "32g") -> list[str]:
     """docker run for one worker (--rm, memory-capped). Code runs from the frozen copy in OUT/code."""
     o = str(out)
@@ -1072,7 +1071,8 @@ def launch_argv(node: str, order: str, *, out: Path = OUT, alloc: str, hessians:
 def cmd_launch_cmd(args) -> int:
     print(shlex.join(launch_argv(args.node, args.order, out=Path(args.out), alloc=args.alloc,
                                  hessians=args.hessians, hessian_mode=args.hessian_mode,
-                                 state_host=args.state_host, gpu_lock=args.gpu_lock)))
+                                 state_host=args.state_host, ssh_dir=str(Path(args.ssh_dir).expanduser()),
+                                 gpu_lock=args.gpu_lock)))
     return 0
 
 

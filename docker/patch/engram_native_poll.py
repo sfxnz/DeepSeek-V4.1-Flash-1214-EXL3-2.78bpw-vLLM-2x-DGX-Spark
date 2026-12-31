@@ -3,7 +3,7 @@
 DSV41_ENGRAM_NATIVE_POLL=1 (default 0; needs DSV41_ENGRAM_NATIVE_STAGE=1). The native
 stage's eng_gather_bf16 runs table by table: an RWF_NOWAIT probe per row, WILLNEED for
 every miss, then a blocking pread per missed row in row order. At c~4 a step has 334 rows
-and 200-250 misses: 2.6 ms on spark1 (~11 us per miss) and 7.4 ms on spark2 (~37 us; B0c
+and 200-250 misses: 2.6 ms on head (~11 us per miss) and 7.4 ms on worker (~37 us; B0c
 census), and rank 0 waits ~7 ms for rank 1 at the first target all-reduce (decode-glue).
 
 On this kernel the RWF_NOWAIT probe of a missing page starts that page's read, so the

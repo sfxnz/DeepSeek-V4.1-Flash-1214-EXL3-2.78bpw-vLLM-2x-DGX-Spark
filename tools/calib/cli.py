@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Native layer-streaming harness for DeepSeek-V4.1-Flash-1214 (one GPU). Run inside dsv41-quant151 via
-tools/calib/run_gpu.sh on spark2.
+tools/calib/run_gpu.sh on worker.
 
 Commands (all write a JSON summary to --out; raw arrays next to it):
   gen     greedy chat generation (full re-forward per token; for validation only)

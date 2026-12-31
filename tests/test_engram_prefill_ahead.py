@@ -369,6 +369,188 @@ class HashMirrorTests(unittest.TestCase):
         self.assertTrue(np.array_equal(seg, ref[12:, :, 12:24]))
 
 
+class PendingCopyTests(unittest.TestCase):
+    """Exercise the real prefill wrapper with CPU stand-ins for torch buffers."""
+
+    def setUp(self):
+        self.enterContext(mock.patch.dict(epa._STATE, armed=True, verify_left=0))
+        self.enterContext(redirect_stdout(StringIO()))
+        self.eager = object()
+        self.torch = SimpleNamespace(inference_mode=lambda: lambda fn: fn,
+                                     cuda=SimpleNamespace(is_current_stream_capturing=lambda: False))
+        self.pa = pa = epa.Ahead.__new__(epa.Ahead)
+        pa.torch, pa.small, pa.async_c0, pa.census = self.torch, 4, True, False
+        pa.lh, pa.dim = 1, 4
+        pa._pending = [None, None]
+        pa._qsl, pa.h2d_done = mock.MagicMock(), mock.Mock()
+        pa.core, pa.gather, pa.launch = mock.Mock(), mock.Mock(), mock.Mock()
+        pa.core.consume.return_value = ([], [(0, 8, epa.FLAG_NOWAIT)], 0, 0)
+        self.futures = [mock.Mock(), mock.Mock()]
+        pa.gather.submit_table.side_effect = lambda t, *args: [self.futures[t]]
+        self.dest = [mock.MagicMock(), mock.MagicMock()]
+        self.stager = st = SimpleNamespace(
+            _eng_pa=pa, max_tokens=32, hash_state=mock.MagicMock(), hash_host=mock.MagicMock(),
+            hashes_ready=mock.Mock(), head_start=0, head_end=1,
+            engrams=[SimpleNamespace(_staged_rows_for_ubatch=lambda d=d: d) for d in self.dest],
+            rows_host=[mock.MagicMock(), mock.MagicMock()],
+        )
+
+        class Batch:
+            num_tokens = 8
+            num_tokens_after_padding = 12
+            input_ids = mock.MagicMock()
+
+        self.batch = Batch()
+        self.stock = mock.Mock(side_effect=AssertionError("unexpected stock stage"))
+        stage = epa._make_stage(self.stock, self.torch, lambda ids: ids)
+
+        class ModelState:
+            engram_stager = st
+
+            def prepare_attn(self, input_batch, cudagraph_mode, block_tables, slot_mappings,
+                             attn_groups, kv_cache_config, for_capture=False):
+                if block_tables == "fail":
+                    raise RuntimeError("metadata failed")
+
+            def prepare_inputs(self, input_batch, req_states):
+                return stage(st, input_batch.input_ids, mock.MagicMock(),
+                             mock.MagicMock(shape=(2,)), mock.MagicMock(), input_batch.num_tokens)
+
+        epa._bind_inputs(ModelState, self.eager)
+        self.state = ModelState()
+
+    def prepare(self, mode, *, capture=False, batch=None, fail=False):
+        self.state.prepare_attn(self.batch if batch is None else batch, mode, "fail" if fail else None,
+                                None, None, None, for_capture=capture)
+
+    def execute(self):
+        self.assertEqual(self.state.prepare_inputs(self.batch, object()), 8)
+        self.assertIsNone(self.stager._pa_cur)
+        self.assertFalse(self.stager._pa_eager)
+
+    def test_eager_keeps_both_reads_deferred_until_each_layer(self):
+        self.prepare(self.eager)
+        self.execute()
+        self.assertEqual(self.pa.gather.submit_table.call_count, 2)
+        self.pa.gather.run.assert_not_called()
+        for t, layer in enumerate(self.stager.engrams):
+            self.futures[t].result.assert_not_called()
+            self.pa.finish_table(t, layer)
+            self.futures[t].result.assert_called_once_with()
+            self.dest[t].__getitem__.return_value.copy_.assert_called_once_with(
+                self.stager.rows_host[t].__getitem__.return_value, non_blocking=True)
+        self.assertEqual(self.pa._pending, [None, None])
+        self.execute()  # The dispatch decision is consumed once.
+        self.pa.gather.run.assert_called_once()
+
+    def test_replayed_captured_or_unconfirmed_batches_never_need_python_embed(self):
+        for mode in ("PIECEWISE", "FULL", None):
+            self.prepare(mode)
+            self.execute()
+        self.prepare(self.eager, capture=True)
+        self.execute()
+        self.prepare(self.eager, batch=type(self.batch)())
+        self.execute()
+        self.prepare(self.eager)
+        with self.assertRaisesRegex(RuntimeError, "metadata failed"):
+            self.prepare(self.eager, fail=True)
+        self.execute()
+        self.assertEqual(self.pa.gather.run.call_count, 6)
+        self.pa.gather.submit_table.assert_not_called()
+        self.assertEqual(self.pa._pending, [None, None])
+        for dest in self.dest:
+            self.assertEqual(dest.__getitem__.return_value.copy_.call_count, 6)
+
+    def test_failed_next_read_completes_current_copies_before_return(self):
+        self.prepare(self.eager)
+        self.pa.launch.side_effect = MemoryError("read-ahead buffer unavailable")
+        self.execute()
+        self.assertFalse(epa._STATE["armed"])
+        self.assertEqual(self.pa._pending, [None, None])
+        for t, dest in enumerate(self.dest):
+            self.futures[t].result.assert_called_once_with()
+            dest.__getitem__.return_value.copy_.assert_called_once_with(
+                self.stager.rows_host[t].__getitem__.return_value, non_blocking=True)
+
+    def test_combined_graph_and_prefill_hooks_select_one_writer(self):
+        import engram_cg_overlap as cg
+
+        full = object()
+        cg._bind_full_replay(type(self.state), full)
+        ctrl = self.stager._cg_controller = SimpleNamespace()
+        modes = []
+        self.pa.launch.side_effect = lambda *a: modes.append((ctrl.full_replay, self.stager._pa_eager))
+        for mode in (full, "PIECEWISE", self.eager):
+            self.prepare(mode)
+            self.execute()
+            self.assertFalse(ctrl.full_replay)
+        self.assertEqual(modes, [(True, False), (False, False), (False, True)])
+        self.assertEqual(self.pa.gather.run.call_count, 2)
+        self.assertEqual(self.pa.gather.submit_table.call_count, 2)
+        for t, layer in enumerate(self.stager.engrams):
+            self.pa.finish_table(t, layer)
+        for dest in self.dest:
+            self.assertEqual(dest.__getitem__.return_value.copy_.call_count, 3)
+
+    def test_failed_refill_aborts_step_and_joins_the_other_table(self):
+        self.prepare(self.eager)
+        self.pa.launch.side_effect = RuntimeError("next read")
+        self.futures[0].result.side_effect = OSError("current read")
+        with mock.patch.object(epa, "_stock_rows", side_effect=OSError("stock retry failed")), \
+                self.assertRaisesRegex(OSError, "stock retry failed"):
+            self.execute()
+        self.assertFalse(epa._STATE["armed"])
+        for f in self.futures:
+            f.result.assert_called_once_with()
+        self.assertEqual(self.pa._pending, [None, None])
+        self.assertIsNone(self.stager._pa_cur)
+        self.assertFalse(self.stager._pa_eager)
+
+    def test_submit_error_retires_all_writers_in_both_gather_paths(self):
+        for deferred in (False, True):
+            gather = epa.Gather.__new__(epa.Gather)
+            gather.tables, gather.pool = [object()], mock.Mock()
+            gather.pool.submit.side_effect = [mock.Mock(), RuntimeError("partial submit")]
+            runs = [(0, epa.TOK_BLOCK + 1, epa.FLAG_NOWAIT)]
+            with self.assertRaisesRegex(RuntimeError, "partial submit"):
+                if deferred:
+                    gather.submit_table(0, 1000, runs, 2000)
+                else:
+                    gather.run(1000, runs, [2000])
+            gather.pool.shutdown.assert_called_once_with(wait=True, cancel_futures=True)
+
+    def test_failed_coordinator_submit_cancels_and_joins_untracked_job(self):
+        core = epa.AheadCore.__new__(epa.AheadCore)
+        core.coord, core.job = mock.Mock(), None
+        core.coord.submit.side_effect = RuntimeError("coordinator submit")
+        with self.assertRaisesRegex(RuntimeError, "coordinator submit"):
+            core.start([], [])
+        self.assertTrue(core.coord.submit.call_args.args[1].cancel.is_set())
+        core.coord.shutdown.assert_called_once_with(wait=True, cancel_futures=True)
+        self.assertIsNone(core.job)
+
+    def test_failed_aio_queue_is_retired_before_next_reader_gets_scratch(self):
+        gather = epa.Gather.__new__(epa.Gather)
+        gather.lib = mock.Mock()
+        gather.lib.eng_gather_bf16_aio.side_effect = [0, -5]
+        gather.lib.eng_gather_bf16.return_value = 0
+        gather.tables = [(1, 0, 2, 0, 256, 8, 0, 1000, 0)]
+        gather._direct_tables = [(10, 20, 512)]
+        gather.direct_ready = True
+        gather.nl = gather.hv = gather.lh = 1
+        gather.lut_ptr = 3000
+        gather.scratch = epa.queue.SimpleQueue()
+        gather.scratch.put((mock.Mock(), mock.Mock(), [0] * epa.NSTATS, 42))
+        args = (0, 0, 1, epa.FLAG_DONTNEED, 1000, 2000, None)
+        gather._one(*args)
+        with self.assertRaises(OSError):
+            gather._one(*args)
+        gather._one(*args)
+        self.assertEqual(gather.lib.eng_gather_bf16_aio.call_count, 2)
+        gather.lib.eng_gather_bf16.assert_called_once()
+        self.assertIsNone(gather.scratch.get_nowait()[-1])
+
+
 class PlanTests(unittest.TestCase):
     def test_plan_continues_a_chunked_prefill(self) -> None:
         plan = epa.plan_ahead(["a"], [3], [8192], [8192], [30000], [True], cap=8192)

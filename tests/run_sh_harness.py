@@ -165,10 +165,21 @@ if cmd.startswith("docker "):
     sys.exit(subprocess.run(["bash", "-c", cmd], env=env).returncode)
 ''',
     "scp": _LOG,
-    "hostname": "#!/bin/sh\necho spark1\n",
+    "hostname": "#!/bin/sh\necho head.invalid\n",
     "sudo": _LOG + "sys.exit(1)\n",
     "sleep": "#!/bin/sh\nexit 0\n",
-    "ip": "#!/bin/sh\nexit 0\n",
+    "ip": r"""#!/bin/sh
+if [ "$4" = get ]; then
+  [ "${STUB_NO_ROUTE:-}" != 1 ] || exit 1
+  echo "$5 dev $7 src ${STUB_WORKER_IP:-192.0.2.2}"
+elif [ "${ROLE:-}" = worker ]; then
+  [ "${STUB_NO_WORKER_IP:-}" != 1 ] || exit 1
+  echo '2: fabric inet 192.0.2.3/24'
+else
+  [ "${STUB_NO_HEAD_IP:-}" != 1 ] || exit 1
+  echo '2: fabric inet 192.0.2.1/24'
+fi
+""",
     # STUB_CURL_FAIL=1: no API ever comes up. STUB_CURL_FAIL_PORT=N: only 127.0.0.1:N never does.
     # A download (-o FILE) copies STUB_CURL_FILE there, or fails like an HTTP error without it.
     "curl": _LOG + r'''
@@ -188,6 +199,8 @@ if url.endswith("/load"):
         assert args[args.index("--header") + 1] == "@-"
         header = sys.stdin.read()
         assert header.startswith("X-DSV41-Drain: ")
+        if os.environ.get("STUB_REJECT_WORKER_BARRIER") == "1":
+            sys.exit(22)
         nonce = header.split()[1]
         print(f"dsv41-drained:{nonce}:200", end="")
         sys.exit(0)

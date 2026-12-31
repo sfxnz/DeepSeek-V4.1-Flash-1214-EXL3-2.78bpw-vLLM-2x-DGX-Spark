@@ -110,7 +110,7 @@ class SourceTests(unittest.TestCase):
         consts = module_constants()
         envs = {v for k, v in consts.items() if k.startswith("ENV_")}
         self.assertEqual(envs, {"DSV41_GATEWAY_UPSTREAM", "DSV41_GATEWAY_STRICT", "DSV41_GATEWAY_BLOCK_PRIVATE_URLS",
-                                "DSV41_GATEWAY_MAX_MODEL_LEN"})
+                                "DSV41_GATEWAY_MAX_MODEL_LEN", "DSV41_GATEWAY_TOKEN_WORKERS"})
         self.assertEqual(set(re.findall(r"DSV41_[A-Z_]+", GATEWAY.read_text())), envs)
         self.assertEqual(consts["LOG_ENGAGED"], "dsv41-gateway: engaged deepseek-recipe")
 
@@ -511,8 +511,8 @@ class CoreTests(unittest.TestCase):
                 async def run():
                     events = vllm_events(c, p.greq, read)
                     if c["stream"]:
-                        return [fx.normalize(f, p.id) async for f in self.gw.sse_frames(p, events)]
-                    return fx.normalize(await self.gw.full_body(p, events), p.id)
+                        return [fx.normalize(f, p.id) async for f in self.gw.sse_frames(self.G.Reply(p), events)]
+                    return fx.normalize(await self.gw.full_body(self.G.Reply(p), events), p.id)
 
                 got = asyncio.run(run())
                 self.assertEqual(got, c["frames"] if c["stream"] else c["response"])
@@ -542,14 +542,14 @@ class CoreTests(unittest.TestCase):
         failed = {"error": {"message": "engine died", "type": "InternalServerError", "param": None, "code": 500}}
 
         async def frames():
-            return [f async for f in self.gw.sse_frames(p, listed(tokens, failed))]
+            return [f async for f in self.gw.sse_frames(G.Reply(p), listed(tokens, failed))]
 
         got = asyncio.run(frames())
         self.assertEqual(json.loads(got[-1][len("data: "):]), G.error_body("engine died", "internal_error"))
         self.assertTrue(got[0].startswith('data: {"id":"chatcmpl-'))
         with self.assertRaises(G.ApiError):
-            asyncio.run(self.gw.full_body(self.prepare({**case, "body": {**case["body"], "stream": False}}),
-                                          listed(tokens, failed)))
+            prep = self.prepare({**case, "body": {**case["body"], "stream": False}})
+            asyncio.run(self.gw.full_body(G.Reply(prep), listed(tokens, failed)))
 
     def test_context_limit_is_carried_to_the_route(self) -> None:
         gw = self.G.Gateway(str(TOKENIZER), SERVED, max_model_len=64)
@@ -638,7 +638,9 @@ class CoreTests(unittest.TestCase):
         async def parse(*items):
             return [ev async for ev in G.sse_events(lines(*items))]
 
-        for bad in ("data: {not json", "data: 5"):
+        compact = "data:" + json.dumps(tokens)
+        self.assertEqual(asyncio.run(parse(": keepalive", compact, "data:[DONE]", compact)), [tokens])
+        for bad in ("data: {not json", "data: 5", "data:{not json"):
             with self.assertRaises(G.ApiError) as ctx:
                 asyncio.run(parse("data: {}", bad))
             self.assertEqual((ctx.exception.status, ctx.exception.body["error"]["type"]), (502, "internal_error"))
@@ -651,8 +653,8 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(json.loads(got[-1][len("data: "):])["error"]["type"], "internal_error")
             self.assertIn("without a stop or length finish", got[-1])
             with self.assertRaises(G.ApiError) as ctx:
-                asyncio.run(self.gw.full_body(self.prepare({**case, "body": {**case["body"], "stream": False}}),
-                                              listed(*events)))
+                prep = self.prepare({**case, "body": {**case["body"], "stream": False}})
+                asyncio.run(self.gw.full_body(G.Reply(prep), listed(*events)))
             self.assertEqual(ctx.exception.status, 502)
         # A malformed event shape becomes the API-shaped error frame, not a cut stream.
         p = self.prepare({**case, "body": {**case["body"], "logprobs": True}})
@@ -660,7 +662,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(json.loads(got[-1][len("data: "):])["error"]["type"], "internal_error")
 
     async def _frames(self, prep, events):
-        return [f async for f in self.gw.sse_frames(prep, events)]
+        return [f async for f in self.gw.sse_frames(self.G.Reply(prep), events)]
 
     @staticmethod
     def _tool_body(protocol, parallel=True):
@@ -691,7 +693,7 @@ class CoreTests(unittest.TestCase):
                 "prompt_tokens": p.prompt_tokens, "cached": 6}
         events = vllm_events(case, p.greq, [])
         if not stream:
-            return json.loads(asyncio.run(self.gw.full_body(p, events)))
+            return json.loads(asyncio.run(self.gw.full_body(self.G.Reply(p), events)))
         with contextlib.redirect_stderr(io.StringIO()):
             frames = asyncio.run(self._frames(p, events))
         return [json.loads(frame.split("data: ", 1)[1]) for frame in frames if frame != "data: [DONE]\n\n"]

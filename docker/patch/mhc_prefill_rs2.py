@@ -33,8 +33,8 @@ Safety invariants:
   - Never engages during CUDA graph capture, decode, mixed decode+prefill,
     sequence-parallel mode, TP != 2, or T < DSV41_PREFILL_RS2_MIN_ROWS.
   - Bit-exact self-check on first eligible transition across both TP ranks (verdict
-    all-reduced so both ranks agree deterministically). Any mismatch or unexpected
-    runtime condition restores full-row state and disarms cleanly.
+    all-reduced so both ranks agree deterministically). Only a paired verdict
+    can disarm a live collective path. Unexpected local failures must propagate.
   - Top-level imports are stdlib only.
 
 Attribution:
@@ -1144,7 +1144,7 @@ def _resolve_tp_comm():
         return None, -1, None
     rank = int(getattr(tp_group, "rank_in_group", -1))
     if rank not in (0, 1):
-        return None, -1, None
+        raise RuntimeError("invalid TP2 rank for RS2 prefill")
     dev_comm = getattr(tp_group, "device_communicator", None)
     pynccl = getattr(dev_comm, "pynccl_comm", None) if dev_comm is not None else None
     if pynccl is not None and not getattr(pynccl, "disabled", False):
@@ -1152,7 +1152,7 @@ def _resolve_tp_comm():
     device_group = getattr(tp_group, "device_group", None)
     if device_group is not None:
         return tp_group, rank, _DistComm(device_group, rank)
-    return None, -1, None
+    raise RuntimeError("no TP2 communicator for RS2 prefill")
 
 
 def _active_ced_layers(model, end: int) -> tuple[int, ...]:
@@ -1226,15 +1226,32 @@ def _swa_fp8_ag_eligible(layer, rows: int, *, pcf_mod=None, cudnn_mod=None) -> b
     return bool(pcf_mod.qkv_handoff_eligible(attn.fused_wqa_wkv, rows, NORM_H, cudnn_mod=cudnn_mod))
 
 
+def _require_fp8_path(layer, rows, bucket, fast, dense) -> bool:
+    """Only shared shape, settings or a paired decision select BF16."""
+    if (layer.attn.compressor is not None or layer.attn.indexer is not None
+            or rows < _STATE["fp8_min_rows"]
+            or dense._STATE.get("dense_declined")):
+        return False
+    if (not is_swa_fp8_ag_shape_eligible(rows, NORM_H, m_bucket=bucket)
+            or not _swa_fp8_ag_eligible(layer, rows, pcf_mod=fast, cudnn_mod=dense)):
+        raise RuntimeError("TP2 SWA FP8 AllGather lost its cuDNN consumer")
+    return True
+
+
 def _is_pure_prefill_step(model, rows: int, inputs_embeds) -> bool:
     if rows < _STATE["min_rows"]:
         return False
     if getattr(model, "use_sequence_parallel", False):
         return False
     try:
-        from vllm.forward_context import get_forward_context
+        from vllm.config.compilation import CUDAGraphMode
+        from vllm.forward_context import get_forward_context, is_forward_context_available
 
+        if not is_forward_context_available():
+            return False
         fc = get_forward_context()
+        if fc.cudagraph_runtime_mode != CUDAGraphMode.NONE:
+            return False
         attn_meta = getattr(fc, "attn_metadata", None)
         if isinstance(attn_meta, dict):
             swa_prefix = getattr(model, "engram_swa_prefix", None)
@@ -1252,8 +1269,8 @@ def _is_pure_prefill_step(model, rows: int, inputs_embeds) -> bool:
                     or int(getattr(swa_meta, "num_prefill_tokens", -1)) != rows
                 ):
                     return False
-    except Exception:  # noqa: BLE001
-        return False
+    except Exception as exc:
+        raise RuntimeError("cannot verify TP2 prefill metadata") from exc
     return True
 
 
@@ -1271,11 +1288,22 @@ def install() -> str:
 
     if not mhc_prefill.enabled():
         return "not armed (requires DSV41_MHC_PREFILL_FUSED=1)"
+    fused = cls_layer.forward
+    while not getattr(fused, "_dsv41_mhc_prefill_fused", False) and hasattr(fused, "__wrapped__"):
+        fused = fused.__wrapped__
+    if not getattr(fused, "_dsv41_mhc_prefill_fused", False):
+        raise RuntimeError("RS2 missing its fused mHC decoder wrapper")
 
     _STATE["min_rows"] = min_rows()
     _STATE["armed"] = True
     _STATE["checked"] = False
-    _STATE["fp8_ag_armed"] = fp8_ag_enabled()
+    # Commit only configured paths. The scheduler and model determine
+    # the shapes on both ranks. A process-local disarm is not a vote.
+    import prefill_cudnn_fast as fast
+    import prefill_mxfp8_cudnn as dense
+
+    _STATE["fp8_ag_armed"] = fp8_ag_enabled() and fast.enabled() and dense.enabled()
+    _STATE["fp8_min_rows"] = dense.min_m() if _STATE["fp8_ag_armed"] else 0
     _STATE["fp8_ag_checked"] = False
     _STATE["fp8_ag_logged"] = False
 
@@ -1300,7 +1328,7 @@ def install() -> str:
                     ctx.tensor_ptr = int(input_.data_ptr())
                     return input_
                 if ctx.captured:
-                    ctx.multiple = True
+                    raise RuntimeError("unexpected second tensor-parallel reduction")
             return orig_ar(self, input_, *args, **kwargs)
 
         _rs2_all_reduce.__wrapped__ = orig_ar
@@ -1313,10 +1341,12 @@ def install() -> str:
     def _rs2_model_forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None, **kwargs):
         prev_ctx = getattr(_TLS, "run_ctx", None)
         run_ctx = None
+        if _STATE["armed"] and not (
+            mhc_prefill._STATE.get("armed", False) and mhc_prefill._STATE.get("mega_ok", False)
+        ):
+            raise RuntimeError("RS2 lost the fused mHC implementation")
         if (
             _STATE["armed"]
-            and mhc_prefill._STATE.get("armed", False)
-            and mhc_prefill._STATE.get("mega_ok", False)
             and intermediate_tensors is None
             and positions is not None
             and positions.ndim == 1
@@ -1438,16 +1468,7 @@ def install() -> str:
                 or tuple(x.shape) != (rows, NORM_H)
                 or x.dtype != torch.bfloat16
             ):
-                # Unexpected state break: restore and fall back cleanly.
-                _disarm(f"attn_rs2 state mismatch at layer {layer_idx}")
-                ctx.active = False
-                if sharded is not None:
-                    residual, post_mix, res_mix, pre_mix = ctx.comm.restore(sharded)
-                    ctx.sharded = None
-                return orig_layer_fwd(
-                    self, x, positions, input_ids, pre_mix, post_mix, res_mix,
-                    residual, engram_hashes, engram_mask,
-                )
+                raise RuntimeError(f"TP2 sharded attention state mismatch at layer {layer_idx}")
             apply_attn = _make_apply_shard(
                 mhc_prefill, fnp_attn, self.hc_attn_scale, self.hc_attn_base,
                 self.rms_norm_eps, self.hc_eps, self.hc_eps, self.hc_post_alpha,
@@ -1455,21 +1476,11 @@ def install() -> str:
             )
             use_fp8_ag = False
             if _STATE["fp8_ag_armed"] and is_swa_fp8_ag_shape_eligible(rows, NORM_H):
-                try:
-                    import prefill_cudnn_fast as _pcf
-                    import prefill_mxfp8_cudnn as _pmc
-                except Exception:  # noqa: BLE001
-                    _pcf = None
-                    _pmc = None
-                if _pcf is not None and _pmc is not None:
-                    mb = _pmc.select_cudnn_bucket(rows)
-                    if (
-                        is_swa_fp8_ag_shape_eligible(rows, NORM_H, m_bucket=mb)
-                        and _swa_fp8_ag_eligible(self, rows, pcf_mod=_pcf, cudnn_mod=_pmc)
-                    ):
-                        pcf_mod = _pcf
-                        fp8_m_bucket = mb
-                        use_fp8_ag = True
+                mb = dense.select_cudnn_bucket(rows)
+                if _require_fp8_path(self, rows, mb, fast, dense):
+                    pcf_mod = fast
+                    fp8_m_bucket = mb
+                    use_fp8_ag = True
 
             if use_fp8_ag:
                 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
@@ -1547,6 +1558,8 @@ def install() -> str:
 
         # ---- Phase 2: Attention forward (suppress wo_b AR when ffn_rs2) ----
         fnp_ffn = mhc_prefill._packed_fn(self.hc_ffn_fn) if lp.ffn_rs2 else None
+        if lp.ffn_rs2 and fnp_ffn is None:
+            raise RuntimeError(f"missing TP2 FFN mHC coefficients at layer {layer_idx}")
         want_ffn_rs2 = bool(lp.ffn_rs2 and fnp_ffn is not None and _STATE["armed"] and ctx.active)
         if qkv_handoff_armed:
             pcf_mod.stash_qkv_handoff(
@@ -1574,11 +1587,11 @@ def install() -> str:
                 attn_suppressed = False
 
             if qkv_handoff_armed:
-                consumed = not pcf_mod.has_pending_qkv_handoff()
+                consumed = pcf_mod.qkv_handoff_completed()
                 if qkv_just_checked:
                     consumed = ctx.comm.all_reduce_flag(consumed, x.device)
                 if not consumed:
-                    _disarm_fp8_ag(f"qkv handoff was not consumed at layer {layer_idx}")
+                    raise RuntimeError(f"missing TP2 qkv handoff at layer {layer_idx}")
                 else:
                     _STATE["fp8_ag_hits"] += 1
                     if not _STATE["fp8_ag_logged"]:
@@ -1629,8 +1642,7 @@ def install() -> str:
                 _STATE["transitions"] += 1
         else:
             if want_ffn_rs2 and not attn_suppressed:
-                _disarm(f"wo_b all_reduce was not suppressed at layer {layer_idx}")
-                ctx.active = False
+                raise RuntimeError(f"wo_b reduction was not suppressed at layer {layer_idx}")
             if ctx.sharded is not None:
                 residual, post_mix, res_mix, attn_pre = ctx.comm.restore(ctx.sharded)
                 ctx.sharded = None
@@ -1660,13 +1672,7 @@ def install() -> str:
                     ctx.sharded.comb_view,
                     ctx.sharded.pre_view,
                 )
-            # Unexpected: FFN did not trigger the expected AR; restore full state and disarm.
-            _disarm(f"ffn all_reduce was not suppressed at layer {layer_idx}")
-            ctx.active = False
-            residual, post_mix, res_mix, ffn_pre = ctx.comm.restore(ctx.sharded)
-            ctx.sharded = None
-            _STATE["restores"] += 1
-            return x, residual, post_mix, res_mix, ffn_pre
+            raise RuntimeError(f"FFN reduction was not suppressed at layer {layer_idx}")
 
         x = self.ffn(x, input_ids)
         if ctx.sharded is not None:
@@ -1678,6 +1684,10 @@ def install() -> str:
     _rs2_layer_forward.__wrapped__ = orig_layer_fwd
     _rs2_layer_forward._dsv41_mhc_prefill_rs2 = True
     cls_layer.forward = _rs2_layer_forward
+    mhc_prefill._STATE["rs2_bound"] = True
+    if _STATE["fp8_ag_armed"]:
+        fast._STATE["rs2_bound"] = True
+        dense._STATE["rs2_bound"] = True
     return f"mhc prefill rs2 armed (min_rows={_STATE['min_rows']}, single-stream zero-alloc)"
 
 

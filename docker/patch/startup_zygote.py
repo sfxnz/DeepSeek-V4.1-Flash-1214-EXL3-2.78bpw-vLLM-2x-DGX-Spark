@@ -1,7 +1,7 @@
 """Wave 2 Startup Track B1: CUDA-Clean Fork-Zygote + CoW EngineCore/Worker_TP0 Launch.
 
 Eliminates redundant cold Python/PyTorch/Triton/Transformers imports on the head node
-(spark1) and reduces head UMA PSS by sharing read-only libtorch/vLLM/Triton pages via
+(head) and reduces head UMA PSS by sharing read-only libtorch/vLLM/Triton pages via
 Linux Copy-on-Write (CoW):
 
 1. In APIServer (pid=1, head only, NOT --headless worker), before vllm.config or

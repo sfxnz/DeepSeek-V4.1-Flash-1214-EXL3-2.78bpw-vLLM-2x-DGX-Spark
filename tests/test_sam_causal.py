@@ -7,10 +7,9 @@ import io
 import random
 import sys
 import unittest
-from contextlib import redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace as Obj
-from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "docker" / "patch"))
@@ -164,18 +163,75 @@ def _scheduler_types():
     return Scheduler, ns["AsyncScheduler"]
 
 
+@contextmanager
+def _stub_modules(modules):
+    # Only restore the named entries. Removing other modules imported by
+    # the installer is unsafe when those modules contain native extensions.
+    with ExitStack() as restore:
+        for name, module in modules.items():
+            if name in sys.modules:
+                restore.callback(sys.modules.__setitem__, name, sys.modules[name])
+            else:
+                restore.callback(sys.modules.pop, name, None)
+            sys.modules[name] = module
+        yield
+
+
+def _metric_types():
+    # Both installers patch these classes in place. Give each scheduler
+    # fresh classes and exercise the real hooks without loading vLLM.
+    class DraftStats:
+        def __init__(self):
+            self.num_drafts = self.num_draft_tokens = self.num_accepted_tokens = 0
+            self.num_accepted_tokens_per_pos = [0] * 5
+            self.num_draft_tokens_per_pos = [0] * 5
+
+        def observe_draft(self, num_draft_tokens, num_accepted_tokens):
+            raise AssertionError("wide draft metrics hook was not installed")
+
+    class RequestStats:
+        def __init__(self):
+            self.histogram = [0] * 6
+
+        def observe(self, num_draft_tokens, num_accepted, detailed=False):
+            self.histogram[num_accepted] += 1
+            return num_draft_tokens, num_accepted, detailed
+
+    return DraftStats, RequestStats
+
+
 class SchedulerIntegration(unittest.TestCase):
     def scheduler(self, block2=False, sync=False, **options):
         scheduler, async_scheduler = _scheduler_types()
+        self.draft_stats, self.request_stats = _metric_types()
         modules = {
+            "vllm.v1.spec_decode.metrics": Obj(SpecDecodingStats=self.draft_stats),
+            "vllm.v1.metrics.stats": Obj(RequestSpecDecodeMetrics=self.request_stats),
             "vllm.v1.core.sched.async_scheduler": Obj(AsyncScheduler=async_scheduler),
             "vllm.v1.core.sched.scheduler": Obj(Scheduler=scheduler),
         }
-        with patch.dict(sys.modules, modules), redirect_stdout(io.StringIO()):
+        with _stub_modules(modules), redirect_stdout(io.StringIO()):
             sam._install_scheduler_hooks(sam.SAMConfig(enabled=True, max_extra=6, hysteresis_miss=1))
             if block2:
                 b2._install_scheduler_hooks(b2.Block2Config(enabled=True))
             return (scheduler if sync else async_scheduler)(**options)
+
+    def test_wide_metrics_use_fresh_classes_for_each_scheduler(self):
+        previous = None
+        for block2 in (False, True):
+            with self.subTest(block2=block2):
+                self.scheduler(block2=block2)
+                self.assertIsNot(previous, self.draft_stats)
+                previous = self.draft_stats
+                stats = self.draft_stats()
+                stats.observe_draft(9, 8)
+                self.assertEqual((stats.num_drafts, stats.num_draft_tokens,
+                                  stats.num_accepted_tokens), (1, 9, 8))
+                self.assertEqual(stats.num_draft_tokens_per_pos, [1] * 5)
+                self.assertEqual(stats.num_accepted_tokens_per_pos, [1] * 5)
+                request = self.request_stats()
+                self.assertEqual(request.observe(9, 8, detailed=True), (9, 8, True))
+                self.assertEqual(request.histogram, [0] * 8 + [1])
 
     def test_pending_bonus_and_inflight_drafts_align_forecast(self):
         for outstanding, verifying in [(0, 0), (0, 5), (6, 5), (6, 9)]:
@@ -316,7 +372,7 @@ class WorkerRows(unittest.TestCase):
         buf = Buffer()
         states = Obj(req_id_to_index={"copy": 0, "b2": 1}, draft_tokens=buf)
         runner = Obj(req_states=states, _dsv41_sam_k_base=5, _dsv41_sam_k_wide=9)
-        with patch.dict(sys.modules, {"torch": Obj(tensor=lambda tokens, **kwargs: list(tokens))}):
+        with _stub_modules({"torch": Obj(tensor=lambda tokens, **kwargs: list(tokens))}):
             sam._apply_sam_tails(runner, _step({"copy": [-1] * 5 + [0, 42], "b2": [-1] * 9}))
             self.assertEqual(buf.rows[0], [0, 1, 2, 3, 4, 0, 42, 0, 0])
             self.assertEqual(buf.rows[1], list(range(10, 19)))

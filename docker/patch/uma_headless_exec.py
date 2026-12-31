@@ -1,9 +1,9 @@
 """Track A3(a): Direct in-process headless worker + post-capture UMA memory trim.
 
-Eliminates two major UMA wastes on bottleneck spark2 (and trims spark1):
+Eliminates two major UMA wastes on bottleneck worker (and trims head):
   1. Direct in-process headless worker (DSV41_HEADLESS_INPROC=1):
      When vLLM runs with --headless on a follower node with local_world_size == 1
-     (spark2 in 2x DGX Spark TP=2), stock vLLM spawns a second full Python interpreter
+     (worker in 2x DGX Spark TP=2), stock vLLM spawns a second full Python interpreter
      (Worker_TP1) and leaves pid=1 sleeping forever in start_worker_monitor(inline=True)
      holding 1,109 MiB PSS (1,319 MiB RSS) + an 11.8 MiB resource_tracker subprocess,
      plus ~5-6s of redundant cold Python/Torch/vLLM import.
@@ -92,7 +92,7 @@ def _read_proc_mem_summary() -> tuple[float, float]:
 
 
 def _is_eligible_inproc_headless(executor: Any) -> bool:
-    """True only for single-GPU-per-node follower headless executor (spark2)."""
+    """True only for single-GPU-per-node follower headless executor (worker)."""
     if getattr(executor, "monitor_workers", True):
         return False
     pc = getattr(executor, "parallel_config", None)

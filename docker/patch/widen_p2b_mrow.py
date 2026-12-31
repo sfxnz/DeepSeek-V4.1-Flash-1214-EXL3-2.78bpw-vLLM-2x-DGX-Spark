@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """True m-row vllm-exl3 p2b fused MoE: scale each phase's work list by m.
 
-Not a serial `for (row) { whole moe; grid.sync(); }`. That was slower on GB10
-(13.2 tok/s vs 15.3). Each phase keeps the same barrier count as m=1. Work
+Not a serial `for (row) { whole moe; grid.sync(); }`.
+Each phase keeps the same barrier count as m=1. Work
 items become m * experts * groups. Scratch is {e, m, dim}. GEMV tiles stay
 one row (A2/C already point at that row).
 

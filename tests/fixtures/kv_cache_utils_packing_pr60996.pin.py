@@ -1,6 +1,6 @@
 # The same region after vLLM PR #60996's v1/core/kv_cache_utils.py hunk (open upstream PR, "Size packed
 # groups by pooled bytes per request, not layer padding") was applied to e15's file with patch(1) (offset 76,
-# fuzz 1 on a context line): lines 1901-2070 of /home/sfxnz/projects/data/dsv41-1017/perf2/upstream/notes/pr60996/e15/kv_cache_utils.py.
+# fuzz 1 on a context line): lines 1901-2070 of upstream/notes/pr60996/e15/kv_cache_utils.py.
 # --- excerpt ---
 def _get_packed_kv_cache_groups(
     vllm_config: VllmConfig,

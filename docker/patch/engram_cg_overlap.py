@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""In-CUDA-graph Engram AIO overlap controller for DeepSeek-V4.1-1214.
+"""Parallel mapped Engram staging for DeepSeek-V4.1-1214 CUDA graphs.
 
 Adapted from sfxnz/Qwen4-35B-A3B-FP8-vLLM-DGX-Spark
 (kernels/ple_aio_offload.py, 2243eea5069657af8cadf374a39fd8982c4da78d, MIT).
@@ -9,15 +9,15 @@ How it engages (DSV41_ENGRAM_CG_OVERLAP=1, needs DSV41_ENGRAM_NATIVE_STAGE=1):
   * EngramDiskStager.__init__ allocates one cudaHostAllocMapped slot per
     Engram table (64-byte flag followed by bf16 rows) and loads the prebuilt
     engram_wait_copy_kernel cubin through the CUDA driver API.
-  * After the native stage's hash and DtoH sync, stage() starts one background
-    thread per table. Each thread runs the verified engram_native.c gather into
-    the mapped rows and publishes the flag with a release store.
+  * Only a confirmed FULL replay can gather directly into the mapped rows.
+    The native stage's pool reads the tables in parallel after the hash and
+    DtoH sync. The caller joins both reads before publishing either flag.
     DSV41_ENGRAM_DECODE_DIRECT=1 reuses one Linux AIO queue per table, with
     full buffered retries before publishing any slot on direct I/O failure.
   * The captured FULL CUDA graph runs engram_wait_copy_kernel inside each
-    Engram.embed(), so the GPU waits on the flag with ld.acquire.sys and copies
-    the mapped rows into staged_rows at Layer 1 and Layer 14. The host gather
-    therefore overlaps Embed + Layer 0 (and, for table 1, Layers 0..13).
+    Engram.embed(). The GPU reads the ready flag with ld.acquire.sys and
+    copies the mapped rows into staged_rows at Layer 1 and Layer 14. The
+    kernel cannot report a failed read, so replay requires a complete gather.
 
 Why this is safe to fall back:
   * DSV41_ENGRAM_CG_OVERLAP=0, a missing native stage, missing cubin, gcc or
@@ -27,17 +27,15 @@ Why this is safe to fall back:
     any overlap is attempted.
   * The first CG-eligible step runs a GPU kernel round-trip self-test and a
     bit-exact check of the mapped gather against the stock Python gather.
-  * Any later failure prints one LOG_DISARMED line and falls back to the stock
-    stage. Because a graph captured earlier may already contain the wait-copy
-    kernel, fallback steps still copy the current rows into the mapped buffer
-    and publish the flag, so the in-graph kernel copies the same bytes
-    (idempotent, never stale).
+  * A failed gather disarms mapped staging and retries the synchronous stage.
+    Graphs captured earlier can still contain a wait-copy kernel. Publish
+    the synchronous rows only after every copy succeeds. A failed refill
+    must stop the step before it reaches any captured kernel.
 
 Ordering invariant used for the single mapped slot per table: stage() runs
 after the previous step's stream work (the early-hash DtoH event sync, or the
 late hash + sync) has completed, so the previous graph's wait-copy has already
-finished reading the mapped buffer before a new background gather writes it.
-begin_step() also joins any still-running background thread before the hash.
+finished reading the mapped buffer before a new gather writes it.
 """
 
 from __future__ import annotations
@@ -46,8 +44,6 @@ import ctypes
 import hashlib
 import os
 import subprocess
-import threading
-import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -282,10 +278,13 @@ class CudaDriver:
                 ctypes.byref(dev), host, ctypes.c_uint(0)
             )
             self._check(rc, "cuMemHostGetDevicePointer_v2")
-        except Exception:
-            self.lib.cuMemFreeHost(host)
+            if not host.value or not dev.value:
+                raise CudaDriverError("mapped memory returned a null pointer")
+            return int(host.value), int(dev.value)
+        except BaseException:
+            if host.value:
+                self.lib.cuMemFreeHost(host)
             raise
-        return int(host.value), int(dev.value)
 
     def free_host(self, host_addr: int) -> None:
         try:
@@ -353,6 +352,59 @@ def _batch_from_stager(stager):
     return None
 
 
+def _bind_full_replay(state_cls, full_mode) -> None:
+    """Pass V2's dispatch decision to the stage of exactly that input batch.
+
+    Eager ops can synchronize CUDA while holding the GIL. A GPU wait on
+    a flag which a Python gather thread must publish can then deadlock.
+    PIECEWISE replay can also run eager ops between captured segments.
+    """
+    import functools
+    import weakref
+
+    attn = state_cls.prepare_attn
+    inputs = state_cls.prepare_inputs
+    if getattr(attn, "_dsv41_engram_dispatch", False):
+        return
+
+    @functools.wraps(attn)
+    def prepare_attn(self, input_batch, cudagraph_mode, block_tables, slot_mappings,
+                     attn_groups, kv_cache_config, for_capture=False):
+        self._dsv41_full_batch = None
+        result = attn(self, input_batch, cudagraph_mode, block_tables, slot_mappings,
+                      attn_groups, kv_cache_config, for_capture=for_capture)
+        if cudagraph_mode is full_mode and not for_capture:
+            try:
+                self._dsv41_full_batch = weakref.ref(input_batch)
+            except TypeError:
+                pass  # An unfamiliar batch stays synchronous.
+        return result
+
+    @functools.wraps(inputs)
+    def prepare_inputs(self, input_batch, req_states):
+        batch = getattr(self, "_dsv41_full_batch", None)
+        self._dsv41_full_batch = None
+        stager = getattr(self, "engram_stager", None)
+        ctrl = getattr(stager, "_cg_controller", None)
+        if ctrl is None:
+            return inputs(self, input_batch, req_states)
+        live = getattr(input_batch, "num_tokens", None)
+        padded = getattr(input_batch, "num_tokens_after_padding", None)
+        known = isinstance(live, int) and isinstance(padded, int) and 0 < live <= padded
+        ctrl.full_replay = known and batch is not None and batch() is input_batch
+        ctrl.expected_tokens = live if ctrl.full_replay else 0
+        ctrl.padded_tokens = padded if known else 0
+        try:
+            return inputs(self, input_batch, req_states)
+        finally:
+            ctrl.full_replay = False
+            ctrl.expected_tokens = ctrl.padded_tokens = 0
+
+    prepare_attn._dsv41_engram_dispatch = True
+    state_cls.prepare_attn = prepare_attn
+    state_cls.prepare_inputs = prepare_inputs
+
+
 def _is_short_prefill(stager, n: int) -> bool:
     """True when the batch carries a prefill request of >= 8 tokens.
 
@@ -416,17 +468,14 @@ class CgSlot:
         self.data_bytes = self.layout.total_bytes - self.layout.data_offset
         self.torch = torch_mod
         self.driver = driver
-        # cuMemHostAlloc memory is uninitialised. Start with the flag published
-        # so a graph captured before the first stage call never spins.
-        flag_release(self.flag_host, 1)
         self.pending = False
         self.pending_n = 0
-        self.thread = None
-        self.error = None
         self.stats = (ctypes.c_int64 * 5)()
         self._host_arr = (ctypes.c_uint8 * self.data_bytes).from_address(self.data_host)
         self.mapped_u8 = torch_mod.frombuffer(self._host_arr, dtype=torch_mod.uint8)
         self.mapped_u8.zero_()
+        # Dummy graph capture can precede the first stage. Initialize its rows first.
+        flag_release(self.flag_host, 1)
         self.mapped_tensor = self.mapped_u8.view(torch_mod.bfloat16).view(
             self.cap, self.local_heads, self.dim
         )
@@ -470,19 +519,19 @@ class CgController:
         self.cap = int(cap)
         self.engaged_step = False
         self.engaged_once = False
+        self.full_replay = False
+        self.expected_tokens = self.padded_tokens = 0
+        self.sync_logged = False
         self.kernel_verified = False
         self.data_verified = False
         for slot in slots:
             slot.controller = self
 
-    def disarm(self, exc: BaseException, publish_flags: bool = True) -> None:
+    def disarm(self, exc: BaseException, publish_flags: bool = False) -> None:
+        # Keep the native stage's publish_flags keyword for compatibility.
+        # Only after_stage can publish a successful replacement on failure.
+        # An eager fallback can still need other tables from this step.
         _disarm(exc)
-        if publish_flags:
-            for slot in self.slots:
-                try:
-                    slot.set_flag(1)
-                except Exception:
-                    pass
 
     def native_verified(self) -> bool:
         try:
@@ -496,43 +545,46 @@ class CgController:
             and int(state.get("verify_left", 1)) == 0
         )
 
-    def _join_slot(self, slot: CgSlot) -> None:
-        th = slot.thread
-        slot.thread = None
-        if th is not None:
-            th.join()
-
     def begin_step(self) -> None:
-        """Clear per-step state and drain any previous background gather."""
+        """Clear replay bookkeeping. Workers never outlive the staging call."""
         self.engaged_step = False
         for slot in self.slots:
-            self._join_slot(slot)
             slot.pending = False
             slot.pending_n = 0
-            slot.error = None
 
     def after_stage(self, stager, ret) -> None:
         """Publish stock rows to the mapped buffers when CG did not engage."""
         n = int(ret) if ret is not None else 0
+        if self.expected_tokens and n != self.expected_tokens:
+            raise RuntimeError(f"engram FULL replay expected {self.expected_tokens} staged tokens, got {n}")
         if self.engaged_step or n <= 0 or n > self.cap:
             return
         self.publish_rows(stager, n)
 
+    def _publish_slots(self, n: int) -> None:
+        # A captured copy covers the padded graph, even though stage() gets
+        # only live tokens. Its tail must never expose a previous request.
+        if n < self.padded_tokens <= self.cap:
+            for slot in self.slots:
+                slot.mapped_tensor[n:self.padded_tokens].zero_()
+        for slot in self.slots:
+            slot.set_flag(1)
+
     def publish_rows(self, stager, n: int) -> None:
-        rows = getattr(stager, "rows_host", None)
-        if rows is None or len(rows) != len(self.slots):
-            return
-        for slot, buf in zip(self.slots, rows):
-            try:
-                self._join_slot(slot)
+        try:
+            rows = getattr(stager, "rows_host", None)
+            if rows is None or len(rows) != len(self.slots):
+                raise RuntimeError("engram cg fallback table count mismatch")
+            for slot in self.slots:
+                slot.set_flag(0)
+            for slot, buf in zip(self.slots, rows):
+                if buf.shape[0] < n:
+                    raise RuntimeError("engram cg fallback has too few rows")
                 slot.mapped_tensor[:n].copy_(buf[:n])
-            except Exception as exc:
-                _disarm(exc)
-            finally:
-                try:
-                    slot.set_flag(1)
-                except Exception as exc:
-                    _disarm(exc)
+            self._publish_slots(n)
+        except Exception as exc:
+            self.disarm(exc)
+            raise
 
     def _prepare_ids(self, stager, n: int) -> None:
         host = stager.hash_host
@@ -540,8 +592,7 @@ class CgController:
             slot.ids_buf[:n].copy_(host[:n, slot.layer, :])
 
     def _gather_slot(self, slot: CgSlot, n: int) -> None:
-        # begin_step() joins the previous workers. The native synchronous
-        # path and CG path never submit to the same table queue concurrently.
+        # The native retry only begins after every mapped gather has joined.
         if getattr(self.nat, "decode_direct", False) and self.nat._direct_gather(
             slot.index, int(slot.ids_buf.data_ptr()), slot.heads_valid, int(n),
             slot.data_host, int(slot.sw.data_ptr()), int(slot.ss.data_ptr()), slot.stats,
@@ -578,10 +629,6 @@ class CgController:
         rows = slot.engram.embed_tokens.disk.gather_dequant(file_rows, owned)
         return rows.view(n, slot.local_heads, slot.dim)
 
-    def _stock_into_slot(self, slot: CgSlot, n: int) -> None:
-        rows = self._stock_rows(slot, n)
-        slot.mapped_tensor[:n].copy_(rows)
-
     def _check_slots(self, stager, n: int) -> None:
         torch_mod = self.torch
         for slot in self.slots:
@@ -596,34 +643,25 @@ class CgController:
                 )
 
     def _kernel_selftest(self) -> None:
-        """GPU round-trip: mapped flag spin + mapped-to-CUDA copy bit-exact."""
+        """Verify the same pre-published, bit-exact copy used by FULL replay."""
         torch_mod = self.torch
         slot = self.slots[0]
         test_n = min(self.cap, 2)
         nbytes = test_n * slot.row_bytes
         pattern = (torch_mod.arange(nbytes, dtype=torch_mod.int64) % 251).to(torch_mod.uint8)
-        slot.mapped_u8[:nbytes].copy_(pattern)
         dst = torch_mod.empty(nbytes, dtype=torch_mod.uint8, device="cuda")
         slot.set_flag(0)
-
-        def _release() -> None:
-            time.sleep(0.002)
-            try:
-                slot.set_flag(1)
-            except Exception:
-                pass
-
-        th = threading.Thread(target=_release, name="dsv41-engram-cg-selftest", daemon=True)
-        th.start()
+        slot.mapped_u8[:nbytes].copy_(pattern)
+        slot.set_flag(1)
+        if flag_acquire(slot.flag_host) != 1:
+            raise RuntimeError("engram cg host flag self-test failed")
         stream = int(torch_mod.cuda.current_stream().cuda_stream)
         self.driver.launch(stream, slot.flag_dev, slot.data_dev, int(dst.data_ptr()), nbytes)
         torch_mod.cuda.synchronize()
-        th.join()
         got = dst.cpu()
         if not torch_mod.equal(got, pattern):
             raise RuntimeError("engram cg wait-copy kernel self-test mismatch")
         slot.mapped_u8.zero_()
-        slot.set_flag(1)
         self.kernel_verified = True
 
     def _note_engaged(self, n: int) -> None:
@@ -635,30 +673,43 @@ class CgController:
                 flush=True,
             )
 
-    def _bg_gather(self, slot: CgSlot, n: int) -> None:
+    def _gather_slots(self, n: int) -> None:
+        """Run both reads in the native pool and drain all writers before any retry."""
+        if len(self.slots) == 1:
+            self._gather_slot(self.slots[0], n)
+            return
+        pool = self.nat.pool
         try:
-            self._gather_slot(slot, n)
-        except Exception as exc:
-            slot.error = exc
-            _disarm(exc)
-            try:
-                # Fill the mapped buffer with the stock gather before publishing
-                # so the captured wait-copy kernel never copies partial data.
-                self._stock_into_slot(slot, n)
-            except Exception as exc2:
-                slot.error = exc2
-                print("dsv41: engram cg fallback gather failed: %r" % (exc2,), flush=True)
-        finally:
-            try:
-                slot.set_flag(1)
-            except Exception as exc:
-                _disarm(exc)
+            jobs = [pool.submit(self._gather_slot, slot, n) for slot in self.slots]
+        except BaseException:
+            # CPython can enqueue before Thread.start raises. A future that
+            # never reached the caller can still write to a mapped slot.
+            pool.shutdown(wait=True, cancel_futures=True)
+            self.nat.pool = None
+            raise
+        try:
+            for job in jobs:
+                job.result()
+        except BaseException:
+            from concurrent.futures import wait
+
+            wait(jobs)
+            raise
 
     def try_launch(self, stager, n: int) -> bool:
         if not _STATE["armed"]:
             return False
         n = int(n)
         if self.engaged_step or n <= 0 or n > self.cap:
+            return False
+        if not self.full_replay:
+            if not self.sync_logged:
+                print(f"dsv41: engram synchronous stage outside FULL replay (n={n})", flush=True)
+                self.sync_logged = True
+            return False
+        # before_embed only records a wait-copy for a graph that fits the
+        # mapped allocation. Larger captures require the native H2D copies.
+        if self.padded_tokens > self.cap or (self.expected_tokens and self.expected_tokens != n):
             return False
         if not self.native_verified():
             return False
@@ -668,41 +719,19 @@ class CgController:
             return False
         if _is_short_prefill(stager, n):
             return False
-        started = []
         try:
             if not self.kernel_verified:
                 self._kernel_selftest()
             self._prepare_ids(stager, n)
+            for slot in self.slots:
+                slot.set_flag(0)
+            self._gather_slots(n)
             if not self.data_verified:
-                # One blocking, bit-exact check of the mapped gather against the
-                # stock Python gather before the first overlapped step.
-                for slot in self.slots:
-                    self._gather_slot(slot, n)
                 self._check_slots(stager, n)
                 self.data_verified = True
                 if getattr(self.nat, "decode_direct", False):
                     print(f"dsv41: engram decode direct CG self-check bit-exact (n={n})", flush=True)
-                for slot in self.slots:
-                    slot.set_flag(1)
-                    slot.pending = True
-                    slot.pending_n = n
-                self.engaged_step = True
-                self._note_engaged(n)
-                return True
-            for slot in self.slots:
-                slot.error = None
-            for slot in self.slots:
-                slot.set_flag(0)
-            for slot in self.slots:
-                th = threading.Thread(
-                    target=self._bg_gather,
-                    args=(slot, n),
-                    name="dsv41-engram-cg-%d" % slot.index,
-                    daemon=True,
-                )
-                slot.thread = th
-                th.start()
-                started.append(slot)
+            self._publish_slots(n)
             for slot in self.slots:
                 slot.pending = True
                 slot.pending_n = n
@@ -710,16 +739,12 @@ class CgController:
             self._note_engaged(n)
             return True
         except Exception as exc:
-            for slot in started:
-                self._join_slot(slot)
-            self.disarm(exc, publish_flags=True)
+            self.begin_step()
+            self.disarm(exc)
             return False
 
     def _eager_fill(self, engram, hash_ids) -> None:
-        try:
-            engram.embed_tokens._disk_lookup(hash_ids, engram._staged_rows_for_ubatch())
-        except Exception as exc:
-            print("dsv41: engram cg eager fallback failed: %r" % (exc,), flush=True)
+        engram.embed_tokens._disk_lookup(hash_ids, engram._staged_rows_for_ubatch())
 
     def before_embed(self, engram, hash_ids) -> None:
         slot = getattr(engram, "_dsv41_cg_slot", None)
@@ -728,6 +753,8 @@ class CgController:
         try:
             t = int(hash_ids.shape[0])
         except Exception:
+            if slot.pending:
+                raise
             return
         if t <= 0:
             return
@@ -735,23 +762,25 @@ class CgController:
         if slot.pending:
             pending_n = slot.pending_n
             slot.pending = False
+            # Pending is set only after the staging barrier. A dispatch that
+            # falls back to eager can safely consume these completed rows.
             if t != pending_n or t > self.cap:
-                self.disarm(
-                    RuntimeError(
-                        "engram cg embed shape mismatch t=%d pending=%d cap=%d"
-                        % (t, pending_n, self.cap)
-                    ),
-                    publish_flags=False,
+                exc = RuntimeError(
+                    "engram cg embed shape mismatch t=%d pending=%d cap=%d"
+                    % (t, pending_n, self.cap)
                 )
-                if not capturing:
-                    self._eager_fill(engram, hash_ids)
+                self.disarm(exc)
+                if capturing:
+                    raise exc
+                self._eager_fill(engram, hash_ids)
                 return
             try:
                 slot.launch_kernel(t)
             except Exception as exc:
-                self.disarm(exc, publish_flags=False)
-                if not capturing:
-                    self._eager_fill(engram, hash_ids)
+                self.disarm(exc)
+                if capturing:
+                    raise
+                self._eager_fill(engram, hash_ids)
             return
         if capturing and _STATE["armed"] and t <= self.cap:
             try:
@@ -798,11 +827,15 @@ def _build_controller(stager, torch_mod):
         raise RuntimeError("engram cg token cap is zero")
     driver = CudaDriver(torch_mod)
     slots = []
+    # Reserve bookkeeping before the first allocation. CgSlot can fail
+    # while creating its tensor views or scratch, before slots.append.
+    allocations = [None] * len(tables)
     try:
         for i, (engram, tab) in enumerate(zip(engrams, tables)):
             host_ptr, dev_ptr = driver.host_alloc_mapped(
                 MappedEngramSlot.create(cap, int(nat.local_heads) * int(tab[4]) * 2).total_bytes
             )
+            allocations[i] = host_ptr
             slots.append(
                 CgSlot(
                     i,
@@ -816,11 +849,12 @@ def _build_controller(stager, torch_mod):
                     dev_ptr,
                 )
             )
-    except Exception:
-        for slot in slots:
-            driver.free_host(slot.allocation_host)
+        return CgController(stager, nat, torch_mod, driver, slots, cap)
+    except BaseException:
+        for ptr in allocations:
+            if ptr is not None:
+                driver.free_host(ptr)
         raise
-    return CgController(stager, nat, torch_mod, driver, slots, cap)
 
 
 def install(env=None) -> str:
@@ -838,6 +872,10 @@ def install(env=None) -> str:
         _disarm(RuntimeError("DSV41_ENGRAM_NATIVE_STAGE is not armed; engram cg overlap skipped"))
         return "not installed (DSV41_ENGRAM_NATIVE_STAGE is not armed)"
 
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.models.deepseek_v4_1.nvidia.model_state import DeepseekV41ModelState
+
+    _bind_full_replay(DeepseekV41ModelState, CUDAGraphMode.FULL)
     orig_init, orig_stage, orig_embed = cls.__init__, cls.stage, eng.Engram.embed
 
     def __init__(self, hash_state, engrams):

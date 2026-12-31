@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -13,6 +14,15 @@ import warmup  # noqa: E402
 
 
 class WarmupRequestTests(unittest.TestCase):
+    def test_strict_checks_content_and_exact_arithmetic(self) -> None:
+        requests = [("greedy", "test", 0.0, 16), ("prefill", "test", 0.0, 8)]
+        for outputs, want in ((["323", "Ready"], 0), (["1323"], 1), ([""], 1), (["323", " "], 1)):
+            with (patch.object(sys, "argv", ["warmup", "--strict"]),
+                  patch.object(warmup, "post", return_value={}),
+                  patch.object(warmup, "requests", return_value=requests),
+                  patch.object(warmup, "content_of", side_effect=outputs)):
+                self.assertEqual(warmup.main(), want)
+
     def test_nonce_requests_greedy_sampled_and_prefills(self) -> None:
         reqs = warmup.requests("00c0ffee00c0ffee", vision=False)
         self.assertEqual([r[0] for r in reqs], ["greedy", "t=0.7", "prefill", "prefill-300", "prefill-1000"])

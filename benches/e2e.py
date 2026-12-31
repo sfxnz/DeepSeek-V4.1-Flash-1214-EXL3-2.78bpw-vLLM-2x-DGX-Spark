@@ -1,31 +1,15 @@
 #!/usr/bin/env python3
-"""End-to-end bench with realistic prompts - the workload this serve is for.
+"""Check deterministic coding, 64k retrieval and tool arguments.
 
-Phases (all streamed, thinking off, effort low - the shipped defaults):
-  coding_agent : ~2k-token agent scaffold + real shell/python code in
-                 context, asks for one new guard in run.sh. Graded: must
-                 return a bash if-condition and a FORCE_UNSAFE_ mention.
-  doc_recall   : 64k-token technical doc with a passcode needle, asks for
-                 the passcode, then continues summarizing. Graded on the
-                 needle; measures cold long prefill TTFT and decode over a
-                 64k KV.
-  tool_json    : weather tool call, graded on parsed arguments JSON.
-
-Reports ttft, decode tok/s, and useful tok/s (completion tokens over wall
-for phases that pass their quality check). A config that fails a quality
-check scores zero useful tokens for that phase - fast garbage is not a win.
-Exit status is 1 when any phase fails its check.
-
-ignore_eos stays on for coding_agent and doc_recall (fixed-length decode
-timing, comparable with history) and is off for tool_json, so its tokens stop
-at the tool call instead of padding useful_tok_s with post-EOS text.
+Coding and retrieval keep their fixed output lengths. Tool generation stops
+at the call. Any failed check exits with status 1. Use benches/e2e.sh to
+follow successful checks with the separate sampled essay benchmark.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import statistics
 import sys
 import time
 import urllib.request
@@ -35,7 +19,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 
-from bench_decode import decode_rate  # noqa: E402
 from corpus import make_tokenizer, needle_prompt  # noqa: E402
 from tests.correctness import TOOLS  # noqa: E402
 
@@ -56,7 +39,7 @@ serving recipe. You edit the recipe repo directly. Rules you must follow:
 - Do not raise MAX_NUM_SEQS above the occupancy row you measured.
 - Do not vendor DeepJIT into the image; it is a kernel JIT library, not a
   serving stack, and the official V4.1 kernels are TileLang.
-- The worker node is spark2; SSH must work or the run refuses to start.
+- Set WORKER_HOST to the worker SSH destination. The launch requires SSH.
 - Document rejected experiments the same as accepted ones.
 
 The user will paste a section of run.sh and ask for one new guard or one
@@ -152,8 +135,6 @@ def post_chat(url, model, messages, *, max_tokens, tools=None,
         first = t1  # tool-only response: no content token
     return {
         "ttft_s": first - t0,
-        "wall_s": t1 - t0,
-        "decode_s": t1 - first,
         "content": "".join(content_parts),
         "tool_calls": tool_calls,
         "prompt_tokens": int(usage.get("prompt_tokens") or 0),
@@ -191,12 +172,16 @@ def grade_tool(res) -> tuple[bool, str]:
 
 
 def main() -> int:
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("--url", default="http://127.0.0.1:8000/v1/chat/completions")
     p.add_argument("--model", default="deepseek-ai/DeepSeek-V4.1-Flash-1214")
     p.add_argument("--recall-tokens", type=int, default=65536)
     p.add_argument("--runs", type=int, default=1)
+    p.add_argument("--with-sampled-prose", action="store_true",
+                   help="After all checks pass, run the verified sampled essay continuation")
     args = p.parse_args()
+    if args.runs < 1:
+        p.error("--runs must be positive")
     tok = make_tokenizer(args.url.rsplit("/v1", 1)[0], args.model)
     # Fresh docs per invocation: repeated prompts hit the prefix cache and
     # turn the 64k cold-prefill measurement into a near-free lookup.
@@ -214,14 +199,9 @@ def main() -> int:
         phases.append({"phase": "coding_agent", "run": r + 1, "pass": ok,
                        "detail": why,
                        "ttft_s": round(res["ttft_s"], 2),
-                       "decode_s": round(res["decode_s"], 2),
-                       "decode_tok_s": round(decode_rate(
-                           res["completion_tokens"], res["decode_s"]), 2),
                        "prompt_tokens": res["prompt_tokens"],
                        "completion_tokens": res["completion_tokens"]})
-        print(f"coding_agent run={r+1} pass={ok} {why} "
-              f"ttft={res['ttft_s']:.2f}s decode="
-              f"{phases[-1]['decode_tok_s']}", flush=True)
+        print(f"coding_agent run={r+1} pass={ok} {why}", flush=True)
 
         # doc_recall (fresh doc per run: cold prefill is the real cost)
         code = f"VERDIGRIS-{4200+r}"
@@ -236,14 +216,10 @@ def main() -> int:
         phases.append({"phase": "doc_recall", "run": r + 1, "pass": ok,
                        "detail": why,
                        "ttft_s": round(res["ttft_s"], 2),
-                       "decode_s": round(res["decode_s"], 2),
-                       "decode_tok_s": round(decode_rate(
-                           res["completion_tokens"], res["decode_s"]), 2),
                        "prompt_tokens": res["prompt_tokens"],
                        "completion_tokens": res["completion_tokens"]})
         print(f"doc_recall run={r+1} doc={ntok} pass={ok} {why} "
-              f"ttft={res['ttft_s']:.2f}s "
-              f"decode={phases[-1]['decode_tok_s']}", flush=True)
+              f"ttft={res['ttft_s']:.2f}s", flush=True)
 
         # tool_json
         res = post_chat(args.url, args.model, [
@@ -255,25 +231,24 @@ def main() -> int:
         phases.append({"phase": "tool_json", "run": r + 1, "pass": ok,
                        "detail": why,
                        "ttft_s": round(res["ttft_s"], 2),
-                       "decode_s": round(res["decode_s"], 2),
-                       "decode_tok_s": round(decode_rate(
-                           res["completion_tokens"], res["decode_s"]), 2),
                        "prompt_tokens": res["prompt_tokens"],
                        "completion_tokens": res["completion_tokens"]})
         print(f"tool_json run={r+1} pass={ok} {why}", flush=True)
 
-    useful = [ph for ph in phases if ph["pass"]]
-    total_completion = sum(ph["completion_tokens"] for ph in useful)
-    total_wall = sum(ph["ttft_s"] + ph["decode_s"] for ph in useful
-                     if "decode_s" in ph)
+    passed = sum(ph["pass"] for ph in phases)
     summary = {
+        "purpose": "quality",
         "phases": phases,
-        "useful_tok_s": round(total_completion / total_wall, 2)
-        if total_wall else 0.0,
-        "pass_rate": f"{len(useful)}/{len(phases)}",
+        "pass_rate": f"{passed}/{len(phases)}",
     }
     print("SUMMARY", json.dumps(summary, indent=1))
-    return 0 if len(useful) == len(phases) else 1
+    if passed != len(phases):
+        return 1
+    if args.with_sampled_prose:
+        from measure_sampled_prose import main as sampled_main
+
+        return sampled_main(["--url", args.url, "--model", args.model])
+    return 0
 
 
 if __name__ == "__main__":
