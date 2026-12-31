@@ -1,10 +1,10 @@
 """Where does MemFree go outside the torch pool? In-worker probe (DSV41_PREFILL_MEM_PROBE=1, default 0).
 
-perf2 integration4 boots PM-B4K and PM-A1: the node of rank 0 (spark1) loses 1.3-2.9 GiB of MemFree
+perf2 integration4 boots PM-B4K and PM-A1: the node of rank 0 (head) loses 1.3-2.9 GiB of MemFree
 in the first second of a long prompt's first chunks with torch's pool flat, and gets it back seconds
-later, at the prompt end or at the next NVRM NV_ERR_NO_MEMORY; spark2 (rank 1, same steps) only
+later, at the prompt end or at the next NVRM NV_ERR_NO_MEMORY; worker (rank 1, same steps) only
 shows its page cache moving. No /proc/meminfo bucket and no process RSS holds it, and Worker_TP0
-is the only CUDA process on spark1, so it is driver memory of that process. This probe reads, from
+is the only CUDA process on head, so it is driver memory of that process. This probe reads, from
 inside the worker, the stores such memory can sit in:
   - the CUDA default memory pool (stream-ordered cudaMallocAsync / cudaFreeAsync of a library),
     reserved and used bytes and its release threshold;

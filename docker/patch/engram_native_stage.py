@@ -460,7 +460,14 @@ class _NativeStager:
 
             pool = getattr(self, "pool", None)
             if pool is not None and len(self.tables) > 1:
-                futs = [pool.submit(_do_one, i) for i in range(1, len(self.tables))]
+                try:
+                    futs = [pool.submit(_do_one, i) for i in range(1, len(self.tables))]
+                except BaseException:
+                    # A submit failure can leave even an unreturned future
+                    # writing rows_host. Stop it before the stock retry.
+                    pool.shutdown(wait=True, cancel_futures=True)
+                    self.pool = None
+                    raise
                 try:
                     rows, misses, calls = _do_one(0)
                     for f in futs:
@@ -544,6 +551,9 @@ def _make_stage(orig_stage, torch, image_sentinel_mask):
             )
         if n <= 0 or not self.hash_state.ensure_cache():
             return 0
+        pa = getattr(self, "_eng_pa", None)
+        if pa is not None and any(pa._pending):
+            pa._drain_pending()
         early = _EARLY_HOOK[0]
         if early is None or not early.consume(
             self, input_ids, positions, query_start_loc, lookback_token_ids, n
@@ -565,10 +575,8 @@ def _make_stage(orig_stage, torch, image_sentinel_mask):
             self.hashes_ready.record()
             self.hashes_ready.synchronize()
         host = self.hash_host[:n]
-        # In-CUDA-graph overlap (engram_cg_overlap.py): once the native gather
-        # has verified itself, the mapped-buffer background gather + in-graph
-        # wait-copy replaces the synchronous gather + H2D. Any failure disarms
-        # and falls through to the existing path below.
+        # On verified FULL replay, join both mapped gathers before graph
+        # submission. A failed gather uses the native retry below.
         cg = getattr(self, "_cg_controller", None)
         if cg is not None and _STATE["verify_left"] == 0:
             try:

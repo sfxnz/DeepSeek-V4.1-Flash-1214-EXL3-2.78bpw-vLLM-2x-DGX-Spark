@@ -10,16 +10,17 @@ Reproduces the installed vLLM planner on this recipe's 43-layer topology:
 - 4 indexer K caches (layers 2, 8, 14, 20; 132 bytes/token, sharing the
   compressed-KV source page)
 
-Each compressed-KV group packs one MLA cache plus its indexer K cache. The
-planner shares one pool block width across all 50 groups, so the token capacity
-is:
+Each compressed-KV source packs one MLA cache plus its indexer K cache. The
+planner shares one pool block width across all groups (50 at the default
+context). The reported token capacity is:
 
   tokens = int((KV_CACHE_MEMORY // bytes_per_block) / pages_per_request
                * max_model_len)
 
-where pages_per_request is the sum over the 50 groups of the pages one
+where pages_per_request is the sum over all groups of the pages one
 max-length request draws. Validated against the installed vLLM planner in
 e23-1214: 2,278,965 tokens at 6.0 GiB and 2,468,866 at 6.5 GiB.
+Admission also reserves the null block that BlockPool holds permanently.
 
 Record widths:
 - v4_584: 584 B/token V4 record (448 FP8 NoPE + 128 B BF16 RoPE + 8 B footer
@@ -45,11 +46,14 @@ from __future__ import annotations
 import argparse
 import json
 import math
-from dataclasses import asdict, dataclass
+from collections import Counter
+from dataclasses import asdict, dataclass, replace
 from typing import Iterable
 
 GIB = 1 << 30
-DEFAULT_KV_CACHE_MEMORY = 6442450944  # 6.0 GiB, run.sh/recipe default
+# Reproduce the 6 GiB reference measurement by default. Launch preflight supplies
+# the actual pool, context, scheduler and prefill batch selected in run.sh.
+DEFAULT_KV_CACHE_MEMORY = 6442450944
 MAX_MODEL_LEN = 500000
 MAX_NUM_BATCHED_TOKENS = 8192
 ASYNC_SCHEDULING = True
@@ -62,7 +66,8 @@ KV_SOURCE_LAYERS = ((2, 2), (8, 2), (14, 2), (20, 1))
 RATIO2_MANAGER_BLOCK = 128  # sm120_page.manager_block_for_flashinfer_extra
 RATIO1_MANAGER_BLOCK = 64
 COMPRESSOR_RING_LAYERS = (2, 8, 14)
-COMPRESSOR_RING_PAGE_BYTES = 8 * 1024 * 4  # float32 [kv+score] rows, ring block 8
+COMPRESSOR_RING_ROWS = 8
+COMPRESSOR_RING_PAGE_BYTES = COMPRESSOR_RING_ROWS * 1024 * 4  # float32 [kv+score] rows
 INDEXER_ROW_BYTES = 132  # 128 FP8 + 4 FP32 scale bytes, indexer_kv_dtype=fp8
 
 
@@ -165,9 +170,15 @@ class CapacityPlan:
     tokens: int
     max_concurrency: float
 
+    @property
+    def minimum_memory_bytes(self) -> int:
+        """Per-rank pool for one full request including vLLM's reserved null block."""
+        return self.bytes_per_block * (self.pages_per_request + 1)
+
     def as_dict(self) -> dict:
         d = asdict(self)
         d["record_model"] = asdict(RECORD_MODELS[self.record])
+        d["minimum_memory_bytes"] = self.minimum_memory_bytes
         return d
 
 
@@ -177,6 +188,37 @@ def swa_pages_per_group(params: PlannerParams) -> int:
         params.max_model_len,
     )
     return cdiv(tokens, SWA_BLOCK_SIZE) + 1
+
+
+def _pack_groups(units: list[Group]) -> tuple[Group, ...]:
+    """Search the repeat counts in docker/patch/kv_packed_groups.py (vLLM PR #60996).
+
+    All four buckets are balanced on this topology. A short context or a large
+    prefill can favor several layers per group instead of one. The planner
+    prices each split before reserving the null block and favors more repeats
+    on a tie.
+    """
+    counts = Counter(units)
+    ring = next(group for group in counts if group.kind == "compressor_ring")
+
+    def split(repeats: int):
+        sizes = {group: cdiv(n, repeats) for group, n in counts.items()}
+        width = max(
+            group.page_bytes * (1 if group == ring else cdiv(n, sizes[group]))
+            for group, n in counts.items()
+        )
+        # A compressor group cannot widen a block already sized for attention.
+        sizes[ring] = max(sizes[ring], cdiv(counts[ring], width // ring.page_bytes))
+        pages = sum(n * group.pages_per_request for group, n in sizes.items())
+        return width * pages, -repeats, sizes
+
+    _, _, sizes = min(split(r) for r in range(1, max(counts.values()) + 1))
+    groups = []
+    for group, count in counts.items():
+        for slot in range(sizes[group]):
+            repeats = cdiv(count - slot, sizes[group])
+            groups.append(replace(group, layers=group.layers * repeats, page_bytes=group.page_bytes * repeats))
+    return tuple(groups)
 
 
 def build_groups(record: RecordModel, params: PlannerParams) -> tuple[Group, ...]:
@@ -201,7 +243,7 @@ def build_groups(record: RecordModel, params: PlannerParams) -> tuple[Group, ...
         Group("compressor_ring", 1, COMPRESSOR_RING_PAGE_BYTES, 1)
         for _ in COMPRESSOR_RING_LAYERS
     )
-    return tuple(groups)
+    return _pack_groups(groups)
 
 
 def tokens_for_memory(

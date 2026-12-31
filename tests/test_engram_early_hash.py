@@ -162,6 +162,16 @@ class LaunchTests(unittest.TestCase):
         h.launch(st, model_state(), Batch(4), req_states())
         self.assertEqual(st.hash_calls, [])
 
+    def test_interrupted_prefill_keeps_hash_host_until_the_native_stage_joins(self):
+        h, k = hook()
+        st, ms, b = Stager(), model_state(), Batch(4)
+        st._eng_pa = types.SimpleNamespace(_pending=[None, object()])
+        h.launch(st, ms, b, req_states())
+        self.assertEqual((k.launches, st.hash_host.copies), ([], []))
+        st._eng_pa._pending[1] = None
+        h.launch(st, ms, b, req_states())
+        self.assertEqual(len(st.hash_host.copies), 1)
+
 
 class ConsumeTests(unittest.TestCase):
     def setUp(self):

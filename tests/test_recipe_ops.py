@@ -77,7 +77,7 @@ HUB_MODEL = "sfxnz/DeepSeek-V4.1-Flash-1214-EXL3"
 HUB_REV = "72eafca558ce82ae241ee81e9937a64e843ce26c"
 SERVED_NAME = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
 IMAGE_TAG = "dsv41-flash-exl3-sm121:e23-1214"
-RELEASE_KV_CACHE_MEMORY = "3758096384"  # 3.50 GiB packed KV = 81,556 pages >= 4x500K at B6144
+RELEASE_KV_CACHE_MEMORY = "3758096384"  # 3.50 GiB packed KV = 81,555 pages including the null block
 HUB_DIRNAME = "models--sfxnz--DeepSeek-V4.1-Flash-1214-EXL3"
 HUB_PACK_URL = "https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3"
 DEFAULTS_BEGIN = (
@@ -152,6 +152,8 @@ def _gateway_envs() -> list[str]:
 
 # Env names read under docker/patch/ that are deliberately NOT forwarded.
 PATCH_ENV_NOT_FORWARDED = {
+    "PYTORCH_CUDA_ALLOC_CONF": "set in the model container before importing torch",
+    "PYTORCH_ALLOC_CONF": "read only to reject a conflicting allocator alias in the image",
     "VLLM_USE_SPINLOOP_EXT": "head_inproc rejects vLLM's native spinloop when present in the image",
     "DSV41_VL_MODEL_LOCK": "g8_stream_feed patch-installation lock inside the container",
     "DSV41_ASYNC_SCHEDULING": "uma_rank_env unit helper only. run.sh forwards ASYNC_SCHEDULING via argv",
@@ -208,6 +210,112 @@ def _harness():
 class EnvForwardingTests(unittest.TestCase):
     """Other packages extend FORWARD_ENVS in run.sh; these keep it honest."""
 
+    def test_edit_replay_requires_an_exact_coordinated_layout(self) -> None:
+        flag = "DSV41_PREFIX_EDIT_REPLAY"
+        self.assertEqual(_forward_envs()[flag], "0")
+        env = {flag: "1", "DSV41_DECODER_REPLAY_ROWS": "4334",
+               "PREFIX_CACHE_RETENTION_INTERVAL": "0", "AUDIT": "strict", "WARMUP": "1"}
+        self.assertTrue({"WARMUP", "AUDIT"} <= set(_worker_config()))
+        for interval in ("0", "256", "4096"):
+            res = _run_sh(**{**env, "PREFIX_CACHE_RETENTION_INTERVAL": interval})
+            self.assertEqual(res.returncode, 0, res.stderr)
+        for key, value in ((flag, "foo"), ("SPEC", "none"), ("TP", "1"), ("NNODES", "1"),
+                           ("BLOCK_SIZE", "32"), ("DSV41_KV_PACKED_GROUPS", "0"),
+                           ("DSV41_DECODER_REPLAY_ROWS", "2670"), ("DSV41_DECODER_REPLAY_ROWS", "-1"),
+                           ("DSV41_PATCH_STRICT", "0"), ("DSV41_PREFIX_END_FALLBACK", "0"),
+                           ("DSV41_PREFILL_DSPARK_SLICE", "0"), ("PREFIX_CACHE_RETENTION_INTERVAL", "128"),
+                           ("PREFIX_CACHE_RETENTION_INTERVAL", "130"), ("PREFIX_CACHE_RETENTION_INTERVAL", "-1"),
+                           ("AUDIT", "warn"), ("WARMUP", "0")):
+            with self.subTest(key=key, value=value):
+                res = _run_sh(**{**env, key: value})
+                self.assertNotEqual(res.returncode, 0, res.stderr)
+                self.assertRegex(res.stderr, "edit replay|PREFIX_EDIT_REPLAY")
+
+    def test_dspark_aux_only_requires_the_paired_drafter(self) -> None:
+        container_env, dry_run, _ = _harness()
+        name = "DSV41_DSPARK_AUX_ONLY"
+        self.assertEqual(_forward_envs()[name], "0")
+        result = dry_run(**{name: "1"})
+        self.assertEqual(result["returncode"], 0, result["stderr"])
+        for rank in ("head", "worker"):
+            self.assertEqual(container_env(result[rank])[name], "1")
+        for bad in ({"SPEC": "none"}, {"TP": "1"}, {"NNODES": "1"},
+                    {"DSV41_PATCH_STRICT": "0"}, {name: "2"}):
+            invalid = dry_run(**{name: "1", **bad})
+            self.assertNotEqual(invalid["returncode"], 0)
+            self.assertIn(name, invalid["stderr"])
+
+    def test_optional_prefill_paths_are_off_and_reach_both_ranks(self) -> None:
+        container_env, dry_run, _ = _harness()
+        keys = ("DSV41_TRANSIENT_LM_UNPACK", "DSV41_CED_CHUNK_WAVEFRONT")
+        result = dry_run(**dict.fromkeys(keys, "1"))
+        self.assertEqual(result["returncode"], 0, result["stderr"])
+        for name in keys:
+            self.assertEqual(_forward_envs()[name], "0")
+            for rank in ("head", "worker"):
+                self.assertEqual(container_env(result[rank])[name], "1")
+            self.assertNotEqual(_run_sh(**{name: "2"}).returncode, 0)
+        self.assertNotEqual(_run_sh(DSV41_TRANSIENT_LM_UNPACK="1", DSV41_DENSE_MXFP6="0").returncode, 0)
+        self.assertNotEqual(_run_sh(DSV41_CED_CHUNK_WAVEFRONT="1", DSV41_DECODER_REPLAY_ROWS="0").returncode, 0)
+
+    def test_packed_1214_cache_checks_one_window_before_start(self) -> None:
+        args = dict(MAX_NUM_BATCHED_TOKENS="4096", MAX_MODEL_LEN="500000", ASYNC_SCHEDULING="1")
+        needed = (25170 + 1) * 46080
+        for pin in (1 << 30, needed - 1):
+            result = _run_sh(**args, KV_CACHE_MEMORY=str(pin))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(f"at least {needed} bytes", result.stderr)
+        self.assertEqual(_run_sh(**args, KV_CACHE_MEMORY=str(needed)).returncode, 0)
+        for overrides in ({"MAX_NUM_BATCHED_TOKENS": "2048"}, {"ASYNC_SCHEDULING": "0"},
+                          {"IMAGE": "custom"}, {"DSV41_KV_PACKED_GROUPS": "0"}, {"EXTRA_ARGS": "--config test"}):
+            proc = _run_sh(**{**args, **overrides}, KV_CACHE_MEMORY=str(1 << 30))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_ordinary_defaults_and_custom_modes_reach_both_ranks(self) -> None:
+        container_env, dry_run, _ = _harness()
+        defaults = dict(DSV41_ENGRAM_CG_OVERLAP="0", DSV41_UMA_SOFT_GIB="4",
+                        DSV41_MOE_PREFILL_GU128="0", DSV41_MOE_RMIX_FP16_DN="0")
+        self.assertEqual(_recipe()["serve"]["env"]["DSV41_ENGRAM_CG_OVERLAP"], "0")
+        self.assertEqual(_forward_envs()["DSV41_UMA_SOFT_GIB"], "4")
+        for overrides in ({}, dict(DSV41_ENGRAM_CG_OVERLAP="1", DSV41_UMA_SOFT_GIB="4.5"),
+                          dict(DSV41_MOE_PREFILL_GU128="1")):
+            with self.subTest(overrides=overrides):
+                result = dry_run(**overrides)
+                self.assertEqual(result["returncode"], 0, result["stderr"])
+                for rank in ("head", "worker"):
+                    env = container_env(result[rank])
+                    for key, value in {**defaults, **overrides}.items():
+                        self.assertEqual(env[key], value)
+                self.assertEqual("Experimental DSV41_ENGRAM_CG_OVERLAP" in result["stderr"],
+                                 "DSV41_ENGRAM_CG_OVERLAP" in overrides)
+                self.assertEqual("Experimental mixed-K precision" in result["stderr"],
+                                 "DSV41_MOE_PREFILL_GU128" in overrides)
+
+    def test_gu128_modes_match_the_requested_launch(self) -> None:
+        container_env, dry_run, _ = _harness()
+        name = "DSV41_MOE_PREFILL_GU128"
+        self.assertEqual(_forward_envs()[name], "0")
+        for value in ("0", "1", "2"):
+            result = dry_run(**{name: value})
+            self.assertEqual(result["returncode"], 0, result["stderr"])
+            for rank in ("head", "worker"):
+                self.assertEqual(container_env(result[rank])[name], value)
+        invalid = dry_run(**{name: "3"})
+        self.assertNotEqual(invalid["returncode"], 0)
+        self.assertIn(name, invalid["stderr"])
+
+    def test_prefix_duplicate_recycling_is_opt_in(self) -> None:
+        container_env, dry_run, _ = _harness()
+        name = "DSV41_PREFIX_RECYCLE_DUPLICATES"
+        self.assertEqual(_forward_envs()[name], "0")
+        result = dry_run(**{name: "1"})
+        self.assertEqual(result["returncode"], 0, result["stderr"])
+        for rank in ("head", "worker"):
+            self.assertEqual(container_env(result[rank])[name], "1")
+        invalid = dry_run(**{name: "9"})
+        self.assertNotEqual(invalid["returncode"], 0)
+        self.assertIn(name, invalid["stderr"])
+
     def test_resident_masks_forward_and_conflicts_fail_before_launch(self) -> None:
         container_env, dry_run, _ = _harness()
         mask = ":".join(["f" * 32] * 3)
@@ -217,7 +325,7 @@ class EnvForwardingTests(unittest.TestCase):
             self.assertEqual(container_env(result[rank])["DSV41_DSPARK_RESIDENT"], mask)
         for bad in (dict(DSV41_DSPARK_RESIDENT="bad"), dict(DSV41_DSPARK_ROUTE_AUDIT="1"),
                     dict(TP="1"), dict(NNODES="1"), dict(DSV41_PATCH_STRICT="0"),
-                    dict(ROLE="worker"), dict(ORCHESTRATE="0"), dict(ROLE="worker", ORCHESTRATE="0")):
+                    dict(ROLE="worker", HEAD_IP="192.0.2.1"), dict(ORCHESTRATE="0"), dict(ROLE="worker", ORCHESTRATE="0")):
             with self.subTest(env=bad):
                 failed = dry_run(**{"DSV41_DSPARK_RESIDENT": mask, **bad})
                 self.assertNotEqual(failed["returncode"], 0)
@@ -382,7 +490,7 @@ class EnvForwardingTests(unittest.TestCase):
         """GATEWAY_ENVS lists every env gateway/*.py reads, and only those; they reach the gateway alone."""
         reads = _patch_env_reads("gateway")
         self.assertEqual(reads, {"DSV41_GATEWAY_UPSTREAM", "DSV41_GATEWAY_MAX_MODEL_LEN", "DSV41_GATEWAY_STRICT",
-                                 "DSV41_GATEWAY_BLOCK_PRIVATE_URLS"})
+                                 "DSV41_GATEWAY_BLOCK_PRIVATE_URLS", "DSV41_GATEWAY_TOKEN_WORKERS"})
         self.assertEqual(sorted(_gateway_envs()), sorted(reads), "GATEWAY_ENVS in run.sh lists what gateway/*.py reads")
         self.assertEqual(reads & set(_forward_envs()), set(), "the vLLM ranks never get the gateway's env")
         container_env, dry_run, _ = _harness()
@@ -395,7 +503,7 @@ class EnvForwardingTests(unittest.TestCase):
 
     def test_every_recipe_knob_reaches_the_worker(self) -> None:
         # NUM_SPECULATIVE_TOKENS_PER_BATCH: the head turns it into SPEC_CONFIG and COMPILATION_CONFIG.
-        head_only = {"WORKER_HOST", "ORCHESTRATE", "AUDIT", "WARMUP", "NUM_SPECULATIVE_TOKENS_PER_BATCH"}
+        head_only = {"WORKER_HOST", "ORCHESTRATE", "NUM_SPECULATIVE_TOKENS_PER_BATCH"}
         # The API gateway's container runs on the head only.
         head_only |= {"API_LOCAL_ONLY", "GATEWAY_CONTAINER_NAME", "GATEWAY_MEMORY", "GATEWAY_WHEEL_URL", "GATEWAY_WHEEL_SHA256"}
         head_only |= set(_gateway_envs())
@@ -459,6 +567,14 @@ class EnvForwardingTests(unittest.TestCase):
             self.assertEqual(env["DSV41_PREFILL_EMPTY_CACHE_TOKENS"], "0", role)
             self.assertEqual({k: env[k] for k in switches}, switches, role)
 
+    def test_manual_worker_needs_the_head_address(self) -> None:
+        _, dry_run, _ = _harness()
+        result = dry_run(ROLE="worker", HEAD_IP="")
+        self.assertNotEqual(result["returncode"], 0)
+        self.assertIn("Set HEAD_IP", result["stderr"])
+        self.assertIsNone(result["head"])
+        self.assertIsNone(result["worker"])
+
     def test_asymmetric_embedding_requires_paired_tp2(self) -> None:
         container_env, dry_run, _ = _harness()
         self.assertEqual(_forward_envs()["DSV41_ASYM_EMBED"], "0")
@@ -467,7 +583,7 @@ class EnvForwardingTests(unittest.TestCase):
         for role in ("head", "worker"):
             self.assertEqual(container_env(runs[role])["DSV41_ASYM_EMBED"], "1")
         for conflict in (dict(TP="1"), dict(NNODES="1"), dict(DSV41_PATCH_STRICT="0"),
-                         dict(ROLE="worker"), dict(ORCHESTRATE="0"), dict(DSV41_ASYM_EMBED="yes")):
+                         dict(ROLE="worker", HEAD_IP="192.0.2.1"), dict(ORCHESTRATE="0"), dict(DSV41_ASYM_EMBED="yes")):
             with self.subTest(conflict=conflict):
                 result = dry_run(**{"DSV41_ASYM_EMBED": "1", **conflict})
                 self.assertNotEqual(result["returncode"], 0)
@@ -577,8 +693,8 @@ ENGAGED_LOG = "\n".join(
         "(Worker_TP0 pid=1) dsv41: indexer weights_proj GEMV self-check bit-exact",
         # widen_p2b_kbits.py plugin line, one per routed-expert layer (the stub pack is K 2/2)
         "(Worker_TP0 pid=1) dsv41: exl3 routed experts K_gu/K_d=2/2 layer 0 (bits)",
-        # Both sparse indexer changes must be active.
-        "dsv41: packed indexer gather armed, prefill logits release armed (gather rewritten, logits rewritten)",
+        # Require the packed gather, prompt logits release and loaded capture guard.
+        "dsv41: packed indexer gather armed, prefill logits release armed, loaded capture guard verified (gather rewritten, logits rewritten)",
         # 1214 chat-encoder parity (sitecustomize, every process)
         "dsv41: chat encoder 1214 parity engaged (encoding rewritten, tokenizer rewritten)",
         # api-parity 16-bit grayscale images, DSV41_IMAGE_16BIT_GRAY=1 (sitecustomize, every process)
@@ -639,6 +755,42 @@ GATEWAY_LOG = (
 
 class OrchestrationTests(unittest.TestCase):
     """run.sh two-node flow with docker/ssh stubbed (tests/run_sh_harness.py)."""
+
+    def test_missing_or_invalid_worker_refuses_before_ssh_or_launch(self) -> None:
+        _, dry_run, _ = _harness()
+        for host in ("", "-bad", "two hosts", "bad\nvalue"):
+            with self.subTest(host=host):
+                result = dry_run(WORKER_HOST=host)
+                self.assertNotEqual(result["returncode"], 0)
+                self.assertIn("Set WORKER_HOST", result["stderr"])
+                self.assertIsNone(result["head"])
+                self.assertIsNone(result["worker"])
+                self.assertFalse(any(x["tool"] == "ssh" for x in result["calls"]))
+
+    def test_fabric_ipv4_inferred_and_forwarded(self) -> None:
+        container_env, dry_run, _ = _harness()
+        for opts, head, worker in (({}, "192.0.2.1", "192.0.2.2"),
+                                   (dict(HEAD_IP="192.0.2.9", STUB_NO_HEAD_IP="1", STUB_NO_ROUTE="1"),
+                                    "192.0.2.9", "192.0.2.3")):
+            with self.subTest(options=opts):
+                result = dry_run(**opts)
+                self.assertEqual(result["returncode"], 0, result["stderr"])
+                for key, local in (("head", head), ("worker", worker)):
+                    args = result[key]
+                    self.assertEqual(container_env(args)["VLLM_HOST_IP"], local)
+                    self.assertEqual(args[args.index("--master-addr") + 1], head)
+
+    def test_fabric_preflight_refuses_missing_or_duplicate_addresses(self) -> None:
+        _, dry_run, _ = _harness()
+        for opts in (dict(STUB_NO_HEAD_IP="1"),
+                     dict(STUB_NO_WORKER_IP="1", STUB_NO_ROUTE="1"),
+                     dict(STUB_WORKER_IP="192.0.2.1")):
+            with self.subTest(options=opts):
+                result = dry_run(**opts)
+                self.assertNotEqual(result["returncode"], 0)
+                self.assertIn("HEAD_IP", result["stderr"])
+                self.assertIsNone(result["head"])
+                self.assertIsNone(result["worker"])
 
     def test_preflight_both_nodes_before_any_container(self) -> None:
         _, dry_run, _ = _harness()
@@ -862,7 +1014,7 @@ class OrchestrationTests(unittest.TestCase):
         default = key()
         self.assertEqual(default, key(), "fresh launch IDs and temporary paths must not poison cache reuse")
         for override in ({"DSV41_MOE_PREP_VERIFY": "0"}, {"ASYNC_SCHEDULING": "0"},
-                         {"KV_CACHE_MEMORY": "2147483648"}, {"EXTRA_ARGS": "--disable-log-stats"}):
+                         {"KV_CACHE_MEMORY": "2147483648"}, {"EXTRA_ARGS": "--seed 77"}):
             with self.subTest(override=override):
                 self.assertNotEqual(default, key(**override))
 
@@ -897,7 +1049,7 @@ class OrchestrationTests(unittest.TestCase):
             stop.chmod(0o755)
             bindir = tmp / "bin"
             bindir.mkdir()
-            for name, body in {"docker": "#!/bin/sh\nexit 0\n", "ssh": "#!/bin/sh\nexit 255\n", "hostname": "#!/bin/sh\necho spark1\n"}.items():
+            for name, body in {"docker": "#!/bin/sh\nexit 0\n", "ssh": "#!/bin/sh\nexit 255\n", "hostname": "#!/bin/sh\necho head.invalid\n"}.items():
                 (bindir / name).write_text(body)
                 (bindir / name).chmod(0o755)
             env = _env(PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}", ORCHESTRATE="auto", CONTAINER_NAME="dsv41-ops-test-none")
@@ -913,6 +1065,19 @@ class OrchestrationTests(unittest.TestCase):
         for mode in ("warn", "strict", "off"):
             self.assertEqual(_run_sh(AUDIT=mode).returncode, 0, mode)
 
+    def test_failed_audit_never_skips_the_live_worker_fence(self) -> None:
+        _, dry_run, _ = _harness()
+        result = dry_run(AUDIT="strict", STUB_REJECT_WORKER_BARRIER="1")
+        self.assertEqual(result["returncode"], 1)
+        self.assertIn("AUDIT=strict", result["stderr"])
+        self.assertIn("Worker synchronization unconfirmed", result["stderr"])
+        self.assertIn("Graceful cleanup incomplete", result["stderr"])
+        for verb in ("stop", "rm"):
+            self.assertEqual(_docker(result, "worker", verb), [])
+            local = _docker(result, "head", verb)
+            self.assertEqual(len(local), 1)
+            self.assertIn("gateway", local[0][-1])
+
     def test_post_ready_audit_warn_strict_and_clean(self) -> None:
         _, dry_run, _ = _harness()
         res = dry_run(AUDIT="warn", STUB_LOGS_HEAD="dsv41: lm_head mxfp8 self-disarmed (no key)")
@@ -924,7 +1089,16 @@ class OrchestrationTests(unittest.TestCase):
         res = dry_run(AUDIT="strict")
         self.assertEqual(res["returncode"], 1, res["stdout"] + res["stderr"])
         self.assertIn("AUDIT=strict", res["stderr"])
-        self.assertEqual(_docker(res, "worker", "rm"), [], "strict audit reports; ./stop.sh tears down")
+        self.assertIn("Draining the failed launch", res["stderr"])
+        for rank in ("head", "worker"):
+            self.assertTrue(_docker(res, rank, "stop"), rank)
+            self.assertTrue(_docker(res, rank, "rm"), rank)
+        barrier = _call_index(res, lambda c: c["tool"] == "curl" and "--header" in c["argv"])
+        self.assertGreaterEqual(barrier, 0)
+        for rank in ("head", "worker"):
+            stopped = _call_index(res, lambda c: c["tool"] == "docker" and c["role"] == rank
+                                  and c["argv"][:1] == ["stop"] and "gateway" not in c["argv"][-1])
+            self.assertGreater(stopped, barrier)
         clean = dict(
             AUDIT="strict",
             STUB_LOGS_HEAD=(
@@ -955,6 +1129,15 @@ class OrchestrationTests(unittest.TestCase):
         res = dry_run(**clean, API_GATEWAY="0")
         self.assertEqual(res["returncode"], 0, res["stdout"] + res["stderr"])
         self.assertFalse(any(n.startswith("audit-gateway-") for n in res["run_state"]))
+
+    def test_strict_warmup_failure_drains_before_returning(self) -> None:
+        _, dry_run, _ = _harness()
+        res = dry_run(AUDIT="strict", WARMUP="1")
+        self.assertNotEqual(res["returncode"], 0)
+        self.assertIn("Strict warmup failed. Draining this launch.", res["stderr"])
+        for rank in ("head", "worker"):
+            self.assertTrue(_docker(res, rank, "stop"), rank)
+            self.assertTrue(_docker(res, rank, "rm"), rank)
 
     def test_warmup_failure_warns_but_keeps_the_serve(self) -> None:
         _, dry_run, _ = _harness()
@@ -1032,6 +1215,7 @@ class ApiGatewayTests(unittest.TestCase):
             "-e", f"DSV41_GATEWAY_UPSTREAM=http://127.0.0.1:{env['VLLM_PORT']}",
             "-e", "DSV41_GATEWAY_MAX_MODEL_LEN=500000",
             "-e", "DSV41_GATEWAY_STRICT=0", "-e", "DSV41_GATEWAY_BLOCK_PRIVATE_URLS=0",
+            "-e", "DSV41_GATEWAY_TOKEN_WORKERS=1",
             "--entrypoint", "python3", IMAGE_TAG, "/opt/dsv41-gateway/dsv41_gateway.py",
             "--host", "0.0.0.0", "--port", env["PORT"],
             "--tokenizer", f"/cache/huggingface/hub/{HUB_DIRNAME}/snapshots/{HUB_REV}/tokenizer.json",
@@ -1216,6 +1400,11 @@ class ApiGatewayTests(unittest.TestCase):
         self.assertIn("someone-elses-vllm is using GPUs", res["stderr"])
 
     def test_validate_only_checks_the_gateway_knobs(self) -> None:
+        for workers in ("0", "-1", "one"):
+            invalid = _run_sh(DSV41_GATEWAY_TOKEN_WORKERS=workers)
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertIn("DSV41_GATEWAY_TOKEN_WORKERS must be a positive integer", invalid.stderr)
+        self.assertEqual(_run_sh(DSV41_GATEWAY_TOKEN_WORKERS="4").returncode, 0)
         invalid = _run_sh(API_LOCAL_ONLY="2")
         self.assertNotEqual(invalid.returncode, 0)
         self.assertIn("API_LOCAL_ONLY must be 0 or 1", invalid.stderr)
@@ -1327,6 +1516,8 @@ class StopTests(unittest.TestCase):
             (state / "launch_id").write_text("ours\n")
             admission = state / "admission-ours"
             admission.touch()
+            if options.get("PAIRED_STATE"):
+                (state / "launch_config").write_text("ours\nmodel\ngw\nunused\nauto\nworker.invalid\n")
             if options.get("CUSTOM_STATE"):
                 (state / "launch_config").write_text("ours\nrank-custom\nproxy-custom\nmodel-override\n0\nworker.invalid\n")
             stubs = {
@@ -1461,7 +1652,7 @@ esac
                 path.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
                 path.chmod(0o755)
             env = dict(PATH=f"{d}{os.pathsep}{os.defpath}", EVENTS=str(log), RANK="head",
-                       STUB_HOST="spark1", WORKER_HOST="worker.invalid")
+                       STUB_HOST="head.invalid", WORKER_HOST="worker.invalid")
             env.update(options)
             env["ADMISSION"] = str(admission)
             with admission.open("rb") as held:
@@ -1583,6 +1774,30 @@ esac
                 self.assertNotIn("head rm model", events)
                 self.assertNotIn("ssh", events)
 
+    def test_launch_record_rejects_embedded_control_characters(self) -> None:
+        for name in ("CONTAINER_NAME", "GATEWAY_CONTAINER_NAME", "SERVED_NAME", "WORKER_HOST"):
+            with self.subTest(name=name):
+                proc = _run_sh(**{name: "stale\nreplacement"})
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn("Set " + name, proc.stderr)
+                self.assertNotIn("replacement", proc.stdout + proc.stderr)
+
+    def test_ambient_names_or_scope_cannot_hide_recorded_services(self) -> None:
+        for name, value in (("CONTAINER_NAME", "wrong"), ("GATEWAY_CONTAINER_NAME", "wrong"),
+                            ("SERVED_NAME", "wrong"), ("ORCHESTRATE", "auto")):
+            with self.subTest(name=name):
+                proc, events = self.stop(CUSTOM_STATE="1", **{name: value})
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("Launch settings conflict", proc.stderr)
+                self.assertEqual(events, [])
+        proc, events = self.stop(CUSTOM_STATE="1", CONTAINER_NAME="rank-custom",
+                                 GATEWAY_CONTAINER_NAME="proxy-custom", SERVED_NAME="model-override",
+                                 ORCHESTRATE="0")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("head rm model", events)
+        self.assertIn("head rm gw", events)
+        self.assertNotIn("ssh", events)
+
     def test_stop_restores_custom_names_and_local_mode(self) -> None:
         proc, events = self.stop(CUSTOM_STATE="1")
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1602,8 +1817,18 @@ esac
         self.assertIn("Could not confirm graceful stop", proc.stderr)
         self.assertFalse(any(" rm " in line or " kill " in line or "SIGKILL" in line for line in events))
 
-    def test_stop_sh_orchestrate_zero_or_spark2_is_local_only(self) -> None:
-        for opts in ({"ORCHESTRATE": "0"}, {"STUB_HOST": "spark2"}):
+    def test_stop_refuses_invalid_or_conflicting_worker_before_drain(self) -> None:
+        for options in (dict(WORKER_HOST=""), dict(WORKER_HOST="-bad"),
+                        dict(WORKER_HOST="two hosts"), dict(PAIRED_STATE="1", WORKER_HOST="alternate.invalid"),
+                        dict(PAIRED_STATE="1", ROLE="worker"), dict(PAIRED_STATE="1", ORCHESTRATE="0")):
+            with self.subTest(options=options):
+                proc, events = self.stop(**options)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("WORKER_HOST" if not options.get("PAIRED_STATE") else "active two-node", proc.stderr)
+                self.assertEqual(events, [])
+
+    def test_stop_sh_orchestrate_zero_or_explicit_worker_is_local_only(self) -> None:
+        for opts in ({"ORCHESTRATE": "0"}, {"ROLE": "worker", "WORKER_HOST": ""}):
             proc, events = self.stop(EMPTY="1", **opts)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertNotIn("ssh", events)
@@ -1615,12 +1840,12 @@ esac
         self.assertIn("worker.invalid", proc.stderr)
         self.assertIn("head rm model", events)
 
-    def test_stop_sh_reads_worker_host_state_then_default(self) -> None:
+    def test_stop_sh_reads_worker_host_state_before_validation(self) -> None:
         stop = _read("stop.sh")
         self.assertIn('RUN_STATE="$(cd "$(dirname "$0")" && pwd)/.run-state"', stop)
         self.assertIn('"$RUN_STATE/worker_host"', stop)
         self.assertNotIn("${PWD}", stop)
-        self.assertLess(stop.find("$RUN_STATE/worker_host"), stop.find('WORKER_HOST:-spark2'))
+        self.assertLess(stop.index("$RUN_STATE/worker_host"), stop.index("Set WORKER_HOST"))
 
 
 class RecipeOpsTests(unittest.TestCase):
@@ -1932,16 +2157,24 @@ class RecipeOpsTests(unittest.TestCase):
             def load_model(self):
                 return "loaded"
 
+            def initialize_from_config(self, plan):
+                raise AssertionError("the IPC test stops before initialization")
+
         w = Worker()
         w.cache_config = NS(kv_cache_memory_bytes=pin)
         w.model_config = NS(multimodal_config=object())
         w.parallel_config = NS(_api_process_count=2)
         w.device = "cuda"
-        modules = {"torch": NS(zeros=zeros, int8=object()),
+        w.rank = 0
+        modules = {"torch": NS(zeros=zeros, int8=object(), cuda=NS(current_stream=Mock())),
                    "vllm.v1.worker": NS(gpu_worker=NS(Worker=Worker)),
                    "vllm.multimodal.gpu_ipc_memory": NS(reserve_mm_ipc_gpu_memory=ipc)}
-        with patch.dict(sys.modules, modules), patch.dict(os.environ, {
-            "KV_CACHE_MEMORY": str(pin), guard.ENV_BYTES: str(pin),
+        with patch.object(guard, "_binding", return_value=object()), \
+                patch.object(guard, "_weight_floor", return_value=95 << 30), \
+                patch.object(guard, "_bind_admission"), \
+                patch.object(guard, "_available", return_value=110 << 30), \
+                patch.dict(sys.modules, modules), patch.dict(os.environ, {
+            "KV_CACHE_MEMORY": str(pin), guard.ENV_BYTES: str(pin), "DSV41_UMA_SOFT_GIB": "4",
         }):
             self.assertEqual(guard.install(), "armed")
             with self.assertRaisesRegex(RuntimeError, "post-IPC"):
@@ -1985,10 +2218,11 @@ class RecipeOpsTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "differs from KV_CACHE_MEMORY"):
             check([used, used], [pin, pin])
 
-    def test_validate_only_refuses_26gib_kv_pin(self) -> None:
-        proc = _run_sh(KV_CACHE_MEMORY="27917287424")
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertTrue(proc.stderr.strip())
+    def test_validate_only_does_not_charge_a_nominal_pin_with_a_smaller_override(self) -> None:
+        # The engine prices the actual block count after any IPC reservation.
+        proc = _run_sh(KV_CACHE_MEMORY="27917287424", DSV41_KV_PREALLOC_BYTES="0",
+                       EXTRA_ARGS="--num-gpu-blocks-override 81555")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_validate_only_refuses_window_above_1m(self) -> None:
         proc = _run_sh(MAX_MODEL_LEN="2097152")
@@ -2391,18 +2625,31 @@ class ReadmeHowToTests(unittest.TestCase):
         self.assertTrue(evidence, "measured prose c=1 needs an evidence path")
         self.assertTrue((ROOT / evidence).is_file(), evidence)
 
-    def test_measured_lail_prose_c1_has_evidence(self) -> None:
-        rows = _recipe()["measured"]["decode"]["rows"]
-        row = next(
-            r
-            for r in rows
-            if r["phase"] == "lail_prose" and str(r["concurrency"]) == "1"
-        )
-        decode = float(row["decode"])
-        self.assertGreater(decode, 0.0)
-        evidence = row.get("evidence") or ""
-        self.assertTrue(evidence, "measured lail_prose c=1 needs an evidence path")
-        self.assertTrue((ROOT / evidence).is_file(), evidence)
+    def test_decode_rows_must_match_successful_sampled_prose(self) -> None:
+        spec = importlib.util.spec_from_file_location("render", ROOT / "kit/render.py")
+        render = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(render)
+        recipe = _recipe()
+        self.assertEqual([r["concurrency"] for r in recipe["measured"]["decode"]["rows"]], ["1", "2", "3", "4"])
+        render.check_decode(recipe, ROOT)
+        render.check_decode({"measured": {"decode": {"rows": []}}}, ROOT)
+        for key, value in (("domain", "code"), ("phase", "structured"), ("temperature", "0"),
+                           ("thinking", "false"), ("aggregate", "inf"), ("decode", "100000"),
+                           ("ttft_p50", "0"), ("run_id", "mismatch"), ("evidence", "../missing.json")):
+            invalid = _recipe()
+            invalid["measured"]["decode"]["rows"][0][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                render.check_decode(invalid, ROOT)
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp)
+            row = recipe["measured"]["decode"]["rows"][0]
+            payload = json.loads((ROOT / row["evidence"]).read_text())
+            row["evidence"] = "sample.json"
+            for key, value in (("status", "failed"), ("domain", "tools"), ("temperature", 0.2),
+                               ("thinking", "true"), ("thinking", False), ("levels", [])):
+                (fake / row["evidence"]).write_text(json.dumps({**payload, key: value}))
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    render.check_decode({"measured": {"decode": {"rows": [row]}}}, fake)
 
     def test_generated_speculative_row_matches_recipe(self) -> None:
         spec = _recipe()["serve"]["env"]["SPEC"]

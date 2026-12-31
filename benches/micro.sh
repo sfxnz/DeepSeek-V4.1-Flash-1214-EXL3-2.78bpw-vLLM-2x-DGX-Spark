@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Isolated prefill (pp) and decode (tg32) at fixed contexts, fresh docs per
-# run so prefix caching stays out of the measurement.
+# Isolated one-token prefill at fixed contexts with fresh documents.
+# For decode run python3 bench_decode.py --phase prose_long --distinct.
 # Usage: benches/micro.sh [--contexts 512 4096 16384 65536] [--runs 2] ...
 set -euo pipefail
 cd "$(dirname "$0")/.."

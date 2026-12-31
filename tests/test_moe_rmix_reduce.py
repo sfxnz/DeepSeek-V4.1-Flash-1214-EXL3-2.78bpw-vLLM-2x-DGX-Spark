@@ -58,12 +58,12 @@ class Policy(unittest.TestCase):
             keys.add(boot.compute_boot_signature(env=env, model_path="", patch_dir=ROOT / "not-a-patch"))
             if not (fixed or half):
                 continue
-            other = "dsv41: packed indexer gather armed, prefill logits release armed (gather rewritten, logits rewritten)\n"
+            other = "dsv41: packed indexer gather armed, prefill logits release armed, loaded capture guard verified (gather rewritten, logits rewritten)\n"
             other += "[woa-requant] fp8 einsum engaged\ndsv41: chat encoder 1214 parity engaged\n"
             other += "dsv41: boot self-test cache: hit (9 verify overrides) sig=0123456789abcdef\n"
             tile = "4096" if fixed else "all"
             receipt = (f"dsv41: moe prefill tc self-check ok (rmix fixed={fixed} fp16_dn={half} "
-                       f"backend=split tile={tile} module={module})\n")
+                       f"backend=split tile={tile} module={module} gu128=0)\n")
             head = other + "(APIServer pid=1) " + receipt
             worker = other + "(Worker_TP1 pid=1) " + receipt
             self.assertEqual(audit.audit({"head": head, "worker": worker}, env), [])
@@ -74,6 +74,7 @@ class Policy(unittest.TestCase):
             for stale in (worker.replace(module, "stale"), worker.replace(f" module={module}", "")):
                 self.assertTrue(audit.audit({"head": stale, "worker": stale}, env))
             for bad in (other, worker + receipt, worker.replace("split", "compat"),
+                        worker.replace("gu128=0", "gu128=1"),
                         worker.replace(f"tile={tile}", "tile=1" if fixed else "tile=0"),
                         worker.replace(f"fixed={fixed}", f"fixed={1-fixed}"),
                         worker.replace("backend=split", "backend=split cached")):

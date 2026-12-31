@@ -3,7 +3,7 @@
 #   memoized KV packed-groups planner (-6.8s EngineCore stall), content-addressed boot self-test cache,
 #   SSH ControlMaster + patch-hash skip + --skip-mm-profiling
 # - UMA Track A3(a)/B2a: in-process headless WorkerProc on worker (-1.12 GiB PSS), post-capture trim,
-#   rank-0-only Vision + RoCE embedding broadcast (-925.5 MiB on bottleneck spark2)
+#   rank-0-only Vision + RoCE embedding broadcast (-925.5 MiB on bottleneck worker)
 # - Decode Track A1/A2/B3(c)/B2: streaming-activation dense_gemv widened to M<=32 (C4 M=24 & short TTFT),
 #   DSpark local top-k AllGather (64x smaller) + 1-kernel NVRTC fused Markov/argmax/confidence + zero-copy
 #   wkv slice, fused moe_prep adaptive remap, mhc_det post->pre fused kernel, causal SAM draft extension

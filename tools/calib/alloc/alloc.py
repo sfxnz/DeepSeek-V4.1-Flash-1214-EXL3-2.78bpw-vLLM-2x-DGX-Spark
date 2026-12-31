@@ -4,7 +4,7 @@ r_eff at unsampled layers: linear interpolation between the 8 measured layers.
 Budget in units of P_d (D params per layer; GU = 2 P_d): sum(2 K_gu + K_d) == round(bpw * 3 * 40)."""
 import json, sys, statistics as st
 from pathlib import Path
-D = Path('/home/sfxnz/projects/data/dsv41-1214')
+D = Path(f'{Path.home()}/projects/data/dsv41-1214')
 import os
 C = json.load(open(D / os.environ.get('CURVES', 'sens/curves.json')))['curves']
 R = json.load(open(D / 'hess/r_eff.json'))

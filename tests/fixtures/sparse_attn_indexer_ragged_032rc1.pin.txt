@@ -1,6 +1,6 @@
 # vLLM 0.32.0rc1.dev190 (nightly 3f1bcfd, 2026-10-15) vllm/model_executor/layers/sparse_attn_indexer.py
 # lines 791-818 and 946-956, verbatim: the ragged-decode guard indexer_ragged_decode.py backports
-# (extracted copy: /home/sfxnz/projects/data/dsv41-1017/perf2/src/vllm-0.32rc1-3f1bcfd).
+# (extracted copy: src/vllm-0.32rc1-3f1bcfd).
 # --- excerpt ---
     if has_decode:
         decode_metadata = attn_metadata_narrowed.decode

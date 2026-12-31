@@ -1,5 +1,5 @@
 # Pinned read-only from the vLLM tree of image dsv41-flash-exl3-sm121:e15-kbits
-# (extracted to /home/sfxnz/projects/data/dsv41-1017/perf2/src/vllm-e15, 0909 build g179dd0fa9).
+# (extracted to src/vllm-e15, 0909 build g179dd0fa9).
 # Verbatim segments of the V1 scheduler that docker/patch/sched_prefill_cap.py wraps or relies on;
 # each is preceded by '# ---- <file>:<line> <Class.>name'. Not importable: tests/test_sched_prefill_cap.py
 # assembles them into classes (methods under one class header) and runs Scheduler.schedule itself.

@@ -1,0 +1,53 @@
+{
+  "run_id": "0my1qry287mk",
+  "bench_id": "llm-decode",
+  "status": "succeeded",
+  "domain": "prose",
+  "temperature": 0.8,
+  "thinking": true,
+  "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+  "max_tokens": 256,
+  "fill_to_max": false,
+  "levels": [
+    {
+      "level": 1,
+      "streams_ok": 1,
+      "streams_total": 1,
+      "stream_tok_s": 39.6,
+      "aggregate_tok_s": 39.6,
+      "ttft_ms": 317.8,
+      "completion_tokens": 256,
+      "completion_tokens_source": "usage"
+    },
+    {
+      "level": 2,
+      "streams_ok": 2,
+      "streams_total": 2,
+      "stream_tok_s": 30.4,
+      "aggregate_tok_s": 59.6,
+      "ttft_ms": 346.7,
+      "completion_tokens": 512,
+      "completion_tokens_source": "usage"
+    },
+    {
+      "level": 3,
+      "streams_ok": 3,
+      "streams_total": 3,
+      "stream_tok_s": 24.4,
+      "aggregate_tok_s": 69.7,
+      "ttft_ms": 394.3,
+      "completion_tokens": 768,
+      "completion_tokens_source": "usage"
+    },
+    {
+      "level": 4,
+      "streams_ok": 4,
+      "streams_total": 4,
+      "stream_tok_s": 20.1,
+      "aggregate_tok_s": 73.1,
+      "ttft_ms": 692.9,
+      "completion_tokens": 1024,
+      "completion_tokens_source": "usage"
+    }
+  ]
+}

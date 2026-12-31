@@ -11,10 +11,60 @@ from __future__ import annotations
 import asyncio
 import errno
 import fcntl
+from functools import wraps
 import hmac
 import os
 import re
 import stat
+import sys
+
+
+def _check_serve_args(args, host, port):
+    """Check e23's final namespace, including YAML and abbreviated flags."""
+    # stop.sh uses the first --port in the actual Docker argv. The drain
+    # middleware and scheduler gauges must share that HTTP listener.
+    if (args.host != host or args.port != port or args.uds or args.ssl_keyfile
+            or args.ssl_certfile or args.headless or args.grpc
+            or (args.api_server_count is not None and args.api_server_count < 1)
+            or args.data_parallel_multi_port_external_lb):
+        raise ValueError("The launch needs the original HTTP listener for readiness and graceful drain")
+    if "launch_drain.DrainGate" not in args.middleware:
+        raise ValueError("The launch needs its admission middleware for graceful drain")
+    if args.disable_log_stats is not False or args.enable_server_load_tracking is not True:
+        raise ValueError("Graceful drain requires server load tracking and scheduler metrics")
+
+
+def install_serve_guard():
+    """Check launch invariants after CLI parsing, before engine construction.
+
+    Hook for vLLM contributors' ServeSubcommand.validate, Apache-2.0.
+    https://github.com/vllm-project/vllm/blob/179dd0fa9/vllm/entrypoints/cli/serve.py
+    """
+    from vllm.entrypoints.cli.serve import ServeSubcommand
+
+    validate = ServeSubcommand.validate
+    if getattr(validate, "_dsv41_drain", False):
+        return "already installed"
+
+    @wraps(validate)
+    def checked(self, args):
+        result = validate(self, args)
+        # The launcher supplies these flags before EXTRA_ARGS. Keep their
+        # values independent of vLLM's later argument and config expansion.
+        argv = sys.argv[1:]
+        try:
+            host = argv[argv.index("--host") + 1]
+            port = int(argv[argv.index("--port") + 1])
+        except (IndexError, ValueError):
+            raise ValueError("The launch has no explicit HTTP address for graceful drain") from None
+        _check_serve_args(args, host, port)
+        print("dsv41: drain guard verified HTTP listener, admission middleware, load tracking and scheduler stats",
+              flush=True)
+        return result
+
+    checked._dsv41_drain = True
+    ServeSubcommand.validate = checked
+    return "checking effective serve arguments before engine startup"
 
 
 class DrainGate:

@@ -27,6 +27,7 @@ import ast
 import sys
 import types
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -652,9 +653,13 @@ class TrackA4EngramNativeAndGatewayTests(unittest.TestCase):
         gw_cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Gateway")
         fn_node = next(n for n in gw_cls.body if isinstance(n, ast.FunctionDef) and n.name == "_is_short_convert_body")
         fn_node.decorator_list = []
-        ns = {}
+        limit, = (node for node in gw_cls.body if isinstance(node, ast.Assign)
+                  and any(isinstance(t, ast.Name) and t.id == "INLINE_CHARS" for t in node.targets))
+        ns = {"INLINE_CHARS": ast.literal_eval(limit.value)}
         exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "<gw>", "exec"), ns)  # noqa: S102
         is_short = ns["_is_short_convert_body"]
+        self.assertTrue(is_short({"text": "x" * ns["INLINE_CHARS"]}))
+        self.assertFalse(is_short({"text": "x" * (ns["INLINE_CHARS"] + 1)}))
         self.assertTrue(is_short({"model": "m", "messages": [{"role": "user", "content": "Say hello"}]}))
         self.assertFalse(is_short({"model": "m", "messages": [{"role": "user", "content": "x" * 3000}]}))
 
@@ -689,7 +694,8 @@ class TrackB2EarlyToken0Tests(unittest.TestCase):
         max_seq3 = np.array([0, 0, 8193, 0], dtype=np.int32)
         self.assertFalse(tet.all_reqs_terminal_on_step(idx, np.array([0]), np.array([4096]), max_seq3, 1, max_prefix_block_size=64))
 
-    def test_early_flush_order_and_max_tokens_1_skip_both_ranks(self) -> None:
+    @contextmanager
+    def fake_workers(self):
         """Simulate WorkerProc + GPUModelRunner + AsyncOutput with CircularBufferSpec rings present."""
         events: list[str] = []
 
@@ -769,17 +775,31 @@ class TrackB2EarlyToken0Tests(unittest.TestCase):
             "vllm.v1.worker", "vllm.v1.worker.gpu", "vllm.v1.worker.gpu.async_utils",
             "vllm.v1.worker.gpu.kv_connector", "vllm.v1.worker.gpu.model_runner",
         )}
+        orig_state = tet._STATE.copy()
         try:
             for k in orig_mods:
                 sys.modules[k] = types.ModuleType(k)
             sys.modules["vllm.v1.executor.multiproc_executor"].WorkerProc = FakeWorkerProc
+            sys.modules["vllm.v1.executor.multiproc_executor"].logger = types.SimpleNamespace(
+                exception=lambda msg: events.append("log_exception")
+            )
             sys.modules["vllm.v1.worker.gpu.async_utils"].AsyncOutput = FakeAsyncOutput
             sys.modules["vllm.v1.worker.gpu.kv_connector"].KVConnector = FakeKVConnector
             sys.modules["vllm.v1.worker.gpu.model_runner"].GPUModelRunner = FakeRunner
 
             tet._STATE["armed"] = False
             tet.install()
+            yield events, FakeWorkerProc, FakeRunner
+        finally:
+            tet._STATE.update(orig_state)
+            for k, v in orig_mods.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
 
+    def test_early_flush_order_and_max_tokens_1_skip_both_ranks(self) -> None:
+        with self.fake_workers() as (events, FakeWorkerProc, FakeRunner):
             # Case 1: max_tokens=16 (ptoks=24) -> handle_output fires BEFORE propose_start, ONLY ONCE!
             runner16 = FakeRunner(max_tokens=16, prompt_len=24)
             wp16 = FakeWorkerProc(runner16, rank=0)
@@ -809,12 +829,75 @@ class TrackB2EarlyToken0Tests(unittest.TestCase):
             self.assertEqual(events, ["async_output_created", "sample_tokens_return"])
             self.assertEqual(len(wp1_r1.handled), 0)
             self.assertNotIn("propose", runner1_r1.speculator.__dict__)
-        finally:
-            for k, v in orig_mods.items():
-                if v is None:
-                    sys.modules.pop(k, None)
-                else:
-                    sys.modules[k] = v
+
+    def test_proposal_failure_after_flush_escapes_without_a_second_reply(self) -> None:
+        def fail():
+            raise RuntimeError("draft failed")
+
+        with self.fake_workers() as (events, Worker, Runner):
+            runner = Runner(max_tokens=16)
+            runner.speculator.propose = fail
+            worker = Worker(runner)
+            with self.assertRaisesRegex(RuntimeError, "draft failed"):
+                worker._execute_worker_rpc(("sample_tokens", (None,), {}, 0))
+            self.assertEqual(events, ["async_output_created", "handle_output"])
+            self.assertEqual([item.payload for item in worker.handled], ["TOKEN_0"])
+            self.assertIs(runner.speculator.propose, fail)
+            self.assertIsNone(getattr(tet._TLS, "dispatch", None))
+            self.assertIsNone(getattr(tet._TLS, "capture_slot", None))
+
+    def test_failure_before_dispatch_returns_one_error(self) -> None:
+        failure = RuntimeError("draft failed")
+
+        def fail():
+            raise failure
+
+        with self.fake_workers() as (events, Worker, Runner):
+            runner = Runner(max_tokens=16)
+            runner.execute_model_state.ec_connector_output = object()  # Defer output until after drafting.
+            runner.speculator.propose = fail
+            worker = Worker(runner)
+            worker._execute_worker_rpc(("sample_tokens", (None,), {}, 0))
+            self.assertEqual(events, ["async_output_created", "log_exception", "handle_output"])
+            self.assertEqual(worker.handled, [failure])
+            self.assertIsNone(getattr(tet._TLS, "dispatch", None))
+
+    def test_queue_error_after_handoff_is_never_retried(self) -> None:
+        with self.fake_workers() as (_, Worker, Runner):
+            class FailingWorker(Worker):
+                def handle_output(self, out):
+                    super().handle_output(out)
+                    raise RuntimeError("queue failed after handoff")
+
+            for early in (True, False):
+                with self.subTest(early=early):
+                    runner = Runner(max_tokens=16)
+                    if not early:
+                        runner.execute_model_state.ec_connector_output = object()
+                    worker = FailingWorker(runner)
+                    with self.assertRaisesRegex(RuntimeError, "queue failed after handoff"):
+                        worker._execute_worker_rpc(("sample_tokens", (None,), {}, 0))
+                    self.assertEqual([item.payload for item in worker.handled], ["TOKEN_0"])
+                    self.assertNotIn("propose", runner.speculator.__dict__)
+                    self.assertIsNone(getattr(tet._TLS, "dispatch", None))
+                    self.assertIsNone(getattr(tet._TLS, "capture_slot", None))
+
+    def test_read_only_speculator_cannot_leak_a_capture_slot(self) -> None:
+        class FixedSpeculator:
+            __slots__ = ()
+
+            def propose(self):
+                raise AssertionError("unexpected call")
+
+        with self.fake_workers() as (_, Worker, Runner):
+            runner = Runner(max_tokens=16)
+            runner.speculator = FixedSpeculator()
+            worker = Worker(runner)
+            worker._execute_worker_rpc(("sample_tokens", (None,), {}, 0))
+            self.assertEqual(len(worker.handled), 1)
+            self.assertIsInstance(worker.handled[0], AttributeError)
+            self.assertIsNone(getattr(tet._TLS, "dispatch", None))
+            self.assertIsNone(getattr(tet._TLS, "capture_slot", None))
 
 
 def run_gpu_parity() -> int:

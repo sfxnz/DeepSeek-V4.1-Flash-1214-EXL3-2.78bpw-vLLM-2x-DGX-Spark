@@ -129,16 +129,24 @@ class DecodeDirectTests(unittest.TestCase):
                   sw=buf(88), ss=buf(99), stats=[0]*5, w_fd=20, s_fd=21, w_off=1000,
                   s_off=2000, dim=256, sb=8, v0=101, v1=201, layer=1, set_flag=mock.Mock())
 
-    def test_overlapped_gather_uses_contiguous_ids_and_mapped_output(self):
+    def mapped_step(self, ctrl, n):
+        ctrl.begin_step()
+        ctrl.full_replay = ctrl.kernel_verified = ctrl.data_verified = True
+        with mock.patch.object(ctrl, "_prepare_ids"), mock.patch.object(ctrl, "native_verified", return_value=True), \
+                mock.patch.object(cg, "_capturing", return_value=False):
+            self.assertTrue(ctrl.try_launch(self.stager, n))
+
+    def test_mapped_gather_uses_contiguous_ids_and_mapped_output(self):
         slot = self.slot()
         ctrl = cg.CgController(self.stager, self.prepare(), self.torch, None, [slot], 32)
-        ctrl._bg_gather(slot, 32)
+        with redirect_stdout(StringIO()):
+            self.mapped_step(ctrl, 32)
         self.lib.eng_gather_bf16_aio.assert_called_once_with(
             52, 512, 120, 1000, 121, 2000, 256, 8, 101, 201, 33, 12, 32, 12, 12, 22,
             77, 88, 99, slot.stats,
         )
         self.lib.eng_gather_bf16.assert_not_called()
-        slot.set_flag.assert_called_once_with(1)
+        self.assertEqual(slot.set_flag.call_args_list, [mock.call(0), mock.call(1)])
 
     def test_overlapped_direct_error_refills_before_publishing(self):
         slot, nat = self.slot(), self.prepare()
@@ -148,11 +156,11 @@ class DecodeDirectTests(unittest.TestCase):
         self.lib.eng_gather_bf16.side_effect = lambda *args: timeline.append(("retry", args[14])) or 0
         slot.set_flag.side_effect = lambda value: timeline.append(("publish", value))
         with redirect_stdout(StringIO()) as out:
-            ctrl._bg_gather(slot, 6)
+            self.mapped_step(ctrl, 6)
         self.assertIn("DISABLED -> buffered", out.getvalue())
-        self.assertEqual(timeline, [("retry", 77), ("publish", 1)])
+        self.assertEqual(timeline, [("publish", 0), ("retry", 77), ("publish", 1)])
         self.assertFalse(nat.decode_direct)
-        ctrl._bg_gather(slot, 6)
+        self.mapped_step(ctrl, 6)
         self.lib.eng_gather_bf16_aio.assert_called_once()
         self.assertTrue(cg._STATE["armed"])
 

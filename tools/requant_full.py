@@ -16,13 +16,13 @@ refit is kept per tensor only when it does not raise relerr. Source: the
 official MXFP4 snapshot, read-only. s1 probe: relerr 0.2616 vs 0.3773 stock.
 
 Work unit = one output shard (model-000NN, 1152 tensors). Shared state is on
-spark1 under OUT/state:
+head under OUT/state:
   units.json        unit -> shard file (written by the first worker)
   claims/<NN>/      atomic mkdir = claim; owner.json, heartbeat.json inside
   done/<NN>.json    verified unit: node, sha256, size, relerr stats
   manifest.json     aggregate of done/, refreshed after every unit
   DONE              written once every unit has a done record
-spark1 claims locally in ascending order. spark2 claims over ssh in
+head claims locally in ascending order. worker claims over ssh in
 descending order. A worker resumes its own unfinished claims. Outputs go to
 OUT/shards/ on the node that encoded them, with OUT/units/<NN>.json holding
 per-tensor rows. OUT/PLAN.txt has the operating commands.
@@ -61,7 +61,7 @@ if str(ROOT / "tools") not in sys.path:
 
 from pack_meta import is_routed_expert_tensor, is_routed_expert_weight  # noqa: E402
 
-OUT = Path("/home/sfxnz/projects/data/dsv41-requant-viterbi")
+OUT = Path(f"{Path.home()}/projects/data/dsv41-requant-viterbi")
 # Sept tool: it verifies against the Sept 2.0bpw-mcg reference pack, so it stays on the Sept
 # source on purpose. The 1017 pack is built by tools/build_pack_1214.py (which reuses this
 # module's claim/state machinery).
@@ -72,7 +72,6 @@ BASE_REV = "2.0bpw-mcg-lmhead-mxfp8"
 NEW_REV = "2.0bpw-mcg-viterbi-lmhead-mxfp8"
 IMAGE = "dsv41-quant151"
 CONTAINER = "dsv41-requant"
-STATE_HOST = "spark1"
 K = 2
 CODEBOOK = "mcg"
 TILE_CHUNK = 4608  # tiles per quantize_tiles call; bitwise equal to 256
@@ -611,7 +610,7 @@ def reuse_local(out: Path, u: str, fname: str) -> dict | None:
 
 
 def _gpu_lock(path: str | None, log):
-    """Hold an flock for the worker's lifetime (e.g. spark2's .gpu.lock)."""
+    """Hold an flock for the worker's lifetime (e.g. worker's .gpu.lock)."""
     if not path:
         return None
     fh = open(path, "a")
@@ -708,8 +707,8 @@ def cmd_status(args) -> int:
     return 0
 
 
-def launch_argv(node: str, order: str, out: Path = OUT, hf_cache: str = "/home/sfxnz/.cache/huggingface",
-                state_host: str | None = None, ssh_dir: str = "/home/sfxnz/.ssh", gpu_lock: str | None = None,
+def launch_argv(node: str, order: str, out: Path = OUT, hf_cache: str = f"{Path.home()}/.cache/huggingface",
+                state_host: str | None = None, ssh_dir: str = f"{Path.home()}/.ssh", gpu_lock: str | None = None,
                 image: str = IMAGE) -> list[str]:
     """docker run for one worker. Code runs from the frozen copy in OUT/code."""
     o = str(out)
@@ -733,6 +732,7 @@ def launch_argv(node: str, order: str, out: Path = OUT, hf_cache: str = "/home/s
 
 def cmd_launch_cmd(args) -> int:
     print(shlex.join(launch_argv(args.node, args.order, Path(args.out), state_host=args.state_host,
+                                 ssh_dir=str(Path(args.ssh_dir).expanduser()),
                                  gpu_lock=args.gpu_lock)))
     return 0
 

@@ -7,7 +7,7 @@
 #   dual               rocep1s0f1,roceP2p1s0f1, CROSS_NIC=0, no KEEP set
 #   dual_keep          dual + KEEP set (e23 default)
 #   dual_keep_nomerge  dual_keep + NCCL_IB_MERGE_NICS=0
-# CROSS_NIC=0 keeps rails matched: 10.100.8.0/24 and 10.100.9.0/24 are
+# CROSS_NIC=0 keeps rails matched: the two fabric subnets are
 # separate point-to-point links, so rail0<->rail1 cannot route.
 # MERGE_NICS may be a no-op: the two HCAs sit in different PCI domains
 # (0000:01:00.1 vs 0002:01:00.1). The INFO log shows what NCCL chose.
@@ -23,9 +23,16 @@ flock -n 9 || { echo "refusing: GPU queue lock is held" >&2; exit 1; }
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE="${IMAGE:-dsv41-flash-exl3-sm121:e23-1214}"
-WORKER_HOST="${WORKER_HOST:-spark2}"
-HEAD_IP="${HEAD_IP:-10.100.8.1}"
+if [[ -z "${WORKER_HOST:-}" || "$WORKER_HOST" == -* || "$WORKER_HOST" =~ [[:space:][:cntrl:]] ]]; then
+  echo "Set WORKER_HOST to one worker SSH destination." >&2
+  exit 1
+fi
 IFACE="${IFACE:-enp1s0f1np1}"
+if [[ -z "${HEAD_IP:-}" ]]; then
+  HEAD_IP="$(ip -4 -o addr show "$IFACE" 2>/dev/null |
+    awk '$3=="inet" && !seen++ {split($4, a, "/"); print a[1]}')" || HEAD_IP=""
+  : "${HEAD_IP:?Set IFACE or HEAD_IP to select the head fabric IPv4 address}"
+fi
 PORT="${NCCL_BENCH_PORT:-29531}"
 ARMS="${ARMS:-single single_bare dual dual_keep dual_keep_nomerge}"
 OUT="${OUT:-$HOME/projects/data/dsv41-nccl-dualrail/$(date +%Y%m%d-%H%M)}"

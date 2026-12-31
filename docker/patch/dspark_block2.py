@@ -724,6 +724,19 @@ def _widen_samplers_for_block2(runner) -> None:
     if k_base <= 0 or k_wide <= k_base:
         return
     rs = getattr(runner, "rejection_sampler", None)
+    # vLLM project, 179dd0fa9 (Apache-2.0), V2 spec_decode and sample/batch_shard.
+    # The logits statistics kernel visits every local position below k_wide,
+    # including the base bonus row, even if no Block-2 proposal was emitted.
+    logits = getattr(runner.speculator, "draft_logits", None)
+    rates = getattr(rs, "synthetic_conditional_rates", None)
+    sharder = getattr(runner, "batch_sharder", None)
+    if logits is not None and logits.shape[1] < k_wide:
+        raise ValueError("Block-2 exceeds the draft logits width. Set DSV41_DSPARK_BLOCK2=0.")
+    if rates is not None and rates.shape[0] < k_wide:
+        raise ValueError("Block-2 exceeds the synthetic rate count. Set DSV41_DSPARK_BLOCK2=0.")
+    if sharder is not None and sharder._padded_num_logits_per_req < k_wide + 1:
+        raise ValueError("Block-2 plus the bonus row exceeds the batch sharder width. "
+                         "Disable batch-sharded sampling or set DSV41_DSPARK_BLOCK2=0.")
     if rs is not None and hasattr(rs, "num_speculative_steps"):
         rs.num_speculative_steps = max(int(rs.num_speculative_steps), k_wide)
     smp = getattr(runner, "sampler", None)
@@ -822,6 +835,9 @@ def _wrap_speculator_propose_block2(speculator, cfg: Block2Config, max_extra: in
         global _B2_DISARMED
         import torch
 
+        if _B2_DISARMED:
+            raise RuntimeError("DSpark Block-2 previously failed")
+
         out = orig_propose(
             spec_self,
             input_batch,
@@ -860,23 +876,18 @@ def _wrap_speculator_propose_block2(speculator, cfg: Block2Config, max_extra: in
         any_b2, per_req = pending
 
         can_run_b2 = (
-            not _B2_DISARMED
-            and any_b2
+            any_b2
             and not dummy_run
             and not skip_attn_for_dummy_run
             and not is_profile
             and bool(getattr(spec_self, "enable_adaptive_verification", False))
-            and getattr(spec_self, "draft_token_confidence_probs", None) is not None
             and getattr(spec_self, "draft_logits", None) is None
             and getattr(spec_self, "sample_from_anchor", False)
             and int(getattr(spec_self, "num_query_per_req", 0)) == k_base
-            and len(per_req) == r
             and k_base > 0
             and k_base <= 8
             and k_wide > k_base
-            and getattr(spec_self, "draft_kv_cache_group_id", -1) >= 0
             and getattr(spec_self.block_tables, "cp_size", None) == 1
-            and getattr(getattr(spec_self.block_tables, "num_blocks", None), "gpu", None) is not None
             and not torch.cuda.is_current_stream_capturing()
         )
 
@@ -894,6 +905,10 @@ def _wrap_speculator_propose_block2(speculator, cfg: Block2Config, max_extra: in
 
         # Execute Block-2 using mode1_b1_self_kv by replaying the exact captured B*k_base graph.
         try:
+            if (len(per_req) != r or getattr(spec_self, "draft_token_confidence_probs", None) is None
+                    or getattr(spec_self, "draft_kv_cache_group_id", -1) < 0
+                    or getattr(getattr(spec_self.block_tables, "num_blocks", None), "gpu", None) is None):
+                raise RuntimeError("missing state for scheduled DSpark Block-2 replay")
             from vllm.config.compilation import CUDAGraphMode
             from vllm.v1.attention.backends.utils import PAD_SLOT_ID
             from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
@@ -1043,13 +1058,11 @@ def _wrap_speculator_propose_block2(speculator, cfg: Block2Config, max_extra: in
             spec_self._dsv41_b2_tail_dirty = True
             return wide_buf[:r]
         except Exception as exc:  # noqa: BLE001
+            # A peer may be executing the draft graph or its TP collectives.
+            # Replay may also have overwritten Block-1 tokens in place.
             _B2_DISARMED = True
-            print(f"dsv41: dspark block2 DISABLED -> runtime error ({exc!r}); Block-1 stays", flush=True)
-            copy_cols = min(int(out.shape[1]), k_wide)
-            wide_buf[:r, :copy_cols].copy_(out[:, :copy_cols])
-            if copy_cols < k_wide:
-                wide_buf[:r, copy_cols:k_wide].zero_()
-            return wide_buf[:r]
+            print(f"{LOG_DISARMED} runtime error ({type(exc).__name__})", flush=True)
+            raise
 
     propose_block2._dsv41_b2_wrapped = True
     target_cls.propose = propose_block2

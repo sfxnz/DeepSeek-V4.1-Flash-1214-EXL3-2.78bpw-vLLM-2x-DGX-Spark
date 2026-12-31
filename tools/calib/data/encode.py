@@ -24,7 +24,7 @@ import types
 from pathlib import Path
 
 REVISION = "8108c1f477ea07125394e8be834696f6f9b13cfe"
-REF_DIR = Path(os.environ.get("DSV41_1214_REF", "/home/sfxnz/projects/data/dsv41-1214/calib/ref"))
+REF_DIR = Path(os.environ.get("DSV41_1214_REF", f"{Path.home()}/projects/data/dsv41-1214/calib/ref"))
 IMAGE_TOKEN_ID = 129264
 TEXT, IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = -1, 0, 1, 2, 3
 MAX_SEQ_LEN = 32768

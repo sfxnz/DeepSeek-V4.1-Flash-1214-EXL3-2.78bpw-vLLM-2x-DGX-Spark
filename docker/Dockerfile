@@ -95,6 +95,7 @@ RUN python3 /opt/dsv41-patch/widen_b12x_smalls.py /usr/local/lib/python3.12/dist
 # flashinfer cute-dsl path at equal acceptance (2026-09-19 A/B, two 5-run
 # batches per image). Revisit only with a proper kernel-level A/B.
 # run.sh warns when IMAGE lacks this label (e.g. a stale local :latest).
+LABEL dsv41.recipe.kv_planner="179dd0fa9-packed-v1"
 LABEL dsv41.recipe.patches="shapes,mrow,cfg1,codebook,fshift,srcsort,coop,dataflow,kbits,rows32,b12x_smalls,fix_o_proj_woa_fp8,woa_prepack,moe_prefill_tc_fp8,dense_gemv_prebuilt,engram_native_aio_t24,mhc_det_t32,mhc_prefill_mega,engram_eager_safe,odirect_coload,lazy_sitecustomize,dualrail_nccl_split,dspark_mxfp4_moe,dspark_per_batch_draft,dspark_tau_matrix,engram_async_c0,engram_tokmap_cache,apiserver_prewarm,post_load_trim,perf7_w1,perf7_w2,startup_fast_load,startup_kv_planner_fast,startup_boot_cache,startup_zygote,direct_loader_cpp,uma_headless_exec,vision_rank0_only,vision_lazy_load,nvme_kv_odirect,dense_gemv_m32,dspark_fast_draft,dspark_markov_splitk,dspark_block2,mhc_det_post_li,sam_draft_ext,prefill_mxfp8_cudnn,prefill_mxfp8_prewarm,mla_prefill_fused_f8,engram_wkv_collapse,prefill_dspark_slice,moe_prefill_fuse_shared,ttft_early_token0,per_expert_rmix_k,moe_prefill_3bucket,pool_loader,lmhead_online_mxfp8,engram_cg_overlap,nccl_2312_twin,uma_rank_env"
 # Build provenance (docker build --build-arg DSV41_GIT_REV=$(git rev-parse HEAD)
 #   --build-arg DSV41_TREE_DIFF=$(git diff HEAD --binary -- docker | sha256sum | cut -c1-64)).

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import ast
 import importlib.util
 import unittest
 from pathlib import Path
+from types import SimpleNamespace as NS
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -311,14 +313,75 @@ class Sm120PageTests(unittest.TestCase):
         self.assertFalse(skip(573, 1, 512))
         self.assertFalse(skip(1024, 1, 512))
         self.assertFalse(skip(128, 0, 512))
-        patched = self.mod.patch_indexer_short_context_source(
-            self.mod.INDEXER_SKIP_OLD
-        )
-        self.assertNotIn("is_current_stream_capturing", patched)
-        self.assertIn("self.compress_ratio > 0", patched)
-        self.assertEqual(
-            self.mod.patch_indexer_short_context_source(patched), patched
-        )
+        self.assertFalse(skip(61, 1, 512, capturing=True))
+        self.assertTrue(skip(1025, 2, 512))
+        self.assertFalse(skip(1026, 2, 512))
+        patch = self.mod.patch_indexer_short_context_source
+        for source in (self.mod.INDEXER_SKIP_OLD, self.mod.INDEXER_SKIP_UNGUARDED, self.mod.INDEXER_SKIP_NEW):
+            patched = patch(source)
+            self.assertIn("and not torch.cuda.is_current_stream_capturing()", patched)
+            self.assertIn("self.compress_ratio > 0", patched)
+            self.assertEqual(patch(patched), patched)
+        for source in ("", self.mod.INDEXER_SKIP_OLD + self.mod.INDEXER_SKIP_UNGUARDED,
+                       self.mod.INDEXER_SKIP_NEW * 2):
+            with self.assertRaises(ValueError):
+                patch(source)
+
+    def test_piecewise_capture_preserves_indexer_query_for_long_replay(self):
+        """Exercise the pinned indexer and its eager break with a CPU capture stand-in."""
+        src = (ROOT / "tests" / "fixtures" / "dsv41_attention_e13.pin.py").read_text()
+        patched = self.mod.patch_indexer_short_context_source(src)
+        self.assertEqual(patched.replace(self.mod.INDEXER_SKIP_NEW, self.mod.INDEXER_SKIP_UNGUARDED), src)
+
+        def run(text, capture, *, ratio, owns_k):
+            tree = ast.parse(text)
+            names = {"DeepseekV4Indexer": "forward", "DeepseekV4Attention": "_sparse_indexer_and_attn"}
+            methods = [f for cls in tree.body if isinstance(cls, ast.ClassDef) and cls.name in names
+                       for f in cls.body if isinstance(f, ast.FunctionDef) and f.name == names[cls.name]]
+            meta = NS(max_seq_len=5, num_decode_tokens=20, num_prefill_tokens=0)
+            calls, replay = [], []
+
+            def eager_break(fn):
+                # The real breakable graph stores a callable with the capture-time
+                # arguments. Only the eager break is called again on replay.
+                def call(*args):
+                    if capture:
+                        replay.append(lambda: fn(*args))
+                    fn(*args)
+                return call
+
+            def capturing():
+                calls.append("capture query")
+                return capture
+
+            ns = dict(torch=NS(cuda=NS(is_current_stream_capturing=capturing)),
+                      eager_break_during_capture=eager_break, get_forward_context=lambda: NS(attn_metadata={"k": meta}),
+                      cast=lambda typ, obj: obj, Any=object, triton=NS(next_power_of_2=lambda n: n),
+                      _fill_short_context_topk_indices={(20,): lambda *a, **kw: calls.append("fill")},
+                      fused_indexer_q_rope_quant=lambda *a, **kw: ("query", "weights"))
+            exec(compile(ast.Module(body=methods, type_ignores=[]), "<pinned attention>", "exec"), ns)
+            idx = NS(k_cache=NS(prefix="k"), compress_ratio=ratio, topk_tokens=512, topk_indices_buffer=object(),
+                     owns_k=owns_k, _produce_k=lambda *a: calls.append("store K"),
+                     _wq_b_proj=lambda *a: NS(view=lambda *shape: "q"), n_head=32,
+                     head_dim=128, softmax_scale=1.0, use_fp4_kv=False,
+                     indexer_op=lambda *a: calls.append(("rank", meta.max_seq_len, meta.num_prefill_tokens)))
+            attn = NS(indexer=idx, forward_mqa=lambda *args: calls.append("attend"))
+            query = ns["forward"](idx, None, None, None, None, NS(cos_sin_cache=None))
+            ns["_sparse_indexer_and_attn"](attn, None, *query, None, None, None, None)
+            meta.max_seq_len, meta.num_decode_tokens, meta.num_prefill_tokens = 4096, 0, 8
+            for invoke in replay:
+                invoke()
+            return calls
+
+        # A dummy batch of 20 rows can be replayed for a single 8-row tail.
+        # With the old shortcut both calls skip ranking entirely.
+        self.assertEqual(run(src, True, ratio=2, owns_k=True), ["store K", "fill", "attend", "attend"])
+        for ratio in (1, 2):
+            for owns_k in (False, True):
+                common = ["capture query"] + (["store K"] if owns_k else [])
+                self.assertEqual(run(patched, False, ratio=ratio, owns_k=owns_k), common + ["fill", "attend"])
+                self.assertEqual(run(patched, True, ratio=ratio, owns_k=owns_k),
+                                 common + [("rank", 5, 0), "attend", ("rank", 4096, 8), "attend"])
 
     def test_scale_markov_bias_identity_and_zero(self) -> None:
         self.assertEqual(self.mod.scale_markov_bias(10.0, 1.0), 10.0)

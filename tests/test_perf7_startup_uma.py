@@ -519,12 +519,12 @@ class TrackA2KvPlannerAndBootCacheTests(unittest.TestCase):
             (pdir / "a.py").write_text("x = 1\n", encoding="utf-8")
             (mdir / "config.json").write_text('{"bits": 2}\n', encoding="utf-8")
 
-            env1: dict[str, str] = {}
+            env1 = {"DSV41_MOE_PREP_VERIFY": "9"}
             hit1, sig1, sp1 = sbc.apply_env_overrides(
                 cache_dir=cdir, patch_dir=pdir, image_id="img001", model_path=str(mdir), env=env1
             )
             self.assertFalse(hit1)
-            self.assertEqual(env1, {})
+            self.assertEqual(env1, {"DSV41_MOE_PREP_VERIFY": "9"})
 
             sbc.write_sentinel(sig1, sp1)
             env2 = {"DSV41_MOE_PREP_VERIFY": "9"}  # explicit user override must win
@@ -533,18 +533,17 @@ class TrackA2KvPlannerAndBootCacheTests(unittest.TestCase):
             )
             self.assertTrue(hit2)
             self.assertEqual(sig1, sig2)
-            self.assertEqual(env2["DSV41_MOE_PREFILL_TC_VERIFY"], "0")
-            self.assertEqual(env2["DSV41_MOE_PREP_VERIFY"], "9")
+            self.assertEqual(env2, {"DSV41_MOE_PREP_VERIFY": "9"})
 
             # Editing 1 byte of ANY patch file invalidates immediately.
             (pdir / "a.py").write_text("x = 2\n", encoding="utf-8")
-            env3: dict[str, str] = {}
+            env3 = dict(env2)
             hit3, sig3, _ = sbc.apply_env_overrides(
                 cache_dir=cdir, patch_dir=pdir, image_id="img001", model_path=str(mdir), env=env3
             )
             self.assertFalse(hit3)
             self.assertNotEqual(sig3, sig1)
-            self.assertEqual(env3, {})
+            self.assertEqual(env3, env2)
 
     def test_boot_selftest_cache_ignores_dotfiles_and_model_path(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -584,7 +583,9 @@ class TrackA2KvPlannerAndBootCacheTests(unittest.TestCase):
                     image_id="img", model_path=td, patch_dir=root / "patch", env=opts,
                 )
             key = signature()
-            opts.update(sbc.CACHE_HIT_VERIFY_OVERRIDES)
+            opts["DSV41_MOE_PREP_VERIFY"] = "2"
+            self.assertNotEqual(signature(), key)
+            del opts["DSV41_MOE_PREP_VERIFY"]
             self.assertEqual(signature(), key)
             opts["DSV41_BOOT_RUNTIME_ID"] = "cli-b"
             self.assertNotEqual(signature(), key)
@@ -1017,7 +1018,7 @@ class RunShAndHygieneTests(unittest.TestCase):
         run_txt = (ROOT / "run.sh").read_text(encoding="utf-8")
         m = re.search(r"init_ssh_mux\(\)\s*\{.*?\n\}", run_txt, re.S)
         self.assertIsNotNone(m)
-        script = f'WORKER_HOST="spark2"\n{m.group(0)}\ninit_ssh_mux\nprintf "%s" "$SSH_MUX_SOCK"\n'
+        script = f'WORKER_HOST="worker.invalid"\n{m.group(0)}\ninit_ssh_mux\nprintf "%s" "$SSH_MUX_SOCK"\n'
         r = subprocess.run(["bash", "-c", script], check=True, capture_output=True, text=True)
         sock = r.stdout
         self.assertTrue(sock.startswith("/tmp/dsv41-ssh-"), sock)
@@ -1622,7 +1623,7 @@ class Wave2StartupUmaKvTests(unittest.TestCase):
                     else:
                         os.environ[k] = v
 
-    def test_boot_cache_apply_module_cache_hit_preserves_audit_markers(self) -> None:
+    def test_boot_cache_keeps_every_module_check_on_a_hit(self) -> None:
         orig_env = os.environ.get(sbc.ENV_FLAG)
         orig_hit = sbc._STATE.get("hit")
         try:
@@ -1636,20 +1637,21 @@ class Wave2StartupUmaKvTests(unittest.TestCase):
                 _check_preq=lambda *a, **k: (_ for _ in ()).throw(AssertionError("ran")),
                 _preq_checked={},
             )
-            self.assertEqual(sbc.apply_module_cache_hit("dense_gemv", dg), "cached dense_gemv")
-            self.assertIn("cached", dg._selftest())
-            self.assertIn("cached", dg._woa_selftest())
-            self.assertTrue(dg._check_preq(types.SimpleNamespace(key="k1"), None, None))
-            self.assertTrue(dg._preq_checked["k1"])
+            sbc.apply_module_cache_hit("dense_gemv", dg)
+            for check in (dg._selftest, dg._woa_selftest, dg._check_preq):
+                with self.assertRaisesRegex(AssertionError, "ran"):
+                    check(types.SimpleNamespace(key="k1"), None, None)
+            self.assertEqual(dg._preq_checked, {})
 
             # mhc_det
             md = types.SimpleNamespace(
                 _selftest_gemm=lambda *a, **k: (_ for _ in ()).throw(AssertionError("ran")),
                 _selftest_post_norm_li=lambda *a, **k: (_ for _ in ()).throw(AssertionError("ran")),
             )
-            self.assertEqual(sbc.apply_module_cache_hit("mhc_det", md), "cached mhc_det")
-            self.assertIsNone(md._selftest_gemm())
-            self.assertIsNone(md._selftest_post_norm_li())
+            sbc.apply_module_cache_hit("mhc_det", md)
+            for check in (md._selftest_gemm, md._selftest_post_norm_li):
+                with self.assertRaisesRegex(AssertionError, "ran"):
+                    check()
 
             # A cache hit on only one node must leave both collective checks intact.
             check, collapse = object(), object()
@@ -1660,11 +1662,11 @@ class Wave2StartupUmaKvTests(unittest.TestCase):
 
             # dspark_fast_draft
             df = types.SimpleNamespace(_WKV_VERIFIED=False, _MARKOV_VERIFIED=False)
-            self.assertEqual(sbc.apply_module_cache_hit("dspark_fast_draft", df), "cached dspark_fast_draft")
-            self.assertTrue(df._WKV_VERIFIED)
-            self.assertTrue(df._MARKOV_VERIFIED)
+            sbc.apply_module_cache_hit("dspark_fast_draft", df)
+            self.assertFalse(df._WKV_VERIFIED)
+            self.assertFalse(df._MARKOV_VERIFIED)
 
-            # prefill_mxfp8_cudnn (repeated install_woa rebinds must print once, not 5x)
+            # Paired cuDNN checks run even on a one-sided cache hit.
             import contextlib
             import io
 
@@ -1679,15 +1681,15 @@ class Wave2StartupUmaKvTests(unittest.TestCase):
                 return "armed"
 
             pm = types.SimpleNamespace(_STATE=pm_state, install_dense=_fake_dense, install_woa=_fake_woa)
-            self.assertEqual(sbc.apply_module_cache_hit("prefill_mxfp8_cudnn", pm), "cached prefill_mxfp8_cudnn")
+            self.assertEqual(sbc.apply_module_cache_hit("prefill_mxfp8_cudnn", pm), "retained collective checks")
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 self.assertEqual(pm.install_dense(), "armed")
                 for _ in range(5):
                     self.assertEqual(pm.install_woa(), "armed")
-            self.assertTrue(pm_state["dense_checked"])
-            self.assertTrue(pm_state["woa_checked"])
-            self.assertEqual(buf.getvalue().count("wo_a self-check ok"), 1)
+            self.assertFalse(pm_state["dense_checked"])
+            self.assertFalse(pm_state["woa_checked"])
+            self.assertEqual(buf.getvalue(), "")
         finally:
             sbc._STATE["hit"] = orig_hit
             if orig_env is None:

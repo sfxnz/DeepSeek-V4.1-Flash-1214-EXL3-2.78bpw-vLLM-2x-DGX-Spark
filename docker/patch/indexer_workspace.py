@@ -68,7 +68,7 @@ def apply(vllm_root: Path) -> bool:
 
 # Apache-2.0 interface, vLLM contributors, vLLM 179dd0fa9.
 # https://github.com/vllm-project/vllm/tree/179dd0fa9/vllm/models/deepseek_v4_1
-LOG_ENGAGED = "dsv41: packed indexer gather armed, prefill logits release armed"
+LOG_ENGAGED = "dsv41: packed indexer gather armed, prefill logits release armed, loaded capture guard verified"
 LOG_DISARMED = "dsv41: packed indexer gather FAILED"
 GATHER_PATH = "models/deepseek_v4_1/attention.py"
 GATHER_MODULE = "vllm.models.deepseek_v4_1.attention"
@@ -155,13 +155,85 @@ def _install_gather(vllm_root, rewrite, modules) -> str:
     return f"gather {results[0]}, logits {results[1]}"
 
 
+
+# vLLM 179dd0fa9 (Apache-2.0), DeepseekV4Indexer.forward after the
+# guarded 1214 transform. Verify the imported function without invoking it.
+FORWARD_SHA = "e29727e4866505281ad92d72c4f5cd0047cb18d1277b3b73e1ac575d6921bfbb"
+
+
+def _guarded_source(path):
+    import ast
+    import hashlib
+
+    src = path.read_text(encoding="utf-8")
+    classes = [node for node in ast.parse(src).body
+               if isinstance(node, ast.ClassDef) and node.name == "DeepseekV4Indexer"]
+    methods = [node for cls in classes for node in cls.body
+               if isinstance(node, ast.FunctionDef) and node.name == "forward"]
+    if len(classes) != 1 or len(methods) != 1 or methods[0].decorator_list:
+        raise ValueError("expected one plain indexer forward")
+    fn = methods[0]
+    text = "\n".join(src.splitlines()[fn.lineno - 1:fn.end_lineno])
+    if hashlib.sha256(text.encode()).hexdigest() != FORWARD_SHA:
+        raise ValueError("guarded indexer source differs from pinned 1214")
+    return src
+
+
+def _verify_loaded_guard(path, module):
+    import types
+
+    if not isinstance(module, types.ModuleType) or module.__name__ != GATHER_MODULE:
+        raise RuntimeError("missing loaded indexer module")
+    cls = vars(module).get("DeepseekV4Indexer")
+    fn = vars(cls).get("forward") if isinstance(cls, type) else None
+    if (not isinstance(fn, types.FunctionType) or fn.__globals__ is not vars(module)
+            or fn.__defaults__ != (None,) or fn.__kwdefaults__ is not None
+            or Path(module.__file__).resolve() != path.resolve()
+            or Path(fn.__code__.co_filename).resolve() != path.resolve()):
+        raise RuntimeError("unexpected loaded indexer binding")
+    # Compile the final text under the current interpreter and optimization
+    # level. Reading source alone cannot detect stale bytecode or a replacement.
+    expected = compile(_guarded_source(path), str(path), "exec", dont_inherit=True)
+    for name in ("DeepseekV4Indexer", "forward"):
+        matches = [obj for obj in expected.co_consts
+                   if isinstance(obj, types.CodeType) and obj.co_name == name]
+        if len(matches) != 1:
+            raise RuntimeError("ambiguous loaded indexer reference")
+        expected = matches[0]
+    if fn.__code__ != expected or fn.__code__.co_qualname != expected.co_qualname:
+        raise RuntimeError("loaded indexer does not match the guarded method")
+
+
+def _queue_guard(root, rewrite, result):
+    import sys
+
+    boot = sys.modules.get("sitecustomize")
+    if getattr(boot, "_rewrite", None) is not rewrite or GATHER_MODULE in sys.modules:
+        raise RuntimeError("cannot establish indexer post-import order")
+    path = Path(root) / GATHER_PATH
+    _guarded_source(path)
+
+    def verify():
+        try:
+            _verify_loaded_guard(path, sys.modules.get(GATHER_MODULE))
+        except Exception as exc:
+            print(f"{LOG_DISARMED} (capture guard {type(exc).__name__})", file=sys.stderr, flush=True)
+            raise
+        print(f"{LOG_ENGAGED} ({result})", file=sys.stderr, flush=True)
+        return "loaded 1214 indexer matches guarded source"
+
+    boot._on_import(GATHER_MODULE, "indexer_capture_guard", verify, required=True)
+
+
 def install_gather(vllm_root, rewrite, modules=None) -> str:
     import sys
 
     try:
         result = _install_gather(vllm_root, rewrite, modules)
+        if modules is None:
+            _queue_guard(vllm_root, rewrite, result)
     except Exception as exc:
         print(f"{LOG_DISARMED} ({type(exc).__name__})", file=sys.stderr, flush=True)
         raise
-    print(f"{LOG_ENGAGED} ({result})", file=sys.stderr, flush=True)
+    print(f"dsv41: indexer sources prepared ({result})", file=sys.stderr, flush=True)
     return result

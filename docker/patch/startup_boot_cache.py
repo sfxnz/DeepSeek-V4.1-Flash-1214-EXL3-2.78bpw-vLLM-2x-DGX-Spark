@@ -1,27 +1,10 @@
-"""Track A2: Content-addressed boot self-test cache preserving AUDIT=strict markers.
+"""Record whether the same worker configuration previously finished compilation.
 
-Computes a cryptographic SHA-256 fingerprint over:
-  1. Docker image ID (DSV41_IMAGE_ID passed by run.sh)
-  2. Snapshot path, config and index bytes, and safetensors file identities
-  3. Launch geometry and kernel options inherited by every worker
-  4. Every file in /opt/dsv41-patch (sorted relative paths + file bytes)
-
-On FIRST boot for a given fingerprint (cache MISS):
-  - All boot self-tests run at full default verification counts.
-  - Only AFTER Worker.compile_or_warm_up_model completes cleanly without error,
-    writes /cache/jit/dsv41/selftest_ok_<sig16>.json atomically.
-
-On REPEAT boot with IDENTICAL fingerprint (cache HIT):
-  - Lowers redundant multi-call runtime verify loops (e.g. skipping the 2x 8192-row
-    stock reference passes in moe_prefill_tc during profile_run while keeping its
-    256-row synthetic self-check that emits LOG_ENGAGED) unless explicitly overridden
-    by the caller.
-  - Preserves 100% of tools/engagement_audit.py LOG_ENGAGED markers.
-  - Collective self-tests still run on every rank. A peer can have a cold cache.
-  - Shard metadata detects local replacement without reading hundreds of GB.
-    The cache does not verify weight contents or replace a pinned snapshot.
-
-Env: DSV41_BOOT_SELFTEST_CACHE=1 (default on in run.sh; 0 = always full verify).
+DSV41_BOOT_SELFTEST_CACHE=1 keeps the historical hit/miss log for startup
+measurements. A successful compile can include a stock fallback or a narrower
+kernel range. It cannot certify arithmetic, another rank or later API warmup.
+Run the configured checks on every boot regardless of this local receipt.
+The legacy selftest_ok files are ignored and never overwritten.
 """
 from __future__ import annotations
 
@@ -29,35 +12,20 @@ import functools
 import hashlib
 import json
 import os
+import stat
 import sys
-import time
 from pathlib import Path
 
 ENV_FLAG = "DSV41_BOOT_SELFTEST_CACHE"
 ENV_IMAGE_ID = "DSV41_IMAGE_ID"
-LOG_ENGAGED = "dsv41: boot self-test cache"
+LOG_ENGAGED = "dsv41: boot self-test cache:"
 LOG_DISARMED = "dsv41: boot self-test cache DISABLED"
 
 DEFAULT_CACHE_DIR = "/cache/jit/dsv41"
 DEFAULT_PATCH_DIR = "/opt/dsv41-patch"
 
-# On cache HIT, lower only multi-call/redundant verify counts that preserve every
-# LOG_ENGAGED self-check line in tools/engagement_audit.py.
-CACHE_HIT_VERIFY_OVERRIDES: dict[str, str] = {
-    # Keeps 256-row synthetic self-check (emits LOG_ENGAGED), skips 2x 8192-row stock ref passes (-1.5s + -294 MiB peak).
-    "DSV41_MOE_PREFILL_TC_VERIFY": "0",
-    # Keeps 1-call bit-exact self-checks (all emit LOG_ENGAGED), trims redundant repeat verify loops.
-    "DSV41_MOE_PREP_VERIFY": "1",
-    "DSV41_SWA_META_VERIFY": "1",
-    "DSV41_SWA_META_BATCHED_VERIFY": "1",
-    "DSV41_ATTN_T2R_VERIFY": "1",
-    "DSV41_CANDIDATE_MASK_VERIFY": "1",
-    "DSV41_INDEXER_WP_VERIFY": "1",
-    "DSV41_ENGRAM_NATIVE_VERIFY": "1",
-    "DSV41_ENGRAM_EARLY_VERIFY": "1",
-    "DSV41_ENGRAM_PREFILL_AHEAD_VERIFY": "1",
-    "DSV41_DSPARK_MXFP4_GEMV_VERIFY": "1",
-}
+# Older callers inspect this mapping. A cache hit sets no verification flags.
+CACHE_HIT_VERIFY_OVERRIDES: dict[str, str] = {}
 
 _STATE: dict[str, str | bool | None] = {"sig": None, "hit": False, "sentinel": None}
 
@@ -90,19 +58,17 @@ def compute_boot_signature(
     patch_dir: str | Path = DEFAULT_PATCH_DIR,
     env: dict[str, str] | None = None,
 ) -> str:
-    """Key local checks by the executable, pack, and options used to run them."""
+    """Key compile history by the executable, pack and requested options."""
     h = hashlib.sha256()
     options = os.environ if env is None else env
     img = image_id if image_id is not None else options.get(ENV_IMAGE_ID, "unknown")
     h.update(f"image:{img}\n".encode("utf-8"))
 
     # The launcher forwards DSV41_BOOT_RUNTIME_ID even when a spawned worker
-    # no longer has the serve CLI. A previous cache hit can set *_VERIFY in
-    # the parent's environment, so those counters must not change the key.
+    # no longer has the serve CLI. Include explicit verification counts.
     runtime = sorted(
         (key, value) for key, value in options.items()
         if key.startswith(("DSV41_", "VLLM_EXL3_"))
-        and key not in CACHE_HIT_VERIFY_OVERRIDES
     )
     h.update(json.dumps(runtime, separators=(",", ":")).encode("utf-8"))
     mpath = model_path if model_path is not None else _detect_model_path(env=options)
@@ -141,7 +107,28 @@ def compute_boot_signature(
 
 
 def sentinel_path(sig: str, cache_dir: str | Path = DEFAULT_CACHE_DIR) -> Path:
-    return Path(cache_dir) / f"selftest_ok_{sig[:16]}.json"
+    return Path(cache_dir) / f"compile_seen_v1_{sig[:16]}.json"
+
+
+def _receipt(sig: str) -> bytes:
+    return (json.dumps({"format": "compile-v1", "sig": sig}) + "\n").encode("ascii")
+
+
+def _seen(sig: str, path: Path) -> bool:
+    # Read only the fixed receipt. Ignore old formats, symlinks and special
+    # files without loading an untrusted cache entry into the interpreter.
+    expected = _receipt(sig)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode) or info.st_size != len(expected):
+        return False
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        return os.path.samestat(info, os.fstat(fd)) and os.read(fd, len(expected) + 1) == expected
+    finally:
+        os.close(fd)
 
 
 def apply_env_overrides(
@@ -152,141 +139,50 @@ def apply_env_overrides(
     model_path: str | None = None,
     env: dict[str, str] | None = None,
 ) -> tuple[bool, str, Path]:
-    """Check sentinel and apply verify overrides on cache hit."""
+    """Record the lookup without changing any environment variable."""
     target_env = os.environ if env is None else env
     _STATE.update(sig=None, sentinel=None, hit=False)
     sig = compute_boot_signature(image_id=image_id, model_path=model_path, patch_dir=patch_dir, env=target_env)
     spath = sentinel_path(sig, cache_dir)
-    hit = False
-    if spath.is_file():
-        try:
-            meta = json.loads(spath.read_text(encoding="utf-8"))
-            if meta.get("sig") == sig:
-                hit = True
-        except Exception:
-            hit = False
-
-    applied = []
-    if hit:
-        for k, v in CACHE_HIT_VERIFY_OVERRIDES.items():
-            # Respect explicit user overrides if already set in env.
-            if not target_env.get(k):
-                target_env[k] = v
-                applied.append(f"{k}={v}")
-
-    _STATE["sig"] = sig
-    _STATE["hit"] = hit
-    _STATE["sentinel"] = str(spath)
-    status = f"hit ({len(applied)} verify overrides)" if hit else "miss (full self-tests armed)"
-    print(f"dsv41: boot self-test cache: {status} sig={sig[:16]}", flush=True)
+    hit = _seen(sig, spath)
+    _STATE.update(sig=sig, sentinel=str(spath), hit=hit)
+    status = "hit" if hit else "miss"
+    print(f"dsv41: boot self-test cache: {status} (compile history only, checks unchanged) sig={sig[:16]}",
+          flush=True)
     return hit, sig, spath
 
 
 def write_sentinel(sig: str, spath: Path) -> None:
-    """Atomically persist boot self-test pass sentinel."""
+    """Publish a compile receipt atomically. Never write a numerical verdict."""
+    from tempfile import NamedTemporaryFile
+
     spath.parent.mkdir(parents=True, exist_ok=True)
-    tmp = spath.with_suffix(f".tmp.{os.getpid()}")
-    payload = {
-        "sig": sig,
-        "pid": os.getpid(),
-        "timestamp": round(time.time(), 3),
-        "image_id": os.environ.get(ENV_IMAGE_ID, "unknown"),
-    }
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    os.replace(tmp, spath)
+    out = NamedTemporaryFile(dir=spath.parent, prefix=".compile-", delete=False)
+    try:
+        with out:
+            out.write(_receipt(sig))
+        os.replace(out.name, spath)
+    except BaseException:
+        Path(out.name).unlink(missing_ok=True)
+        raise
 
 
 def is_cache_hit() -> bool:
+    """Report the lookup at startup, even after this worker compiles."""
     return bool(_STATE.get("hit"))
 
 
 def apply_module_cache_hit(mod_name: str, mod=None) -> str:
-    """Wave 2: on verified boot self-test cache hit, skip redundant GPU self-tests while
-    preserving 100% of weight packing/setup and 100% of LOG_ENGAGED audit lines."""
+    """Compatibility with previous import hooks. Never change a kernel or verdict."""
     if not enabled() or not is_cache_hit():
         return "miss"
-    if mod is None:
-        mod = sys.modules.get(mod_name)
-    if mod is None:
-        return "not_loaded"
-
-    if mod_name == "dense_gemv":
-        if getattr(mod, "_dsv41_boot_cached", False):
-            return "already"
-        if hasattr(mod, "_selftest"):
-            mod._selftest = lambda *a, **k: "cached (boot self-test cache hit)"
-        if hasattr(mod, "_woa_selftest"):
-            mod._woa_selftest = lambda *a, **k: "cached (boot self-test cache hit); "
-        if hasattr(mod, "_check_preq") and hasattr(mod, "_preq_checked"):
-            def _cached_check_preq(armed, layer, qa):
-                mod._preq_checked[armed.key] = True
-                return True
-            mod._check_preq = _cached_check_preq
-        mod._dsv41_boot_cached = True
-        return "cached dense_gemv"
-
-    if mod_name == "mhc_det":
-        if getattr(mod, "_dsv41_boot_cached", False):
-            return "already"
-        for fn_name in (
-            "_selftest_gemm",
-            "_selftest_pre",
-            "_selftest_post",
-            "_selftest_overlap",
-            "_selftest_post_norm_li",
-            "_selftest_wide",
-        ):
-            if hasattr(mod, fn_name):
-                setattr(mod, fn_name, lambda *a, **k: None)
-        mod._dsv41_boot_cached = True
-        return "cached mhc_det"
-
-    if mod_name == "engram_wkv_tp":
-        # Both checks contain AllGather and AllReduce. Skipping either based
-        # on a local sentinel can leave the other rank waiting indefinitely.
+    if mod_name in ("engram_wkv_tp", "prefill_mxfp8_cudnn"):
         return "retained collective checks"
-
-    if mod_name == "dspark_fast_draft":
-        if getattr(mod, "_dsv41_boot_cached", False):
-            return "already"
-        mod._WKV_VERIFIED = True
-        mod._MARKOV_VERIFIED = True
-        mod._dsv41_boot_cached = True
-        return "cached dspark_fast_draft"
-
-    if mod_name == "prefill_mxfp8_cudnn":
-        if getattr(mod, "_dsv41_boot_cached", False):
-            return "already"
-        orig_dense = getattr(mod, "install_dense", None)
-        if callable(orig_dense):
-            @functools.wraps(orig_dense)
-            def _wrap_dense(*a, **k):
-                out = orig_dense(*a, **k)
-                st = getattr(mod, "_STATE", None)
-                if isinstance(st, dict) and st.get("dense_armed") and not st.get("dense_checked"):
-                    st["dense_checked"] = True
-                    print("dsv41: prefill mxfp8 cudnn dense self-check ok (cached boot self-test hit)", flush=True)
-                return out
-            mod.install_dense = _wrap_dense
-        orig_woa = getattr(mod, "install_woa", None)
-        if callable(orig_woa):
-            @functools.wraps(orig_woa)
-            def _wrap_woa(*a, **k):
-                out = orig_woa(*a, **k)
-                st = getattr(mod, "_STATE", None)
-                if isinstance(st, dict) and st.get("woa_armed") and not st.get("woa_checked"):
-                    st["woa_checked"] = True
-                    print("dsv41: prefill mxfp8 cudnn wo_a self-check ok (cached boot self-test hit)", flush=True)
-                return out
-            mod.install_woa = _wrap_woa
-        mod._dsv41_boot_cached = True
-        return "cached prefill_mxfp8_cudnn"
-
-    return "unknown"
+    return "retained numerical checks"
 
 
 def install_worker_commit_hook() -> str:
-    """Commit cache sentinel after Worker.compile_or_warm_up_model succeeds cleanly."""
+    """Record compile completion even when a component selected its stock path."""
     if not enabled():
         return "off"
 
@@ -304,10 +200,11 @@ def install_worker_commit_hook() -> str:
         if isinstance(sig, str) and isinstance(spath_str, str) and not _STATE.get("hit"):
             try:
                 write_sentinel(sig, Path(spath_str))
-                _STATE["hit"] = True
-                print(f"dsv41: boot self-test cache: recorded pass sentinel {spath_str}", flush=True)
+                _STATE["sentinel"] = None
+                print(f"dsv41: boot compile receipt recorded sig={sig[:16]}", flush=True)
             except Exception as exc:
-                print(f"dsv41: boot self-test cache DISABLED -> sentinel write warn: {exc!r}", flush=True)  # LOG_DISARMED
+                print(f"dsv41: boot self-test cache DISABLED -> receipt write failed ({type(exc).__name__})",
+                      flush=True)  # LOG_DISARMED
         return res
 
     wrapped_compile._dsv41_boot_cache_commit = True

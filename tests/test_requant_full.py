@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shlex
 import struct
 import subprocess
 import sys
@@ -100,8 +101,8 @@ class PureLogicTests(unittest.TestCase):
         self.assertAlmostEqual(rf.unit_stats(timed)["t_all_mean"], 2.2)
 
     def test_eta(self) -> None:
-        self.assertAlmostEqual(rf.eta_seconds(1152, {"spark1": 0.5}), 2304.0)
-        self.assertAlmostEqual(rf.eta_seconds(1152, {"spark1": 0.5, "spark2": 0.5}), 1152.0)
+        self.assertAlmostEqual(rf.eta_seconds(1152, {"head": 0.5}), 2304.0)
+        self.assertAlmostEqual(rf.eta_seconds(1152, {"head": 0.5, "worker": 0.5}), 1152.0)
         self.assertIsNone(rf.eta_seconds(10, {}))
 
     def test_serve_format_constants(self) -> None:
@@ -127,9 +128,9 @@ class StoreTests(unittest.TestCase):
         self.assertTrue(store.mkdir("claims"))
         self.assertTrue(store.mkdir("claims/00003"))
         self.assertFalse(store.mkdir("claims/00003"))
-        store.write("claims/00003/owner.json", '{"node": "spark1"}\n')
-        store.write("claims/00003/owner.json", '{"node": "spark2"}\n')
-        self.assertEqual(json.loads(store.read("claims/00003/owner.json")), {"node": "spark2"})
+        store.write("claims/00003/owner.json", '{"node": "head"}\n')
+        store.write("claims/00003/owner.json", '{"node": "worker"}\n')
+        self.assertEqual(json.loads(store.read("claims/00003/owner.json")), {"node": "worker"})
         self.assertIsNone(store.read("claims/00003/none.json"))
         self.assertEqual(store.ls("claims"), ["00003"])
         self.assertEqual(store.ls("claims/00003"), ["owner.json"])  # no leftover temp files
@@ -157,14 +158,14 @@ class StoreTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 255, "", "Connection refused")
 
         with self.assertRaisesRegex(RuntimeError, "ssh failed"):
-            rf.SshStore(["ssh", "spark1"], Path("/x"), runner=runner).read("units.json")
+            rf.SshStore(["ssh", "head"], Path("/x"), runner=runner).read("units.json")
 
     def test_ssh_argv_uses_mounted_config(self) -> None:
-        argv = rf.ssh_argv("spark1", Path("/home/sfxnz/.ssh"))
-        self.assertEqual(argv[:3], ["ssh", "-F", "/home/sfxnz/.ssh/config"])
-        self.assertIn("UserKnownHostsFile=/home/sfxnz/.ssh/known_hosts", argv)
+        argv = rf.ssh_argv("head", Path(f"{Path.home()}/.ssh"))
+        self.assertEqual(argv[:3], ["ssh", "-F", f"{Path.home()}/.ssh/config"])
+        self.assertIn(f"UserKnownHostsFile={Path.home()}/.ssh/known_hosts", argv)
         self.assertIn("BatchMode=yes", argv)
-        self.assertEqual(argv[-1], "spark1")
+        self.assertEqual(argv[-1], "head")
 
 
 class ClaimTests(unittest.TestCase):
@@ -174,7 +175,7 @@ class ClaimTests(unittest.TestCase):
         self.root = self.out / "state"
         self.root.mkdir()
         self.local = rf.LocalStore(self.root)
-        self.remote = bash_store(self.root)  # spark2's view of the same dir
+        self.remote = bash_store(self.root)  # worker's view of the same dir
         rf.init_state(self.local, UNITS)
 
     def tearDown(self) -> None:
@@ -186,30 +187,30 @@ class ClaimTests(unittest.TestCase):
             rf.init_state(self.local, {"00003": UNITS["00003"]})
 
     def test_two_nodes_meet_without_overlap(self) -> None:
-        got = {"spark1": [], "spark2": []}
+        got = {"head": [], "worker": []}
         for _ in range(3):
-            for node, store, order in (("spark1", self.local, "asc"), ("spark2", self.remote, "desc")):
+            for node, store, order in (("head", self.local, "asc"), ("worker", self.remote, "desc")):
                 u, resumed = rf.pick_unit(UNITS, order, store, node)
                 if u is not None:
                     self.assertFalse(resumed)
                     got[node].append(u)
                     store.write(f"done/{u}.json", json.dumps({"node": node}))
-        self.assertEqual(got, {"spark1": ["00003", "00004"], "spark2": ["00042", "00041"]})
-        self.assertEqual(rf.pick_unit(UNITS, "asc", self.local, "spark1"), (None, None))
+        self.assertEqual(got, {"head": ["00003", "00004"], "worker": ["00042", "00041"]})
+        self.assertEqual(rf.pick_unit(UNITS, "asc", self.local, "head"), (None, None))
         owner = json.loads(self.local.read("claims/00042/owner.json"))
-        self.assertEqual(owner["node"], "spark2")
+        self.assertEqual(owner["node"], "worker")
 
     def test_resume_own_claim_skip_foreign_claim(self) -> None:
-        self.assertEqual(rf.pick_unit(UNITS, "asc", self.local, "spark1"), ("00003", False))
-        self.assertEqual(rf.pick_unit(UNITS, "desc", self.remote, "spark2"), ("00042", False))
+        self.assertEqual(rf.pick_unit(UNITS, "asc", self.local, "head"), ("00003", False))
+        self.assertEqual(rf.pick_unit(UNITS, "desc", self.remote, "worker"), ("00042", False))
         # Both workers die mid-unit and restart: each resumes its own claim only.
-        self.assertEqual(rf.pick_unit(UNITS, "asc", self.local, "spark1"), ("00003", True))
-        self.assertEqual(rf.pick_unit(UNITS, "desc", self.remote, "spark2"), ("00042", True))
-        self.assertEqual(rf.pick_unit(UNITS, "desc", self.local, "spark1"), ("00041", False))
+        self.assertEqual(rf.pick_unit(UNITS, "asc", self.local, "head"), ("00003", True))
+        self.assertEqual(rf.pick_unit(UNITS, "desc", self.remote, "worker"), ("00042", True))
+        self.assertEqual(rf.pick_unit(UNITS, "desc", self.local, "head"), ("00041", False))
 
     def test_can_run_filter(self) -> None:
-        # spark2 holds only source shards 23-42.
-        u = rf.pick_unit(UNITS, "asc", self.remote, "spark2", can_run=lambda x: int(x) >= 23)
+        # worker holds only source shards 23-42.
+        u = rf.pick_unit(UNITS, "asc", self.remote, "worker", can_run=lambda x: int(x) >= 23)
         self.assertEqual(u, ("00041", False))
 
     def test_manifest_and_done_marker(self) -> None:
@@ -219,12 +220,12 @@ class ClaimTests(unittest.TestCase):
                     "stats": {"final": {"mean": mean}, "stock": {"mean": 0.3773}}}
 
         for i, u in enumerate(list(UNITS)[:3]):
-            self.local.write(f"done/{u}.json", json.dumps(rec(u, "spark1" if i < 2 else "spark2", 0.2616)))
+            self.local.write(f"done/{u}.json", json.dumps(rec(u, "head" if i < 2 else "worker", 0.2616)))
         man = rf.refresh_manifest(self.local, UNITS)
         self.assertFalse(man["complete"])
         self.assertIsNone(self.local.read("DONE"))
         self.assertNotIn("rows", man["units"]["00003"])
-        self.remote.write("done/00042.json", json.dumps(rec("00042", "spark2", 0.2616)))
+        self.remote.write("done/00042.json", json.dumps(rec("00042", "worker", 0.2616)))
         man = rf.refresh_manifest(self.remote, UNITS)
         self.assertTrue(man["complete"])
         done = json.loads(self.local.read("DONE"))
@@ -232,14 +233,14 @@ class ClaimTests(unittest.TestCase):
         first = self.local.read("DONE")
         rf.refresh_manifest(self.local, UNITS)
         self.assertEqual(self.local.read("DONE"), first)
-        self.assertEqual(json.loads(self.local.read("manifest.json"))["units"]["00042"]["node"], "spark2")
+        self.assertEqual(json.loads(self.local.read("manifest.json"))["units"]["00042"]["node"], "worker")
 
     def test_status_eta(self) -> None:
         now = time.time()
-        self.local.write("done/00003.json", json.dumps({"node": "spark1", "sec_per_tensor": 2.5, "wall_s": 3456,
+        self.local.write("done/00003.json", json.dumps({"node": "head", "sec_per_tensor": 2.5, "wall_s": 3456,
                                                         "tensors": 1152,
                                                         "stats": {"final": {"mean": 0.26}, "stock": {"mean": 0.38}}}))
-        for u, node, age, k in (("00004", "spark1", 30, 576), ("00042", "spark2", 3600, 100)):
+        for u, node, age, k in (("00004", "head", 30, 576), ("00042", "worker", 3600, 100)):
             self.local.mkdir(f"claims/{u}")
             self.local.write(f"claims/{u}/owner.json", json.dumps({"node": node}))
             hb_time = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - age))
@@ -249,50 +250,50 @@ class ClaimTests(unittest.TestCase):
         self.assertEqual(rep["units_done"], 1)
         self.assertFalse(rep["inflight"]["00004"]["stale"])
         self.assertTrue(rep["inflight"]["00042"]["stale"])
-        self.assertEqual(rep["active_nodes"], ["spark1"])
+        self.assertEqual(rep["active_nodes"], ["head"])
         # remaining: 00041 whole + 00004 half + 00042 minus its 100.
         self.assertEqual(rep["remaining_tensors"], 1152 + 576 + 1052)
         self.assertAlmostEqual(rep["eta_s"], (1152 + 576 + 1052) * 2.0)
         with redirect_stdout(io.StringIO()) as out:
             rf.main(["status", "--out", str(self.out)])
-        self.assertIn("units 1/4 done {'spark1': 1}", out.getvalue())
-        self.assertIn("00042 on spark2", out.getvalue())
+        self.assertIn("units 1/4 done {'head': 1}", out.getvalue())
+        self.assertIn("00042 on worker", out.getvalue())
         self.assertIn("STALE", out.getvalue())
         self.assertIn("ETA 20", out.getvalue())
 
 
     def test_rate_from_done_wall_time(self) -> None:
         for u, wall in (("00003", 3456), ("00004", 2304), ("00041", 4608)):
-            self.local.write(f"done/{u}.json", json.dumps({"node": "spark1", "sec_per_tensor": 1.0, "wall_s": wall,
+            self.local.write(f"done/{u}.json", json.dumps({"node": "head", "sec_per_tensor": 1.0, "wall_s": wall,
                                                            "tensors": 1152}))
         rep = rf.status_report(self.local)
-        self.assertAlmostEqual(rep["rates_tensors_per_s"]["spark1"], 1 / 3.0)  # median wall/tensor
+        self.assertAlmostEqual(rep["rates_tensors_per_s"]["head"], 1 / 3.0)  # median wall/tensor
         self.assertEqual(rep["active_nodes"], [])
         self.assertIsNone(rep["eta_s"])
 
 
 class LaunchTests(unittest.TestCase):
-    def test_spark1_local_state(self) -> None:
-        a = rf.launch_argv("spark1", "asc", gpu_lock="/tmp/l.lock")
+    def test_head_local_state(self) -> None:
+        a = rf.launch_argv("head", "asc", gpu_lock="/tmp/l.lock")
         s = " ".join(a)
         for want in ("docker run -d --name dsv41-requant --restart no --gpus all", "--network none",
-                     "/home/sfxnz/.cache/huggingface:/cache/huggingface:ro", "--node spark1 --order asc",
-                     "/home/sfxnz/projects/data/dsv41-requant-viterbi/code:/repo:ro", "--gpu-lock /tmp/l.lock",
+                     f"{Path.home()}/.cache/huggingface:/cache/huggingface:ro", "--node head --order asc",
+                     f"{Path.home()}/projects/data/dsv41-requant-viterbi/code:/repo:ro", "--gpu-lock /tmp/l.lock",
                      "--user 1000:1000", "dsv41-quant151 -S /repo/tools/requant_full.py run"):
             self.assertIn(want, s)
         self.assertNotIn("--state-host", s)
         self.assertNotIn("/usr/bin/ssh", s)
 
-    def test_spark2_claims_over_ssh(self) -> None:
-        s = " ".join(rf.launch_argv("spark2", "desc", state_host="spark1"))
-        for want in ("--network host", "/usr/bin/ssh:/usr/bin/ssh:ro", "/home/sfxnz/.ssh:/home/sfxnz/.ssh:ro",
-                     "--node spark2 --order desc", "--state-host spark1 --ssh-dir /home/sfxnz/.ssh"):
+    def test_worker_claims_over_ssh(self) -> None:
+        s = " ".join(rf.launch_argv("worker", "desc", state_host="head"))
+        for want in ("--network host", "/usr/bin/ssh:/usr/bin/ssh:ro", f"{Path.home()}/.ssh:{Path.home()}/.ssh:ro",
+                     "--node worker --order desc", f"--state-host head --ssh-dir {Path.home()}/.ssh"):
             self.assertIn(want, s)
 
     def test_cli_prints_the_same_command(self) -> None:
         with redirect_stdout(io.StringIO()) as out:
-            rf.main(["launch-cmd", "--node", "spark2", "--order", "desc", "--state-host", "spark1"])
-        self.assertEqual(out.getvalue().split(), rf.launch_argv("spark2", "desc", state_host="spark1"))
+            rf.main(["launch-cmd", "--node", "worker", "--order", "desc", "--state-host", "head"])
+        self.assertEqual(shlex.split(out.getvalue()), rf.launch_argv("worker", "desc", state_host="head"))
 
 
 class AssembleTests(unittest.TestCase):
@@ -327,7 +328,7 @@ class AssembleTests(unittest.TestCase):
             f = self.out / "shards" / f"model-{u}-of-00048.safetensors"
             write_shard(f, {f"layers.{int(u)}.ffn.experts.0.w1.trellis":
                             {"dtype": "I16", "shape": [1], "data_offsets": [0, 2]}}, b"\1\1")
-            self.units[u] = {"unit": u, "file": f.name, "node": "spark1", "size": f.stat().st_size,
+            self.units[u] = {"unit": u, "file": f.name, "node": "head", "size": f.stat().st_size,
                              "sha256": rf.sha256_file(f),
                              "stats": {"final": {"mean": 0.2616}, "stock": {"mean": 0.3773}}}
         st = rf.LocalStore(self.out / "state")
@@ -342,7 +343,7 @@ class AssembleTests(unittest.TestCase):
 
     def _assemble(self) -> str:
         with redirect_stdout(io.StringIO()) as out:
-            rf.main(["assemble", "--out", str(self.out), "--node", "spark1", "--hub", str(self.hub)])
+            rf.main(["assemble", "--out", str(self.out), "--node", "head", "--hub", str(self.hub)])
         return out.getvalue()
 
     def test_requires_done(self) -> None:

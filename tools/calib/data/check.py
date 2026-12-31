@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify the built sets and write manifest.json + samples.txt.
 
-    python check.py [--root /home/sfxnz/projects/data/dsv41-1214/calib]
+    python check.py [--root ~/projects/data/dsv41-1214/calib]
 
 Checks: record structure (load.validate); re-encoding every record from its stored messages with the
 reference encoder reproduces its tokens exactly (images read back from disk, sha256 verified);

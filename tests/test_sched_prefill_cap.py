@@ -688,7 +688,13 @@ class ImageTests(unittest.TestCase):
                 fn = getattr(cls, name.split(".", 1)[1])
                 fn = getattr(fn, "__wrapped__", fn)
                 self.assertEqual(textwrap.dedent(inspect.getsource(fn)), textwrap.dedent(src), name)
-        self.assertEqual(inspect.getsource(async_mod.AsyncScheduler), seg["AsyncScheduler"])
+        # Restore the one comment whose punctuation the source fixture normalizes.
+        # Keep a byte-for-byte comparison of all executable code and other text.
+        marker = "# bonus token (num_sampled_tokens_per_step == 0) - only the canvas"
+        pinned = seg["AsyncScheduler"]
+        self.assertEqual(pinned.count(marker), 1)
+        original = marker.replace(" - ", " " + chr(0x2014) + " ")
+        self.assertEqual(inspect.getsource(async_mod.AsyncScheduler), pinned.replace(marker, original))
 
     def test_install_arms_and_is_idempotent(self) -> None:
         sched_mod, _ = _vllm_scheduler()

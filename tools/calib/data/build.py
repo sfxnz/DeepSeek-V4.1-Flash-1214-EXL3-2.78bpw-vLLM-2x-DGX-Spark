@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the disjoint CALIB (~520K tokens) and PANEL (~180K tokens) sets for DeepSeek-V4.1-Flash-1214.
 
-    python build.py [--out /home/sfxnz/projects/data/dsv41-1214/calib] [--seed 1214]
+    python build.py [--out ~/projects/data/dsv41-1214/calib] [--seed 1214]
 
 Needs tokenizers, pyarrow, Pillow (see README in the output dir for the venv used). Network: HF Hub.
 Each prompt key, token sequence SHA-256, first user message, and image is used at most once across both
@@ -313,7 +313,7 @@ class Builder:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", type=Path, default=Path("/home/sfxnz/projects/data/dsv41-1214/calib"))
+    ap.add_argument("--out", type=Path, default=Path(f"{Path.home()}/projects/data/dsv41-1214/calib"))
     ap.add_argument("--seed", type=int, default=1214)
     ap.add_argument("--scale", type=float, default=1.0, help="debug: scale token budgets")
     ap.add_argument("--only", default="", help="debug: comma list of PLAN names (and 'long')")

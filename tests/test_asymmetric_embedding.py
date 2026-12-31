@@ -80,6 +80,29 @@ def load_shard(shard):
     shard.weight.weight_loader(shard.weight, NS(shape=(129280, 5120), dtype="bf16"))
 
 
+def packed_runner(rank, released=True):
+    import dense_gemv_mxfp6 as mx6
+
+    shard = build(rank)
+    load_shard(shard)
+    shard.weight.device = "cuda:0"
+    shard.weight.data_ptr = lambda: 16
+    runner = mock_runner(shard)
+    head = runner.model.language_model.lm_head
+    lo, hi = rank * 64640, (rank + 1) * 64640
+    head.tp_rank, head.tp_size = rank, 2
+    head.num_embeddings_per_partition = 64640
+    head.shard_indices = Indices(lo, hi, lo, hi)
+    head.weight = NS(shape=(0,) if released else (64640, 5120), dtype="fp8", device="cuda:0")
+    head.weight_scale = NS(shape=(0,) if released else (64640 * 160,), dtype="u8", device="cuda:0")
+    tile = NS(shape=(4040, 10, 6400), dtype="u8", device="cuda:0",
+              is_cuda=True, is_contiguous=lambda: True, data_ptr=lambda: 32)
+    head._dsv41_mxfp6 = mx6._ArmedMx6(
+        (5120, 64640), "lm_head", 64640, 5120, 512, False, tile, [], [], freed_fp8=released,
+    )
+    return runner
+
+
 class TestAsymmetric(unittest.TestCase):
     def test_off_by_default(self):
         with patch.dict(os.environ, {}, clear=True):
@@ -119,6 +142,43 @@ class TestAsymmetric(unittest.TestCase):
                         self.assertEqual(asym._loader(load, "bf16")(runner, 7), 7)
                     self.assertEqual(output.getvalue().strip(),
                                      f"{asym.LOG_ENGAGED} rank={rank} rows={row_range} bytes={size}")
+
+    def test_mxfp6_head_with_released_or_retained_fp8(self):
+        with patch.dict(sys.modules, torch=NS(uint8="u8", float8_e4m3fn="fp8")):
+            for rank in (0, 1):
+                for released in (False, True):
+                    runner = packed_runner(rank, released)
+                    with redirect_stdout(StringIO()) as output:
+                        asym._verify(runner, "bf16")
+                    self.assertIn(f"{asym.LOG_ENGAGED} rank={rank}", output.getvalue())
+
+    def test_bad_packed_head_cannot_verify(self):
+        cases = (
+            ("head", "_dsv41_mxfp6", None), ("head", "_dsv41_mxfp6", NS()),
+            ("head", "tp_rank", 0), ("head", "tp_size", 1),
+            ("head", "num_embeddings_per_partition", 129216),
+            ("head", "shard_indices", Indices(64, 129280, 64, 129280)),
+            ("state", "is_mx4", True), ("state", "name", "wq_b"),
+            ("state", "key", (5120, 129280)), ("state", "n", 129280),
+            ("state", "k", 2560), ("state", "kc", 256), ("state", "w_tile", None),
+            ("state", "freed_fp8", False),
+            ("tile", "shape", (4040, 10, 4352)), ("tile", "shape", (4040, 20, 3200)),
+            ("tile", "is_cuda", False), ("tile", "device", "cuda:1"), ("tile", "dtype", "bf16"),
+            ("tile", "is_contiguous", lambda: False), ("tile", "data_ptr", lambda: 16),
+            ("weight", "shape", (1,)), ("weight", "dtype", "bf16"), ("weight", "device", "cpu"),
+            ("scale", "shape", (1,)), ("scale", "dtype", "fp8"), ("scale", "device", "cpu"),
+        )
+        with patch.dict(sys.modules, torch=NS(uint8="u8", float8_e4m3fn="fp8")):
+            for part, field, value in cases:
+                with self.subTest(part=part, field=field, value=value):
+                    runner = packed_runner(1)
+                    head = runner.model.language_model.lm_head
+                    state = head._dsv41_mxfp6
+                    parts = dict(head=head, state=state, tile=state.w_tile,
+                                 weight=head.weight, scale=head.weight_scale)
+                    setattr(parts[part], field, value)
+                    with self.assertRaisesRegex(RuntimeError, asym.LOG_DISARMED):
+                        asym._verify(runner, "bf16")
 
     def test_bad_shard_and_quantization_raise(self):
         for field, value in (

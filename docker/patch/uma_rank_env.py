@@ -8,7 +8,7 @@ import os
 
 def rank_uma_and_ttft_args(rank: int, env=None) -> list[str]:
     """Return rank-aware vLLM flags:
-    - rank != 0: --mm-processor-cache-gb 0 (+256 MiB UMA on spark2 under vision_rank0_only).
+    - rank != 0: --mm-processor-cache-gb 0 (+256 MiB UMA on worker under vision_rank0_only).
     - DSV41_ASYNC_SCHEDULING=0: --no-async-scheduling for short-prompt TTFT A/B.
     """
     env = os.environ if env is None else env

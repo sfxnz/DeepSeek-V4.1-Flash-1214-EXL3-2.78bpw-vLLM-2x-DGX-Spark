@@ -1244,6 +1244,198 @@ class WavefrontReplayTests(unittest.TestCase):
             np.testing.assert_array_equal(tap.a[-384:], ref[i][-384:])
 
 
+class ChunkWavefrontTests(unittest.TestCase):
+    """Cold eager chunk suffixes preserve the exact tail and the next step's SWA inputs."""
+
+    def _runner(self, n=4096, capacity=2048, **options):
+        core = WavefrontReplayTests()._core()
+        candidates = _NT(np.empty((capacity, 2), dtype=np.int64))
+        core.candidate_block_buffer = candidates
+        for layer in core.layers[20:]:
+            layer.attn.candidate_block_buffer = candidates
+        runner = dr.ReplayRunner(None, core, 2670, 2, "cpu", chunk_wavefront=True)
+        core._dsv41_replay = runner
+        new = types.SimpleNamespace(prompt_len=n, num_computed_tokens=0, mm_features=[],
+                                    sampling_params=types.SimpleNamespace(prompt_logprobs=None))
+        setattr(new, dr.JUNCTION_ATTR, 0)
+        setattr(new, dr.CHUNK_FRONTIER_ATTR, (n, n - 384))
+        for key, value in options.items():
+            setattr(new, key, value)
+        runner.add_request(1, new)
+        return runner, new
+
+    def _batch(self, start=2048, count=2048, n=4096):
+        batch = _input_batch([(1, start, count, True)])
+        batch.prefill_len_np = np.array([n])
+        return batch
+
+    def test_explicit_opt_in_and_cache_guard(self):
+        self.assertFalse(dr.chunk_wavefront_enabled({}))
+        self.assertTrue(dr.chunk_wavefront_enabled({dr.CHUNK_WAVEFRONT_ENV: "1"}))
+        for env in ({dr.CHUNK_WAVEFRONT_ENV: "on"}, {dr.CHUNK_WAVEFRONT_ENV: "1", dr.ENV: "0"}):
+            with self.assertRaises(ValueError):
+                dr.install(env)
+        guard = dr.CacheGuard(2670, 384, [0], 256)
+        req = types.SimpleNamespace(num_prompt_tokens=4096, shared_prefix_boundary=0, num_preemptions=0,
+                                    sampling_params=types.SimpleNamespace(prompt_logprobs=None))
+        plan = guard.admit(req, 0)
+        self.assertEqual(guard.chunk_frontier(req, 0, plan), (4096, 3712))
+        self.assertIsNone(guard.chunk_frontier(req, 128, plan))
+        self.assertIsNone(guard.chunk_frontier(req, 0, (3711, 0)))
+        self.assertIsNone(dr.CacheGuard(2670, 384, []).chunk_frontier(req, 0, plan))
+        for field, val in (("shared_prefix_boundary", 1024), ("num_preemptions", 1)):
+            setattr(req, field, val)
+            self.assertIsNone(guard.chunk_frontier(req, 0, plan))
+            setattr(req, field, 0)
+        req.sampling_params.prompt_logprobs = 0
+        self.assertIsNone(guard.chunk_frontier(req, 0, guard.admit(req, 0)))
+        setattr(req, dr.ATTR, plan)
+        self.assertEqual(guard.mask(req, 0, 64, 64, 0, None), [False] * 58 + [True] * 6)
+
+    def test_worker_requires_a_matching_current_request(self):
+        runner, data = self._runner()
+        first, last = self._batch(0), self._batch()
+        self.assertEqual(runner.chunk_stages_for_step(first, [622]), ((20, 622), (24, 256), (28, 128)))
+        self.assertEqual(runner.chunk_stages_for_step(last, [2048]),
+                         ((20, 2048), (28, 1792), (32, 1280), (36, 768)))
+        self.assertIsNotNone(runner.plan_step(last))
+        self.assertEqual(dr.wavefront_stages(runner.core, 2670, 20, 128), ())
+        self.assertEqual(dr.ReplayRunner(None, runner.core, 2670, 2, "cpu").chunk_stages, ())
+        self.assertEqual(dr.ReplayRunner(None, runner.core, 128, 2, "cpu", chunk_wavefront=True).chunk_stages, ())
+        cfg = types.SimpleNamespace(kv_transfer_config=object())
+        self.assertEqual(dr.ReplayRunner(cfg, runner.core, 2670, 2, "cpu", chunk_wavefront=True).chunk_stages, ())
+        for key, val in ((dr.CHUNK_FRONTIER_ATTR, (4096, 3711)), (dr.JUNCTION_ATTR, 1024),
+                         (dr.ANCHOR_ATTR, 512), ("mm_features", [1]), ("num_computed_tokens", 128),
+                         ("sampling_params", None), ("sampling_params", types.SimpleNamespace(prompt_logprobs=0))):
+            other, _ = self._runner(**{key: val})
+            self.assertEqual(other.chunk_stages_for_step(last, [2048]), (), key)
+        for bad in (self._batch(count=2049), self._batch(n=4100), _input_batch([(1, 2048, 2048, True)]),
+                    _input_batch([(0, 32, 1, False), (1, 2048, 1024, True)])):
+            self.assertEqual(runner.chunk_stages_for_step(bad, [2048]), ())
+        for field, value in (("num_tokens_after_padding", 2200), ("is_prefilling_np", [False])):
+            bad = self._batch()
+            setattr(bad, field, value)
+            self.assertEqual(runner.chunk_stages_for_step(bad, [2048]), ())
+        self.assertEqual(self._runner(capacity=1024)[0].chunk_stages_for_step(last, [2048]), ())
+        delattr(data, dr.CHUNK_FRONTIER_ATTR)
+        runner.add_request(1, data)
+        self.assertIsNone(runner.plan_step(last))
+        runner.batch = object()
+        runner._sub_groups = lambda _: None
+        runner.prepare(last, None, (), None, (), None)
+        self.assertIsNone(runner.batch)
+
+    def test_swa_boundary_survives_any_rebatch(self):
+        for end in (1427, 1553, 1554, 1555, 1950, 2047, 2048, 2049, 3020, 3584, 4000, 4096):
+            for count in (1, 127, 128, 129, 512, 2048):
+                kept = min(count, end - 1426)
+                stages = dr.chunk_stages(WavefrontReplayTests.STAGES, 128, 4096, end, kept)
+                if kept <= WINDOW:
+                    self.assertEqual(stages, ())
+                for first, width in stages:
+                    self.assertGreaterEqual(width, WINDOW)
+                    self.assertLessEqual(width, kept)
+                    # Exact global dependencies and the next chunk's full 127-key read are present.
+                    self.assertLessEqual(end - width, max(end - kept, 1426 + max(0, first - 21) * 127))
+                    self.assertLessEqual(end - width, end - 127)
+
+    def test_chunked_replay_reference_and_fallback(self):
+        for lengths, fallback in (((2048, 2048), ()), ((2048, 2048), (1,)),
+                                  ((2048, 2047), (0,)), ((2000, 64, 2033), (1,)),
+                                  ((2048, 1234, 814), ()), ((2048, 2048, 1), (2,))):
+            with self.subTest(lengths=lengths, fallback=fallback):
+                self._check_stack(lengths, fallback)
+
+    def _check_stack(self, lengths, fallback):
+        from contextlib import nullcontext
+        from unittest import mock
+
+        n = sum(lengths)
+        runner, _ = self._runner(n)
+        core = runner.core
+        pos = np.arange(n)
+        ref = {20: (pos * 173 + 13) % 65521}
+        cache = np.full((40, n), -1, dtype=np.int64)
+        rows_by_layer = np.zeros(40, dtype=int)
+        floors = {}
+
+        def compute(i, x, p, kv, floor):
+            start = np.maximum(p - WINDOW + 1, floor)
+            self.assertTrue(np.all(kv[start[0]:p[-1]+1] >= 0), f"unwritten KV read at layer {i}")
+            totals = np.concatenate(([0], np.cumsum(kv)))
+            return (totals[p+1] - totals[start] + 3*x + i) % 65521
+
+        for i in range(20, LAYERS):
+            ref[i+1] = compute(i, ref[i], pos, ref[i], 0)
+
+        def build(batch, tables, slots, groups, cfg, kept, clamp, after, rows, positions, active_swa=None):
+            self.assertEqual(after.tolist(), [0])
+            np.testing.assert_array_equal(rows.a + batch.num_computed_tokens_np[0], positions.a)
+            for i in range(20, LAYERS):
+                if active_swa is None or f"layers.{i}.attn.swa" in active_swa:
+                    floors[i] = int(clamp[0]) if i > 20 else 0
+
+        class Layer:
+            def __init__(self, i, attn):
+                self.i, self.attn = i, attn
+
+            def write_kv(self, h, positions, *rest):
+                cache[20, positions.a] = h.a
+                return _NT(h.a[:, None].copy())
+
+            def __call__(layer, h, positions, ids, pre, pm, rm, r, eh, em):
+                i, p = layer.i, positions.a
+                rows_by_layer[i] += len(p)
+                for tensor in (ids, pre, pm, rm, r):
+                    np.testing.assert_array_equal(tensor.a, p)
+                exact = p >= n - 2670 + max(0, i - 21)*127
+                np.testing.assert_array_equal(h.a[exact], ref[i][p[exact]])
+                candidates = core.candidate_block_buffer.a[:len(p)]
+                if i == 20:
+                    candidates[:, 0], candidates[:, 1] = p, -p
+                np.testing.assert_array_equal(candidates[:, 0], p)
+                np.testing.assert_array_equal(candidates[:, 1], -p)
+                cache[i, p] = h.a
+                y = compute(i, h.a, p, cache[i], floors[i])
+                return _NT(y), r, pm, rm, pre
+
+        for i in range(20, LAYERS):
+            core.layers[i] = Layer(i, core.layers[i].attn)
+        runner._sub_groups = lambda _: None
+        runner._build = build
+        model = types.SimpleNamespace(mhc_post_tilelang=lambda h, r, pm, rm: _NT(h.a[:, None].copy()))
+        mods = {"torch": types.SimpleNamespace(from_numpy=_NT), "vllm": types.ModuleType("vllm"),
+                "vllm.forward_context": types.SimpleNamespace(override_forward_context=nullcontext)}
+        with mock.patch.dict(sys.modules, mods), mock.patch.object(dr, "_model_module", lambda: model), \
+                mock.patch.dict(dr._STATE):
+            start = 0
+            for step, count in enumerate(lengths):
+                batch = self._batch(start, count, n)
+                runner.chunk_admitted[1] = step not in fallback
+                floors.clear()
+                runner.prepare(batch, None, (), None, (), None)
+                if runner.batch is None:
+                    # A rebatched or graph step can take the full ordinary path.
+                    floors.update({i: 0 for i in range(20, LAYERS)})
+                    runner.batch = dr.ReplayBatch(None, None, "clamp", lambda _: None)
+                p = pos[start:start+count]
+                h, pre, taps = dr.run_tail(core, _NT(ref[20][p]), *(_NT(p) for _ in range(6)))
+                self.assertEqual(h.shape[0], count)
+                np.testing.assert_array_equal(pre.a, p)
+                np.testing.assert_array_equal(h.a[p >= n-257, 0], ref[40][p[p >= n-257]])
+                self.assertEqual(len(taps), 3)
+                for tap, i in zip(taps, core.aux_hidden_state_layers):
+                    self.assertEqual(tap.shape[0], count)
+                    mask = p >= n-384
+                    np.testing.assert_array_equal(tap.a[mask], ref[i][p[mask]])
+                start += count
+        if lengths == (2048, 2048) and not fallback:
+            self.assertEqual(sum(rows_by_layer), 36792)
+        # Every cacheable position, including both reachable prefix windows and the peek, is exact.
+        for i in range(20, LAYERS):
+            np.testing.assert_array_equal(cache[i, -384:], ref[i][-384:])
+
+
 class ClampReferenceTests(unittest.TestCase):
     def test_clamped_rows_are_the_suffix_of_the_stock_rows(self) -> None:
         w, width = 8, 8
@@ -1548,7 +1740,7 @@ class ForwardRewriteTests(unittest.TestCase):
         self.src = _method_src(FIX / "dsv41_model_e13.pin.py", "DeepseekV4Model", "forward")
 
     def test_pinned_model_is_the_e15_file(self) -> None:
-        e15 = Path("/home/sfxnz/projects/data/dsv41-1214/perf2/src/vllm-e15/models/deepseek_v4_1/nvidia/model.py")
+        e15 = Path(f"{Path.home()}/projects/data/dsv41-1214/perf2/src/vllm-e15/models/deepseek_v4_1/nvidia/model.py")
         if not e15.is_file():
             self.skipTest("extracted e15 tree not on this host")
         self.assertEqual((FIX / "dsv41_model_e13.pin.py").read_text(), e15.read_text())
@@ -1622,10 +1814,21 @@ class ForwardRewriteTests(unittest.TestCase):
 
 
 class WiringTests(unittest.TestCase):
+    @staticmethod
+    def _registration_line(site: str, name: str) -> int:
+        # A policy check can mention the same name before hook registration.
+        calls = (statement.value for statement in ast.parse(site).body if isinstance(statement, ast.Expr))
+        matches = [call.lineno for call in calls if isinstance(call, ast.Call)
+                   and isinstance(call.func, ast.Name) and call.func.id == "_on_import"
+                   and len(call.args) >= 2 and isinstance(call.args[1], ast.Constant)
+                   and call.args[1].value == name]
+        line, = matches
+        return line
+
     def test_sitecustomize_registers_the_patch(self) -> None:
         src = (PATCH / "sitecustomize.py").read_text()
-        self.assertIn('_on_import("vllm.v1.core.sched.scheduler", "decoder_replay_sched", _p_decoder_replay_sched)', src)
-        self.assertIn('_on_import("vllm.v1.worker.gpu_worker", "decoder_replay", _p_decoder_replay)', src)
+        self.assertIn('_on_import("vllm.v1.core.sched.scheduler", "decoder_replay_sched", _p_decoder_replay_sched, required=_EDIT_REPLAY)', src)
+        self.assertIn('_on_import("vllm.v1.worker.gpu_worker", "decoder_replay", _p_decoder_replay, required=_EDIT_REPLAY)', src)
         self.assertIn('raise _PatchSkip(f"{decoder_replay.ENV}=0")', src)
 
     def test_run_sh_forwards_and_defaults_the_env(self) -> None:
@@ -1714,8 +1917,9 @@ class WiringTests(unittest.TestCase):
 
     def test_prefix_end_fallback_wiring(self) -> None:
         site = (PATCH / "sitecustomize.py").read_text()
-        self.assertIn('_on_import("vllm.v1.core.sched.scheduler", "prefix_end_fallback", _p_prefix_end_fallback)', site)
-        self.assertLess(site.index('"prefix_end_fallback"'), site.index('"decode_levers"'))
+        self.assertIn('_on_import("vllm.v1.core.sched.scheduler", "prefix_end_fallback", _p_prefix_end_fallback, required=_EDIT_REPLAY)', site)
+        self.assertLess(self._registration_line(site, "prefix_end_fallback"),
+                        self._registration_line(site, "decode_levers"))
         run = (ROOT / "run.sh").read_text()
         self.assertIn(f"  {pef.ENV}=\n", run)
         self.assertIn(f'{pef.ENV}="${{{pef.ENV}:-1}}"', run)
@@ -1733,7 +1937,8 @@ class WiringTests(unittest.TestCase):
     def test_prefix_reply_retain_wiring(self) -> None:
         site = (PATCH / "sitecustomize.py").read_text()
         self.assertIn('_on_import("vllm.v1.core.sched.scheduler", "prefix_reply_retain", _p_prefix_reply_retain)', site)
-        self.assertLess(site.index('"prefix_reply_retain"'), site.index('"decode_levers"'))
+        self.assertLess(self._registration_line(site, "prefix_reply_retain"),
+                        self._registration_line(site, "decode_levers"))
         run = (ROOT / "run.sh").read_text()
         self.assertIn(f"  {prr.ENV}=\n", run)
         self.assertIn(f'{prr.ENV}="${{{prr.ENV}:-1}}"', run)

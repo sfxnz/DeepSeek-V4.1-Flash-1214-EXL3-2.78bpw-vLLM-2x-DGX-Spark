@@ -1,6 +1,6 @@
 # Pinned from image dsv41-flash-exl3-sm121:e15-kbits (vLLM 0.1.dev20904+g179dd0fa9),
 # vllm/model_executor/layers/sparse_attn_indexer.py lines 574-761 (the decode branch of sparse_attn_indexer),
-# verbatim (extracted copy: /home/sfxnz/projects/data/dsv41-1017/perf2/src/vllm-e15).
+# verbatim (extracted copy: src/vllm-e15).
 # docker/patch/indexer_ragged_decode.py rewrites three anchors here.
 # --- excerpt ---
     if has_decode:

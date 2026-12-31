@@ -19,7 +19,7 @@ ms, as between two graph replays, that wake-up takes hundreds of us: the r3 serv
 trace shows 235 us (rank 0) and 427 us (rank 1) of device idle before the draft
 graph's first all-reduce although the graph was launched ~44.7 ms earlier, and the
 profile books 1.13 ms/step of graph startup. kernel_study/comm/host_node_latency.py
-on spark2 (graph with a root host node, 20 ms of host idle between replays, same
+on worker (graph with a root host node, 20 ms of host idle between replays, same
 process, alternating): median host-node latency 657-725 us without a request, 14.8
 us with DSV41_PM_QOS_US=20; the first of 82 chained nodes 3-488 us vs 2.2 us.
 A 50 us request (LPI-1 still allowed) did not help (359-379 us), so the value must

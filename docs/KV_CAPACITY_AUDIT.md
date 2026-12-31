@@ -206,7 +206,7 @@ and label it lossy if adopted.
 5. Needles at 50% and ~100% context; `9/9` exact retrieval, plus the C2 and
    multi-turn prefix-resume checks.
 6. `tools/resident_soak.py` 4 x 256K (or 4 x 500K as configured), 0 preemptions,
-   0 B `spark2` swap-out, and post-soak `MemAvailable` on both nodes.
+   0 B `worker` swap-out, and post-soak `MemAvailable` on both nodes.
 7. Only then C1/C4 decode, cold 4K/16K/64K prefill, and TTFT bracket
    `control -> candidate -> control`.
 
@@ -274,15 +274,15 @@ From the 1214 boot logs (`audit-head-20261215-130651.log`,
   `embed.weight` = 1,262.5 MiB total (TP-sharded to ~631 MiB/rank);
   `head.weight` = 1,262.5 MiB total and already converted online to MXFP8;
   Engram tables are on NVMe; `W_kv` collapse is on.
-- CUDA graph capture: `0.17 GiB` on spark1, `0.66 GiB` on spark2 (same
+- CUDA graph capture: `0.17 GiB` on head, `0.66 GiB` on worker (same
   `cudagraph_capture_sizes=[1,5,6,10,12,15,18,20,24]`). Worker RSS after
-  capture: `2469.1 MiB` spark1 / `4107.3 MiB` spark2. `DSV41_HEADLESS_INPROC=1`,
+  capture: `2469.1 MiB` head / `4107.3 MiB` worker. `DSV41_HEADLESS_INPROC=1`,
   `DSV41_STARTUP_ZYGOTE=1`, `DSV41_POST_LOAD_TRIM=1`, and
   `DSV41_POST_CAPTURE_TRIM=1` are already on; the post-capture trim changed RSS
   by less than 1 MiB and MemAvailable by 0 in the log.
-- At 6.0 GiB KV the boot log's post-capture `MemAvailable` is **5.00 GiB spark1
-  / 3.88 GiB spark2**. The 4x256K soak at 6.0 reported a 4.6/4.8 GiB minimum;
-  at 6.5 GiB the soak saw 4.9/4.1 GiB and +482 spark2 swap pages. Spark2 is the
+- At 6.0 GiB KV the boot log's post-capture `MemAvailable` is **5.00 GiB head
+  / 3.88 GiB worker**. The 4x256K soak at 6.0 reported a 4.6/4.8 GiB minimum;
+  at 6.5 GiB the soak saw 4.9/4.1 GiB and +482 worker swap pages. worker is the
   binding node.
 - 1017 `e22-perf7` ran 8.0 GiB swap-free with 97.73 GiB/rank loaded. 1214 is
   99.79 GiB/rank after the lm_head fix, about 2.06 GiB/rank heavier, which is
@@ -295,17 +295,17 @@ Reclaim inventory:
 | Vision + Aligner (current stock mode) | 0.904 GiB | **Reclaimable**; patch in this branch stubs both ranks at boot when `DSV41_VISION_LAZY_LOAD=1` and `DSV41_VISION_RANK0_ONLY=0`. First image request transients 0.904 GiB/rank. |
 | `lm_head` BF16 -> MXFP8 | already ~0.305 GiB saved | On (`DSV41_LMHEAD_MXFP8=1`). No further action. |
 | `embed.weight` BF16 -> FP8/MXFP8 | ~0.31 GiB (estimate) | Candidate only; would need a new lookup/dequant path and a quality gate. Not implemented. |
-| MM processor cache | up to ~0.25 to 0.50 GiB on head only | `MM_PROCESSOR_CACHE_GB=0`; vLLM mirrors the cache in APIServer and EngineCore, both on spark1. Spark2 already gets 0. Vision latency/caching tradeoff. |
-| CUDA graph pool | 0.17 GiB spark1 / 0.66 GiB spark2 | Measured; not safe to shrink blindly because capture sizes cover C1/C4/DSpark. Needs its own perf A/B. |
-| Process RSS / runtime | ~2.5 GiB spark1 / ~4.1 GiB spark2 | Already trimmed; headless inproc, zygote, post-load/capture trim on. No safe further trim identified. |
+| MM processor cache | up to ~0.25 to 0.50 GiB on head only | `MM_PROCESSOR_CACHE_GB=0`; vLLM mirrors the cache in APIServer and EngineCore, both on head. worker already gets 0. Vision latency/caching tradeoff. |
+| CUDA graph pool | 0.17 GiB head / 0.66 GiB worker | Measured; not safe to shrink blindly because capture sizes cover C1/C4/DSpark. Needs its own perf A/B. |
+| Process RSS / runtime | ~2.5 GiB head / ~4.1 GiB worker | Already trimmed; headless inproc, zygote, post-load/capture trim on. No safe further trim identified. |
 | Engram tables / W_kv | on NVMe / collapsed | Already `DSV41_ENGRAM_DISK=1` and `DSV41_ENGRAM_WKV_COLLAPSE=1`. |
-| `KV_CACHE_MEMORY=6.5 GiB` until vision reclaim | +0.5 GiB | Rejected on 1214 today (+482 spark2 swap pages). Retry only after a reclaim. |
+| `KV_CACHE_MEMORY=6.5 GiB` until vision reclaim | +0.5 GiB | Rejected on 1214 today (+482 worker swap pages). Retry only after a reclaim. |
 
 What this means for 6.0 -> 8.0 GiB: the delta is +2.0 GiB/rank. Vision lazy
 load is ~0.9 GiB/rank, MM cache is head-only ~0.25 to 0.5 GiB, and the embed
 candidate is ~0.31 GiB/rank and unverified. Those together do not reliably
-give 2.0 GiB on spark2, and a first vision request at 8.0 GiB would transiently
-need 0.9 GiB/rank while spark2 already has the least headroom. **7.0 GiB is the
+give 2.0 GiB on worker, and a first vision request at 8.0 GiB would transiently
+need 0.9 GiB/rank while worker already has the least headroom. **7.0 GiB is the
 plausible next target after vision reclaim; 8.0 GiB should be considered
 blocked unless the pack/weights or a larger, hardware-backed reclaim changes.**
 The compact records increase tokens in the existing pool and are a better
@@ -366,7 +366,7 @@ MAX_NUM_BATCHED_TOKENS=2048 ./run.sh
 # DSV41_VISION_RANK0_ONLY=0, DSV41_VISION_LAZY_LOAD=1
 # Disable lazy vision if a vision request at a high KV budget is too tight:
 DSV41_VISION_LAZY_LOAD=0 ./run.sh
-# Retest rank-0-only after the shard fix (spark2 holds no vision weights):
+# Retest rank-0-only after the shard fix (worker holds no vision weights):
 DSV41_VISION_RANK0_ONLY=1 ./run.sh
 
 # Head-only MM cache reclaim:
@@ -411,9 +411,9 @@ GPU checks for the lead (not run here):
    `DSV41_VISION_LAZY_LOAD=0`.
 2. **Rank-0-only retest**: with the shard fix, set
    `DSV41_VISION_RANK0_ONLY=1` (default lazy on). Confirm the same vision
-   smoke, `Model loading took` on sparks, and that spark2 has no vision
+   smoke, `Model loading took` on sparks, and that worker has no vision
    allocation. If quality passes, this is the better steady-state option than
-   lazy-both because only spark1 ever transients the vision weights.
+   lazy-both because only head ever transients the vision weights.
 3. **`MAX_NUM_BATCHED_TOKENS=4096`**: bracket `control -> 4096 -> control`.
    Confirm the boot log reports 2,777,314 tokens at 6.0 GiB. Measure 4K/16K/64K
    cold prefill and short TTFT. Accept only if prefill loss is acceptable
@@ -465,8 +465,8 @@ GPU checks for the lead (not run here):
   was logged.
 - With `DSV41_PREFILL_EMPTY_CACHE_TOKENS=0` at 4.0 GiB / 4096 / max4, the
   clean 4K/16K/64K `pp_novel` results were 2,801 / 4,012 / 4,463 tok/s
-  (+3.3% / +7.8% / +4.4% vs the 6.0 GiB / 8192 baseline). The 64K `tg` was
-  51.4 tok/s. The 64K `pp_warm` runs were 4,038 / 4,057 tok/s.
+  (+3.3% / +7.8% / +4.4% vs the 6.0 GiB / 8192 baseline).
+  The 64K `pp_warm` runs were 4,038 / 4,057 tok/s.
 - Do not enable 4096 with the mid-prefill empty-cache release at 64K.
   `run.sh` now warns when `MAX_NUM_BATCHED_TOKENS` is at most 4096 and
   `DSV41_PREFILL_EMPTY_CACHE_TOKENS` is still positive. The 4.0 GiB / 4096 /

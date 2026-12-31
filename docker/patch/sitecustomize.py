@@ -37,14 +37,15 @@ if not _SKIP_MP_HELPER:
         os.environ["NCCL_GRAPH_MIXING_SUPPORT"] = "0"
     elif os.environ.get("NCCL_GRAPH_MIXING_SUPPORT") == "0":
         os.environ["NCCL_GRAPH_MIXING_SUPPORT"] = "1"
-    # Content-addressed boot self-test cache (pure stdlib, ~5 ms; must run before patches read *_VERIFY).
+    # Record the previous compile status without modifying verification settings.
     if (os.environ.get("DSV41_BOOT_SELFTEST_CACHE", "0") or "0") == "1":
         try:
             import startup_boot_cache as _dsv41_bc
 
             _dsv41_bc.apply_env_overrides()
         except Exception as _bc_err:
-            print(f"dsv41: boot self-test cache init warn: {_bc_err!r}", file=sys.stderr, flush=True)
+            print(f"dsv41: boot self-test cache DISABLED -> lookup failed ({type(_bc_err).__name__})",
+                  file=sys.stderr, flush=True)
     # Wave 2 Startup Track B1: CUDA-clean forkserver zygote on head (pure stdlib, non-blocking).
     if (os.environ.get("DSV41_STARTUP_ZYGOTE", "0") or "0") == "1":
         try:
@@ -138,12 +139,42 @@ class _PatchAbsent(_PatchSkip):
     """The target file is missing: a skip, but a FAIL for a required patch."""
 
 
+class _PairedPatchFailure(RuntimeError):
+    """A missing TP hook can change the peer's collective order."""
+
+    _dsv41_paired_patch_failure = True
+
+
+def _paired_hook(name):
+    env = os.environ
+    dense = env.get("DSV41_PREFILL_MXFP8_CUDNN") == "1"
+    if name.startswith("prefill_mxfp8_cudnn_woa"):
+        return (env.get("DSV41_PREFILL_WOA_CUDNN") or str(int(dense))) == "1"
+    if name == "prefill_mxfp8_cudnn_dense":
+        return dense
+    if name == "prefill_cudnn_fast":
+        return dense and env.get("DSV41_PREFILL_FAST_PAD") == "1"
+    if name == "mhc_prefill_rs2":
+        return env.get("DSV41_PREFILL_RS2") == env.get("DSV41_MHC_PREFILL_FUSED") == "1"
+    if name in ("decoder_replay", "decoder_replay_sched"):
+        return (env.get("DSV41_DECODER_REPLAY_ROWS") or "0") != "0"
+    if name == "dspark_fast_draft_topk":
+        return (env.get("DSV41_DSPARK_LOCAL_TOPK") or "0").strip() != "0"
+    if name == "decode_levers":
+        return env.get("DSV41_DSPARK_PER_BATCH_DRAFT") == "1"
+    if name in ("dspark_block2_worker", "dspark_block2_sched"):
+        return (env.get("DSV41_DSPARK_BLOCK2") or "0").strip() == "1"
+    return name == "prefill_dspark_slice" and env.get("DSV41_PREFILL_DSPARK_SLICE") == "1"
+
+
 def _patch(name, fn, required=False):
     """Run one patch; print one 'dsv41-patch ok|skip|FAIL name' line to stderr."""
     if globals().get("_SKIP_MP_HELPER", False):
         return
     try:
         detail = fn()
+    except _PairedPatchFailure:
+        raise
     except _PatchSkip as exc:
         if required and isinstance(exc, _PatchAbsent):
             # A required patch whose file moved is image drift, not a skip.
@@ -159,6 +190,8 @@ def _patch(name, fn, required=False):
             os._exit(1)
         if not isinstance(exc, Exception):
             raise
+        if _paired_hook(name):
+            raise _PairedPatchFailure(f"failed to install TP hook {name}") from exc
         return
     print(f"dsv41-patch ok {name}" + (f": {detail}" if detail else ""), file=sys.stderr, flush=True)
 
@@ -828,6 +861,16 @@ if _vision_no_pad:
     _on_import("vllm.models.deepseek_v4_1.common.mm_preprocess", "vision_1214",
                lambda: __import__("vision_1214").install(), required=True)
 
+# Memory admission applies to both the stock padded and 1214 causal layouts.
+_media_module = "vllm.multimodal.media.image"
+_processor_module = "vllm.models.deepseek_v4_1.common.mm_preprocess"
+_on_import(_media_module, "vision_media_budget",
+           lambda: __import__("vision_admission").install_media(sys.modules[_media_module]),
+           required=True)
+_on_import(_processor_module, "vision_patch_budget",
+           lambda: __import__("vision_admission").install_processor(sys.modules[_processor_module]),
+           required=True)
+
 # Image-width rewrites only matter with vision on.
 _lm_only = "--language-model-only" in sys.argv or os.environ.get("LANGUAGE_MODEL_ONLY", "0") == "1"
 _patch(
@@ -853,6 +896,7 @@ _patch(
 _patch(
     "indexer_short_context",
     _sm120_rewrite("models/deepseek_v4_1/attention.py", "patch_indexer_short_context_source"),
+    required=True,
 )
 
 
@@ -1491,6 +1535,9 @@ _on_import("vllm.distributed.device_communicators.cuda_communicator", "nccl_eage
 # DSV41_PREFIX_END_FALLBACK=1 (default) also keeps the SWA tail one hit unit below every
 # reachable boundary (resends and at-N follow-ups always hit); 0 = stock e15. Scheduler
 # side, with or without decoder replay.
+_EDIT_REPLAY = os.environ.get("DSV41_PREFIX_EDIT_REPLAY") == "1"
+
+
 def _p_prefix_end_fallback():
     import prefix_end_fallback
 
@@ -1500,7 +1547,7 @@ def _p_prefix_end_fallback():
     return state
 
 
-_on_import("vllm.v1.core.sched.scheduler", "prefix_end_fallback", _p_prefix_end_fallback)
+_on_import("vllm.v1.core.sched.scheduler", "prefix_end_fallback", _p_prefix_end_fallback, required=_EDIT_REPLAY)
 
 
 # Decode-filled SWA blocks in the prefix cache (docker/patch/prefix_reply_retain.py):
@@ -1540,8 +1587,18 @@ def _p_decoder_replay():
     return state
 
 
-_on_import("vllm.v1.core.sched.scheduler", "decoder_replay_sched", _p_decoder_replay_sched)
-_on_import("vllm.v1.worker.gpu_worker", "decoder_replay", _p_decoder_replay)
+_on_import("vllm.v1.core.sched.scheduler", "decoder_replay_sched", _p_decoder_replay_sched, required=_EDIT_REPLAY)
+_on_import("vllm.v1.worker.gpu_worker", "decoder_replay", _p_decoder_replay, required=_EDIT_REPLAY)
+
+
+def _p_prefix_recycle():
+    import prefix_recycle
+
+    return prefix_recycle.install()
+
+
+if os.environ.get("DSV41_PREFIX_RECYCLE_DUPLICATES", "0") == "1":
+    _on_import("vllm.v1.core.sched.scheduler", "prefix_recycle", _p_prefix_recycle, required=True)
 
 
 # Prefill sharing for concurrent sessions (docker/patch/sched_prefill_cap.py): DSV41_SCHED_PREFILL_CAP=X
@@ -1577,7 +1634,10 @@ def _p_kv_prealloc():
     return kv_prealloc.install()
 
 
-_on_import("vllm.v1.worker.gpu_worker", "kv_prealloc", _p_kv_prealloc)
+_on_import("vllm.v1.worker.gpu_worker", "kv_prealloc", _p_kv_prealloc,
+           required=("KV_CACHE_MEMORY" in os.environ
+                     or os.environ.get("DSV41_KV_PREALLOC_BYTES", "0").strip() not in ("", "0")
+                     or os.environ.get("DSV41_KV_PACED_ZERO", "0").strip() == "1"))
 
 
 def _p_kv_budget():
@@ -1703,6 +1763,11 @@ def _p_apiserver_prewarm():
 
 
 _on_import("vllm.entrypoints.launchers.api_server.entry", "apiserver_prewarm", _p_apiserver_prewarm)
+
+# Only the API head has the launcher's read-only admission mount.
+if os.path.isfile("/run/dsv41-admission"):
+    _on_import("vllm.entrypoints.cli.serve", "launch_drain",
+               lambda: __import__("launch_drain").install_serve_guard(), required=True)
 
 
 # vLLM tool-parser correctness fixes (docker/patch/parser_toolcalls.py):
@@ -1910,7 +1975,7 @@ def _p_startup_kv_planner_fast():
 _on_import("vllm.v1.core.kv_cache_utils", "startup_kv_planner_fast", _p_startup_kv_planner_fast)
 
 
-# Perf7 Track A2: Commit boot self-test cache sentinel after capture_model succeeds.
+# Record compile completion. Components can have selected their stock path.
 def _p_startup_boot_cache_commit():
     import startup_boot_cache
 
@@ -1923,7 +1988,7 @@ def _p_startup_boot_cache_commit():
 _on_import("vllm.v1.worker.gpu_worker", "startup_boot_cache_commit", _p_startup_boot_cache_commit)
 
 
-# Perf7 Track A3(a): Direct in-process headless worker (kills spark2 1.12 GiB dead pid=1) + post-capture trim.
+# Perf7 Track A3(a): Direct in-process headless worker (kills worker 1.12 GiB dead pid=1) + post-capture trim.
 def _p_uma_headless_inproc():
     import uma_headless_exec
 
@@ -1947,7 +2012,7 @@ _on_import("vllm.v1.executor.multiproc_executor", "head_inproc", lambda: __impor
 _on_import("vllm.v1.worker.gpu_worker", "uma_post_capture_trim", _p_uma_post_capture_trim)
 
 
-# Perf7 Track B2a: Rank-0-only resident Vision + RoCE embedding broadcast (-925.55 MiB on spark2).
+# Perf7 Track B2a: Rank-0-only resident Vision + RoCE embedding broadcast (-925.55 MiB on worker).
 def _p_vision_rank0_only():
     import vision_rank0_only
 
@@ -1986,6 +2051,17 @@ _on_import("vllm.models.deepseek_v4.nvidia.flashmla", "prefill_mxfp8_cudnn_woa_r
 
 
 # Perf7 Prefill Track A2: DSpark SWA context-KV slicing + intermediate-chunk draft skip.
+def _p_prefix_edit_local_warmup():
+    import prefill_dspark_slice
+
+    return prefill_dspark_slice.install_edit_warmup()
+
+
+if _EDIT_REPLAY:
+    _on_import("vllm.v1.worker.gpu.warmup", "prefix_edit_local_warmup",
+               _p_prefix_edit_local_warmup, required=True)
+
+
 def _p_prefill_dspark_slice():
     import prefill_dspark_slice
 
@@ -1994,7 +2070,7 @@ def _p_prefill_dspark_slice():
     return prefill_dspark_slice.install()
 
 
-_on_import("vllm.v1.worker.gpu.spec_decode.dflash.speculator", "prefill_dspark_slice", _p_prefill_dspark_slice)
+_on_import("vllm.v1.worker.gpu.spec_decode.dflash.speculator", "prefill_dspark_slice", _p_prefill_dspark_slice, required=_EDIT_REPLAY)
 
 
 # Perf7 TTFT Track B2: Early Token-0 AsyncOutput flush ahead of DSpark propose + <block_size terminal skip.
@@ -2095,31 +2171,6 @@ _on_import("vllm.v1.engine.utils", "api_inproc", lambda: __import__("api_inproc"
 _on_import("vllm.v1.executor.multiproc_executor", "startup_zygote_multiproc", _p_startup_zygote_multiproc)
 
 
-# Perf7 Wave 2 Startup Track A2: Skip redundant boot GPU self-tests on verified cache hits.
-def _make_boot_cache_skip(target_mod: str):
-    def _body():
-        import startup_boot_cache
-
-        if not startup_boot_cache.is_cache_hit():
-            raise _PatchSkip("boot self-test cache miss or off")
-        mod = sys.modules.get(target_mod)
-        if mod is None:
-            raise _PatchSkip(f"{target_mod} not loaded")
-        return startup_boot_cache.apply_module_cache_hit(target_mod, mod)
-
-    return _body
-
-
-for _bc_mod in (
-    "dense_gemv",
-    "mhc_det",
-    "engram_wkv_tp",
-    "dspark_fast_draft",
-    "prefill_mxfp8_cudnn",
-):
-    _on_import(_bc_mod, f"startup_boot_cache_{_bc_mod}", _make_boot_cache_skip(_bc_mod))
-
-
 # Perf7 Wave 2 KV Track B3: Opt-in O_DIRECT NVMe KV slab connector (HMA multi-group, default off).
 def _p_nvme_kv_odirect_connector():
     import nvme_kv_odirect_connector
@@ -2212,6 +2263,8 @@ def _p_dspark_block2_worker():
 
 _on_import("vllm.v1.core.sched.scheduler", "dspark_block2_sched", _p_dspark_block2_sched)
 _on_import("vllm.v1.worker.gpu.model_runner", "dspark_block2_worker", _p_dspark_block2_worker)
+_on_import("vllm.v1.worker.gpu.model_runner", "dspark_aux_only",
+           lambda: __import__("dspark_aux_only").install(), required=True)
 
 
 def _p_priority_graphs():

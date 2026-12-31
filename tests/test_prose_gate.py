@@ -67,13 +67,46 @@ class PairedGate(unittest.TestCase):
         engine = SimpleNamespace(Row=SimpleNamespace, Head=lambda: SimpleNamespace(per_tok={}))
         self.ref = {"rev": q.SOURCE_REVISION, "mode": q.MODE, "start": q.START, "corpus": q.CORPUS_SHA,
                     "image": "sha256:" + "a" * 64, "torch": "fake", "harness": q.harness_hashes(),
+                    "pswpout_delta": 0,
                     "per_passage": q.reference_rows(FakeHarness(), engine, Tensor)}
         self.sha = "b" * 64
+        self.pins = {"pack_revision": "c" * 40, "image_id": "sha256:" + "d" * 64, "clock_lock_mhz": 2200}
         with contextlib.redirect_stderr(io.StringIO()):
-            self.data = q.serve(self.ref, self.sha, "unused", 2)
+            self.data = q.serve(self.ref, self.sha, "unused", 2, **self.pins)
+            self.control = q.serve(self.ref, self.sha, "unused", 2, **self.pins)
 
     def result(self):
         return q.compare(self.ref, self.sha, self.data)
+
+    def set_nll(self, repeat, rid, value):
+        row = self.data["runs"][repeat][rid]
+        row["logprobs"] = [-value] * row["n"]
+        row["mean_nll"] = -math.fsum(row["logprobs"]) / row["n"]
+
+    def paired(self):
+        return q.compare_control(self.ref, self.sha, self.control, self.data)
+
+    def test_repeatability_detects_changes_that_cancel_in_mean(self):
+        for i in range(2):
+            self.set_nll(i, "a", 0.25)
+            self.set_nll(i, "b", 0.25)
+        self.assertEqual(self.result()["versus_first_repeat"][0]["changed"], 0)
+        self.data["runs"][1]["a"]["logprobs"] = [-0.125, -0.375]
+        result = self.result()
+        self.assertEqual(result["repeats"][0]["nll"], result["repeats"][1]["nll"])
+        self.assertEqual(result["versus_first_repeat"], [
+            {"repeat": 2, "positions": 8, "changed": 2,
+             "mean_abs_dlogprob": 0.03125, "max_abs_dlogprob": 0.125}])
+
+    def test_control_compares_matching_passes_even_when_the_means_agree(self):
+        for data in (self.data, self.control):
+            data["runs"][1]["a"].update(logprobs=[-0.125, -0.375], mean_nll=0.25)
+        self.assertEqual(self.paired()["repeats"][1]["token_drift"]["changed"], 0)
+        self.data["runs"][1]["a"]["logprobs"].reverse()
+        repeat = self.paired()["repeats"][1]
+        self.assertEqual(repeat["delta_nll"], 0)
+        self.assertEqual(repeat["token_drift"], {
+            "positions": 8, "changed": 2, "mean_abs_dlogprob": 0.0625, "max_abs_dlogprob": 0.25})
 
     def test_complete_pair_and_weighted_nll(self):
         result = self.result()
@@ -81,43 +114,102 @@ class PairedGate(unittest.TestCase):
         self.assertEqual(result["n"], 8)
         self.assertEqual(len(result["repeats"]), 2)
         self.assertAlmostEqual(result["repeats"][0]["delta_nll"], 0.001)
-        self.data["runs"][0]["a"]["mean_nll"] = 0.21
-        self.data["runs"][0]["b"]["mean_nll"] = 0.20
+        self.set_nll(0, "a", 0.21)
+        self.set_nll(0, "b", 0.20)
         row = self.result()["repeats"][0]
         self.assertAlmostEqual(row["delta_nll"], 0.0025)
         self.assertFalse(self.result()["all_prose_delta_nll_le_0_002"])
-        self.assertTrue(self.result()["pass"])  # every absolute passage PPL delta is small
+        self.assertTrue(self.result()["all_max_abs_delta_ppl_lt_0_05"])
+        self.assertFalse(self.result()["pass"])  # PPL cannot excuse an NLL regression.
 
     def test_worst_passage_can_break_both_gates_despite_small_pooled_ppl(self):
-        self.data["runs"][1]["a"]["mean_nll"] = math.log(math.exp(0.2) + 0.05001)
+        self.set_nll(1, "a", math.log(math.exp(0.2) + 0.05001))
         result = self.result()
         self.assertFalse(result["pass"])
         self.assertEqual(result["repeats"][1]["worst_abs_id"], "a")
         self.assertLess(result["repeats"][1]["pooled_delta_ppl"], 0.05)
 
     def test_ppl_is_absolute_and_nll_can_pass_independently(self):
-        self.data["runs"][1]["a"]["mean_nll"] = 0.1
+        self.set_nll(1, "a", 0.1)
         result = self.result()
         self.assertFalse(result["all_max_abs_delta_ppl_lt_0_05"])
         self.assertTrue(result["all_prose_delta_nll_le_0_002"])
         self.assertTrue(result["pass"])
 
     def test_same_gate_must_pass_every_repeat(self):
-        for row in self.data["runs"][0].values():
-            row["mean_nll"] = 0.203  # PPL only
-        self.data["runs"][1]["a"]["mean_nll"] = 0.1  # NLL only
+        for rid in self.data["runs"][0]:
+            self.set_nll(0, rid, 0.203)  # PPL only
+        self.set_nll(1, "a", 0.1)  # NLL only
         self.assertFalse(self.result()["pass"])
 
     def test_threshold_directions(self):
-        for row in self.data["runs"][0].values():
-            row["mean_nll"] = 0.202
+        for rid in self.data["runs"][0]:
+            self.set_nll(0, rid, 0.202)
         self.assertTrue(self.result()["all_prose_delta_nll_le_0_002"])
-        self.data["runs"][0]["a"]["mean_nll"] = math.log(math.exp(0.2) + 0.05)
+        self.set_nll(0, "a", math.log(math.exp(0.2) + 0.05))
         self.assertFalse(self.result()["all_max_abs_delta_ppl_lt_0_05"])
+
+    def test_paired_control_checks_the_worst_repeat_without_rounding(self):
+        self.assertTrue(self.paired()["pass"])
+        for rid in self.data["runs"][1]:
+            self.set_nll(1, rid, 0.203)
+        result = self.paired()
+        self.assertTrue(result["pass"])
+        self.assertFalse(result["candidate_vs_source_pass"])
+        for rid in self.data["runs"][1]:
+            self.set_nll(1, rid, 0.20300001)
+        result = self.paired()
+        self.assertFalse(result["pass"])
+        self.assertTrue(result["repeats"][0]["pass"])
+        self.assertFalse(result["repeats"][1]["pass"])
+
+    def test_paired_control_requires_independent_captures_and_matching_provenance(self):
+        with self.assertRaises(ValueError):
+            q.compare_control(self.ref, self.sha, self.data, self.data)
+        for key, val in (("revision", "a" * 40), ("image", "sha256:" + "e" * 64),
+                         ("clock_lock_mhz", 2210), ("endpoint_sha256", "f" * 64),
+                         ("protocol", "unverified"), ("pack", "other")):
+            pins = self.data["provenance"]
+            with self.subTest(key=key), patch.dict(pins, {key: val}), self.assertRaises(ValueError):
+                self.paired()
+        self.data["requested_repeats"] = 1
+        self.data["runs"].pop()
+        with self.assertRaises(ValueError):
+            self.paired()
+
+    def test_cannot_use_legacy_source_receipts_as_matched_serving_controls(self):
+        legacy = copy.deepcopy(self.control)
+        for key in ("capture_id", "provenance", "requested_repeats"):
+            del legacy[key]
+        for run in legacy["runs"]:
+            for row in run.values():
+                del row["logprobs"]
+        legacy["comparison"] = {"repeats": [{}, {}], "pass": False}
+        self.assertTrue(q.compare(self.ref, self.sha, legacy)["pass"])
+        with self.assertRaises((ValueError, KeyError)):
+            q.compare_control(self.ref, self.sha, legacy, self.data)
+
+    def test_rejects_missing_or_inconsistent_raw_token_evidence(self):
+        row = self.control["runs"][1]["a"]
+        for value in ([], [-0.201], [-0.201, True], [float("nan"), -0.201],
+                      [0.001, -0.403], [-0.21, -0.201]):
+            with self.subTest(value=value), patch.dict(row, {"logprobs": value}), self.assertRaises(ValueError):
+                self.paired()
+        del row["logprobs"]
+        with self.assertRaises((ValueError, KeyError)):
+            self.paired()
+
+    def test_rejects_missing_or_mutable_pins_before_contacting_server(self):
+        with patch.object(q.quality_eval, "Client") as client:
+            for key, value in (("pack_revision", "main"), ("image_id", "latest"), ("clock_lock_mhz", 0)):
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    q.serve(self.ref, self.sha, "unused", 2, **{**self.pins, key: value})
+            client.assert_not_called()
 
     def test_reference_rejects_wrong_source_mode_ids_or_arithmetic(self):
         for key, value in (("mode", "native"), ("rev", "other"), ("start", 16), ("harness", {}),
-                           ("image", "latest"), ("corpus", "other")):
+                           ("image", "latest"), ("corpus", "other"), ("pswpout_delta", 1),
+                           ("pswpout_delta", False), ("pswpout_delta", None)):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 q.compare({**self.ref, key: value}, self.sha, self.data)
         self.ref["per_passage"]["a"]["ids"][1] = 99
@@ -150,9 +242,10 @@ class PairedGate(unittest.TestCase):
             q.compare(self.ref, self.sha, data)
         del data["requested_repeats"]
         data["comparison"] = {"repeats": [{}, {}], "pass": True}
-        with self.assertRaises(ValueError):
+        with self.assertRaises((KeyError, ValueError)):
             q.compare(self.ref, self.sha, data)
         data["runs"] = self.data["runs"]
+        data["requested_repeats"] = 2
         data["comparison"]["pass"] = False
         self.assertTrue(q.compare(self.ref, self.sha, data)["pass"])
 
@@ -182,16 +275,24 @@ class PairedGate(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()):
             ref, output = Path(tmp) / "ref.json", Path(tmp) / "serve.json"
             q.save(ref, self.ref)
-            run = ["serve", "--reference", str(ref), "--out", str(output)]
+            run = ["serve", "--reference", str(ref), "--out", str(output), "--url", "unused",
+                   "--pack-revision", self.pins["pack_revision"], "--image-id", self.pins["image_id"],
+                   "--clock-lock-mhz", "2200"]
             check = ["compare", "--reference", str(ref), "--served", str(output)]
             self.assertEqual(q.main(run), 0)
             with self.assertRaises(ValueError):
                 q.main(run)
             data = json.loads(output.read_bytes())
             self.assertTrue(data["comparison"]["pass"])
+            control = Path(tmp) / "control.json"
+            q.save(control, {**self.control, "ref_sha256": q.digest(ref)})
+            pair = ["compare-control", *check[1:], "--control", str(control)]
+            self.assertEqual(q.main(pair), 0)
             data["runs"][1]["a"]["mean_nll"] = 2
+            data["runs"][1]["a"]["logprobs"] = [-2.0, -2.0]
             output.write_text(json.dumps(data))
             self.assertEqual(q.main(check), 1)
+            self.assertEqual(q.main(pair), 1)
             ref.write_text(json.dumps(self.ref))
             with self.assertRaises(ValueError):
                 q.main(check)

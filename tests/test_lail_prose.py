@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
+"""Offline checks for the sampled essay entrypoint and its visible-answer guard."""
 from __future__ import annotations
 
 import contextlib
 import importlib.util
 import io
 import json
-import re
 import sys
-import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -17,148 +16,136 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load():
-    path = ROOT / "tools/measure_lail_prose.py"
-    spec = importlib.util.spec_from_file_location("measure_lail_prose", path)
+    path = ROOT / "tools/measure_sampled_prose.py"
+    spec = importlib.util.spec_from_file_location("measure_sampled_prose", path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
 
 
-class LailProseHarnessTests(unittest.TestCase):
+def reply(answer="An essay.", thought="hidden thought", finish="stop"):
+    events = [
+        {"choices": [{"delta": {"reasoning_content": thought}}]},
+        {"choices": [{"delta": {"content": answer}, "finish_reason": finish}]},
+        {"usage": {"prompt_tokens": 64, "completion_tokens": 21,
+                   "completion_tokens_details": {"reasoning_tokens": 5}}},
+    ]
+    return io.BytesIO(("".join(f"data: {json.dumps(x)}\n\n" for x in events) + "data: [DONE]\n\n").encode())
+
+
+def direct():
+    return urllib.error.HTTPError("http://example.invalid/dsv41/render/chat", 404, "", {}, None)
+
+
+class SampledProseHarnessTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.mod = _load()
 
-    def test_frozen_protocol_is_512_tokens_temperature_0_2(self) -> None:
-        self.assertEqual(self.mod.MAX_TOKENS, 512)
-        self.assertEqual(self.mod.TEMPERATURE, 0.2)
-        body = self.mod.completion_body("deepseek-ai/DeepSeek-V4.1-Flash-1214")
-        self.assertEqual(body["max_tokens"], 512)
-        self.assertEqual(body["min_tokens"], 512)
-        self.assertTrue(body["ignore_eos"])
-        self.assertEqual(body["temperature"], 0.2)
-        self.assertTrue(body["stream"])
-        kwargs = body["chat_template_kwargs"]
-        self.assertFalse(kwargs["thinking"])
-        self.assertEqual(kwargs["reasoning_effort"], "low")
+    def test_request_preserves_essay_prompt_with_verified_sampling(self) -> None:
+        s = self.mod
+        self.assertEqual(s.MAX_TOKENS, 512)
+        self.assertEqual(s.TEMPERATURE, 1.0)
+        for temp in (0.7, 0.8, 1.0):
+            body = s.completion_body("m", temperature=temp)
+            self.assertEqual(body["max_tokens"], 512)
+            self.assertNotIn("min_tokens", body)
+            self.assertIs(body["ignore_eos"], False)
+            self.assertEqual(body["temperature"], temp)
+            self.assertTrue(body["stream"])
+            self.assertEqual(body["messages"], [{"role": "user", "content": s.SAMPLED_PROSE}])
+            self.assertTrue(s.SAMPLED_PROSE.startswith("Continue this essay in the same voice."))
+            self.assertIs(body["chat_template_kwargs"]["thinking"], True)
+            self.assertIs(body["chat_template_kwargs"]["enable_thinking"], True)
+        with self.assertRaises(ValueError):
+            s.completion_body("m", ignore_eos=True)
+        with self.assertRaises(ValueError):
+            s.completion_body("m", temperature=0.2)
 
-    def test_lail_tok_s_is_completion_tokens_over_post_ttft_wall(self) -> None:
-        # 512 completion tokens over 16 s of post-TTFT wall → 32 tok/s.
-        self.assertAlmostEqual(self.mod.lail_decode_tok_s(512, 16.0), 32.0)
-        self.assertEqual(self.mod.lail_decode_tok_s(512, 0.0), 0.0)
-        self.assertEqual(self.mod.lail_decode_tok_s(0, 16.0), 0.0)
+    def test_stream_counts_after_ttft_and_checks_only_visible_answer(self) -> None:
+        s = self.mod
+        with mock.patch.object(s.bench.urllib.request, "urlopen", side_effect=[direct(), reply()]) as send, \
+                mock.patch.object(s.bench.time, "perf_counter", side_effect=[10, 11, 12, 15]), \
+                mock.patch.object(s, "prose_collapsed", return_value=False) as check:
+            row = s.stream_one("http://example.invalid", "m")
+        self.assertEqual(json.loads(send.call_args.args[0].data), s.completion_body("m"))
+        check.assert_called_once_with("An essay.")
+        self.assertEqual(row["ttft_s"], 1)
+        self.assertEqual(row["decode_s"], 4)
+        self.assertEqual(row["sampled_prose_tok_s"], (21 - 1) / 4)
+        self.assertEqual(row["recipe_tok_s"], row["sampled_prose_tok_s"])
+        self.assertEqual(row["reasoning_tokens"], 5)
+        self.assertEqual(row["temperature_source"], "direct_request")
+        self.assertIsNone(row["effective_temperature"])
+        self.assertNotIn("hidden thought", json.dumps(row))
+        self.assertNotIn("An essay.", json.dumps(row))
 
-    def test_stream_one_fixture_matches_lail_arithmetic(self) -> None:
-        decode_s = 0.2
-        first_delay = 0.05
-        payload = {
-            "max_tokens": self.mod.MAX_TOKENS,
-            "min_tokens": self.mod.MAX_TOKENS,
-            "temperature": self.mod.TEMPERATURE,
-            "ignore_eos": True,
-        }
+    def test_missing_thinking_or_no_visible_essay_fails_closed(self) -> None:
+        for response in (reply(thought=""), reply(answer="", finish="length")):
+            with mock.patch.object(self.mod.bench.urllib.request, "urlopen", side_effect=[direct(), response]), \
+                    self.assertRaises(RuntimeError):
+                self.mod.stream_one("http://example.invalid", "m")
 
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, format, *args):  # noqa: A003
-                return
-
-            def do_POST(self):
-                n = int(self.headers.get("Content-Length", "0"))
-                req = json.loads(self.rfile.read(n).decode())
-                for key, value in payload.items():
-                    if req.get(key) != value:
-                        self.send_error(400, f"bad {key}")
-                        return
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                self.wfile.write(b'data: {"choices":[{"delta":{"content":"A"}}]}\n\n')
-                self.wfile.flush()
-                threading.Event().wait(decode_s)
-                usage = {
-                    "choices": [{"delta": {}}],
-                    "usage": {
-                        "prompt_tokens": 40,
-                        "completion_tokens": 512,
-                    },
-                }
-                self.wfile.write(f"data: {json.dumps(usage)}\n\n".encode())
-                self.wfile.write(b"data: [DONE]\n\n")
-
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            url = f"http://127.0.0.1:{server.server_address[1]}/v1/chat/completions"
-            row = self.mod.stream_one(url, "deepseek-ai/DeepSeek-V4.1-Flash-1214")
-        finally:
-            server.shutdown()
-            server.server_close()
-        self.assertEqual(row["completion_tokens"], 512)
-        self.assertAlmostEqual(row["lail_tok_s"], 512 / row["decode_s"], places=6)
-        self.assertGreater(row["decode_s"], decode_s - 1.0)
-        self.assertLess(row["ttft_s"], first_delay + 1.0)
-        self.assertEqual(
-            row["lail_tok_s"],
-            self.mod.lail_decode_tok_s(row["completion_tokens"], row["decode_s"]),
-        )
-        self.assertFalse(row["collapsed"])
-        self.assertEqual(row["preview"], "A")
-
-    def test_natural_probe_body_drops_ignore_eos_and_min_tokens(self) -> None:
-        body = self.mod.completion_body("m", ignore_eos=False)
-        self.assertNotIn("ignore_eos", body)
-        self.assertNotIn("min_tokens", body)
-        self.assertEqual(body["max_tokens"], 512)
-        self.assertEqual(body["temperature"], 0.2)
-
-    def test_main_probe_reports_post_eos_fraction(self) -> None:
-        """Measured runs force 512 tokens; the probe stops at 128 -> 0.75 post-EOS."""
-        seen: list[bool] = []
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, format, *args):  # noqa: A003
-                return
-
-            def do_GET(self):  # /metrics absent -> no acceptance fields
-                self.send_error(404)
-
-            def do_POST(self):
-                n = int(self.headers.get("Content-Length", "0"))
-                req = json.loads(self.rfile.read(n).decode())
-                forced = bool(req.get("ignore_eos"))
-                seen.append(forced)
-                toks, reason = (512, "length") if forced else (128, "stop")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                chunk = {"choices": [{"delta": {"content": "word " * 8}}]}
-                done = {"choices": [{"delta": {}, "finish_reason": reason}],
-                        "usage": {"prompt_tokens": 40, "completion_tokens": toks}}
-                for ev in (chunk, done):
-                    self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode())
-                self.wfile.write(b"data: [DONE]\n\n")
-
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+    def _run(self, answer, runs=2):
         out = io.StringIO()
-        url = f"http://127.0.0.1:{server.server_address[1]}/v1/chat/completions"
-        try:
-            with mock.patch.object(sys, "argv", ["x", "--url", url, "--runs", "2"]), \
-                    contextlib.redirect_stdout(out):
-                self.assertEqual(self.mod.main(), 0)
-        finally:
-            server.shutdown()
-            server.server_close()
-        self.assertEqual(seen, [True, True, False])  # probe runs after the measured runs
-        text = out.getvalue()
-        self.assertEqual(len(re.findall(r"run=\d+ \{", text)), 2)
-        summary = json.loads(text[text.rindex("SUMMARY ") + 8:])
-        self.assertEqual(summary["median_completion_tokens"], 512)
-        self.assertEqual(summary["natural_completion_tokens"], 128)
-        self.assertEqual(summary["natural_finish_reason"], "stop")
-        self.assertAlmostEqual(summary["post_eos_fraction"], 0.75)
+        err = io.StringIO()
+        argv = ["measure_sampled_prose.py", "--runs", str(runs), "--temperature", "0.7"]
+
+        def gateway(req, timeout):
+            if req.full_url.endswith("/dsv41/render/chat"):
+                return io.BytesIO(json.dumps({
+                    "thinking": True, "fallback_reason": None, "image_count": 0, "max_tokens": 512,
+                    "prompt_token_ids": list(range(64)),
+                    "sampling": {"temperature": 1.0, "max_tokens": 512, "ignore_eos": False},
+                }).encode())
+            response = reply(answer)
+            response.headers = {"x-dsv41-gateway": "api"}
+            return response
+
+        with mock.patch.object(self.mod.bench, "spec_counters", return_value=None), \
+                mock.patch.object(self.mod.bench.urllib.request, "urlopen", side_effect=gateway) as send, \
+                mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            rc = self.mod.main()
+        return rc, send, out.getvalue(), err.getvalue()
+
+    def test_all_rows_and_summary_include_protocol_without_post_eos_probe(self) -> None:
+        rc, send, text, _ = self._run("An essay.")
+        self.assertEqual(rc, 0)
+        self.assertEqual(send.call_count, 4)
+        self.assertNotIn("hidden thought", text)
+        self.assertNotIn("An essay.", text)
+        for call in send.call_args_list:
+            self.assertEqual(json.loads(call.args[0].data)["temperature"], 0.7)
+        rows = [json.loads(line.split(" ", 1)[1]) for line in text.splitlines() if line.startswith("run=")]
+        self.assertEqual(len(rows), 2)
+        summary = json.loads(text.split("SUMMARY ")[-1])
+        for item in [summary, *rows]:
+            self.assertEqual(item["domain"], "prose")
+            self.assertEqual(item["requested_temperature"], 0.7)
+            self.assertEqual(item["effective_temperature"], 1.0)
+            self.assertEqual(item["temperature"], 1.0)
+            self.assertEqual(item["temperature_source"], "gateway_render")
+            self.assertIs(item["thinking"], True)
+            self.assertIs(item["ignore_eos"], False)
+            self.assertGreater(item["reasoning_chunks"], 0)
+        self.assertEqual(summary["post_eos_fraction"], 0.0)
+        self.assertEqual(summary["finish_reasons"], {"stop": 2})
+
+    def test_failed_essay_has_no_reported_speed_or_preview(self) -> None:
+        rc, _, out, err = self._run("collapsed phrase " * 56)
+        self.assertEqual(rc, 2)
+        self.assertNotIn("tok_s", out)
+        self.assertNotIn("collapsed phrase", out + err)
+
+    def test_no_network_for_disallowed_cli(self) -> None:
+        for flag, value in (("--runs", "0"), ("--temperature", "model"), ("--temperature", "0.2")):
+            with mock.patch.object(sys, "argv", ["x", flag, value]), \
+                    mock.patch.object(self.mod.bench.urllib.request, "urlopen") as send, \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.mod.main()
+            send.assert_not_called()
 
     def test_collapse_sample_is_detected(self) -> None:
         sample = (ROOT / "tests/fixtures/prose-collapse.txt").read_text()

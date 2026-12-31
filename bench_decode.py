@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Streamed decode bench against a live OpenAI-compatible /v1/chat/completions.
+"""Sampled prose decode with thinking on at /v1/chat/completions.
 
 Decode tok/s drops the first completion token (TTFT) and divides remaining
 tokens by wall after first token. median_agg_tok_s preserves the historical
@@ -13,23 +13,23 @@ panel below, launch the server with MAX_NUM_SEQS=16 or more first.
 
 The distinct panel is fixed across runs, with one discarded warmup per cell.
 This is a warm decode test. Cached prompt counts, when reported by the server,
-are recorded in the per-wave JSONL. Use --temperature model for model defaults.
+are recorded in the per-wave JSONL. Temperature defaults to 1.0.
+The gateway can override the requested temperature when thinking is on.
+The benchmark checks the native render before timing each distinct body.
+On direct vLLM, temperature is the request value and effective_temperature
+is null. The temperature_source field distinguishes these cases.
 Check run_max_running for evidence of overlapping requests. A missing or low
 gauge leaves concurrency unverified. Host busy cores include the server.
 
-Honesty fields (the frozen cells keep ignore_eos for continuity):
-- After a phase's measured runs, one probe WITHOUT ignore_eos records
-  natural_completion_tokens + natural_finish_reason; post_eos_fraction is the
-  share of the median measured completion generated after the natural stop
-  (on the 1017 pack the frozen prose cell stops at 83 of 200 tokens).
+All requests use natural EOS. Every stream must contain actual reasoning.
+TTFT ends at the first reasoning or answer delta. A length-limited stream
+can finish during reasoning. Receipts flag these streams without storing text.
+
+Additional measurements include
 - Spec acceptance per run from /metrics vllm:spec_decode_* deltas, and
   ms/step = decode_s / (decode_tokens / acceptance_len), a client-side estimate.
   Acceptance is pooled over each wave, so this is approximate at concurrency.
 - TTFT and inter-chunk gap p50/p90/p99.
-- prose_long: a prompt whose natural length is >= max_tokens, so every
-  measured token is real prose (natural_finish_reason should be "length").
-- code: the TensorFold C5 draft-policy sweep's code prompt, verbatim, so draft
-  depth ratios compare with its evidence (s5-final/c5-draft-policy).
 """
 
 from __future__ import annotations
@@ -43,20 +43,20 @@ import re
 import statistics
 import sys
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from collections import Counter
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 
+DEFAULT_TEMPERATURE = 1.0
 PHASES = {
     "prose": (
         "Write a short paragraph about why sparse attention helps long-context "
         "language models. Keep it around eighty words. No bullet points."
-    ),
-    "structured": (
-        "Count from 1 to 200. Output only the numbers, separated by commas, "
-        "with no other text."
     ),
     "prose_long": (
         "Write a detailed essay of about six hundred words on why sparse "
@@ -64,14 +64,13 @@ PHASES = {
         "and retrieval quality in separate paragraphs. No bullet points, no "
         "headings."
     ),
-    "code": (
-        "Write a Python module that implements an LRU cache with a fixed capacity, using a "
-        "dictionary and a doubly linked list. Include type hints, docstrings and a short usage "
-        "example at the end."
+    "sampled_prose": (
+        "Continue this essay in the same voice. Do not stop.\n\n"
+        "Decode throughput and time-to-first-token feel different when a coding "
+        "agent shares a long system prompt across tabs on a DGX Spark with unified "
+        "memory. The KV cache is the product, not a leftover after util. "
     ),
 }
-# --phase both keeps its historical meaning (the two frozen cells).
-PHASE_GROUPS = {"both": ["prose", "structured"], "all": list(PHASES)}
 
 # Slot zero preserves the original C1 question. Higher concurrency adds new
 # tasks to the same panel rather than relabelling copies of one request.
@@ -94,36 +93,36 @@ TOPICS = (
 )
 
 
+def prose_prompt(phase: str, slot: int) -> str:
+    if phase not in PHASES or type(slot) is not int or slot < 0:
+        raise ValueError("expected a prose phase and a nonnegative panel index")
+    if not slot:
+        return PHASES[phase]
+    edition, index = divmod(slot - 1, len(TOPICS))
+    topic = TOPICS[index]
+    if phase == "sampled_prose":
+        prompt = (
+            "Continue this essay in the same voice. Do not stop.\n\n"
+            f"To understand {topic}, start with a familiar example. "
+        )
+    elif phase == "prose_long":
+        prompt = (
+            f"Write a detailed essay of about six hundred words on {topic}. "
+            "Explain the main ideas in separate paragraphs with concrete examples. "
+            "No bullet points, no headings."
+        )
+    else:
+        prompt = (
+            f"Write a short paragraph about {topic}. "
+            "Keep it around eighty words. No bullet points."
+        )
+    if edition:
+        prompt = f"For a class of {edition + 10} students, " + prompt[0].lower() + prompt[1:]
+    return prompt
+
+
 def panel(phase: str, concurrency: int) -> list[str]:
-    prompts = [PHASES[phase]]
-    for i in range(1, concurrency):
-        if phase == "structured":
-            start = 200 * i + 1
-            prompt = PHASES[phase].replace("1 to 200", f"{start} to {start + 199}")
-        elif phase == "code":
-            prompt = (
-                f"Implement a Python class Cache{i} for an LRU cache of {i * 64} entries. "
-                "Use a dictionary and a doubly linked list. Include type hints, "
-                f"docstrings and a usage example with string keys and {i + 1}-tuples as values."
-            )
-        else:
-            edition, index = divmod(i - 1, len(TOPICS))
-            topic = TOPICS[index]
-            if phase == "prose_long":
-                prompt = (
-                    f"Write a detailed essay of about six hundred words on {topic}. "
-                    "Explain the main ideas in separate paragraphs with concrete examples. "
-                    "No bullet points, no headings."
-                )
-            else:
-                prompt = (
-                    f"Write a short paragraph about {topic}. "
-                    "Keep it around eighty words. No bullet points."
-                )
-            if edition:
-                prompt = f"For a class of {edition + 10} students, " + prompt[0].lower() + prompt[1:]
-        prompts.append(prompt)
-    return prompts
+    return [prose_prompt(phase, i) for i in range(concurrency)]
 
 
 def output_flags(content: str) -> list[str]:
@@ -216,37 +215,135 @@ def ms_per_step(
     return 1000.0 * decode_s / (n / acceptance_len)
 
 
-def stream_one(
-    url: str, model: str, prompt: str, max_tokens: int, ignore_eos: bool = True,
-    temperature: float | None = 0,
+def checked_temperature(value: float) -> float:
+    if type(value) not in (int, float) or not 0.7 <= value <= 1.0:
+        raise ValueError("decode requires a temperature from 0.7 to 1.0")
+    return float(value)
+
+
+def temperature_fields(requested: float, effective: float | None) -> dict:
+    requested = checked_temperature(requested)
+    if effective is not None:
+        effective = checked_temperature(effective)
+    return {
+        "requested_temperature": requested,
+        "effective_temperature": effective,
+        "temperature": requested if effective is None else effective,
+        "temperature_source": "direct_request" if effective is None else "gateway_render",
+    }
+
+
+def verified_protocol(phase: str, rows: list[dict], temperature: float) -> dict:
+    """Require the same requested and observed sampling across all scored streams."""
+    temperature = checked_temperature(temperature)
+    if phase not in PHASES or not rows:
+        raise ValueError("expected measured prose streams")
+    sampling = temperature_fields(temperature, rows[0].get("effective_temperature"))
+    for r in rows:
+        if (
+            r.get("phase") != phase or r.get("domain") != "prose"
+            or r.get("thinking") is not True or r.get("ignore_eos") is not False
+            or checked_temperature(r.get("requested_temperature")) != temperature
+            or checked_temperature(r.get("temperature")) != sampling["temperature"]
+            or "effective_temperature" not in r
+            or temperature_fields(temperature, r["effective_temperature"]) != sampling
+            or r.get("temperature_source") != sampling["temperature_source"]
+            or type(r.get("reasoning_chunks")) is not int or r["reasoning_chunks"] <= 0
+        ):
+            raise ValueError("missing reasoning evidence or mixed decode protocols")
+    return {
+        "phase": phase, "domain": "prose", **sampling,
+        "thinking": True, "ignore_eos": False,
+    }
+
+
+def completion_body(
+    model: str, prompt: str, max_tokens: int, ignore_eos: bool = False,
+    temperature: float = DEFAULT_TEMPERATURE, *, phase: str = "prose", slot: int = 0,
 ) -> dict:
-    body = json.dumps(
-        {
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": max_tokens,
-            **({"temperature": temperature} if temperature is not None else {}),
-            "stream": True,
-            "stream_options": {"include_usage": True},
-            "ignore_eos": ignore_eos,
-            "chat_template_kwargs": {"thinking": False, "reasoning_effort": "low"},
-        }
-    ).encode()
+    if ignore_eos is not False or prompt != prose_prompt(phase, slot):
+        raise ValueError("expected a fixed prose prompt with natural EOS")
+    return {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "temperature": checked_temperature(temperature),
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "ignore_eos": ignore_eos,
+        "chat_template_kwargs": {"thinking": True, "enable_thinking": True},
+    }
+
+
+def prepare_request(url: str, request: dict) -> tuple[bytes, dict, int | None]:
+    """Render the same bytes sent for inference. Keep only sampling and the token count."""
+    payload = json.dumps(request, allow_nan=False).encode()
+    endpoint = urllib.parse.urlsplit(url)
+    prefix = endpoint.path.rpartition("/v1/")[0]
+    render_url = endpoint._replace(path=prefix + "/dsv41/render/chat", query="", fragment="").geturl()
+    probe = urllib.request.Request(render_url, data=payload, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(probe, timeout=30) as resp:
+            rendered = json.load(resp)
+    except urllib.error.HTTPError as exc:
+        with exc:
+            if exc.code == 404:
+                # A direct listener has no renderer. Require a headerless stream below.
+                return payload, temperature_fields(request["temperature"], None), None
+            raise RuntimeError(f"chat render returned HTTP {exc.code}") from None
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"chat render failed ({type(exc).__name__})") from None
+    if not isinstance(rendered, dict):
+        raise RuntimeError("invalid chat render")
+    sampling = rendered.get("sampling")
+    ids = rendered.get("prompt_token_ids")
+    if (
+        rendered.get("fallback_reason", True) is not None or rendered.get("thinking") is not True
+        or rendered.get("image_count") != 0 or rendered.get("max_tokens") != request["max_tokens"]
+        or not isinstance(sampling, dict) or sampling.get("max_tokens") != request["max_tokens"]
+        or sampling.get("ignore_eos") is not False
+        or not isinstance(ids, list) or not ids or any(type(i) is not int or i < 0 for i in ids)
+    ):
+        raise RuntimeError("unverified gateway render or changed decode settings")
+    try:
+        effective = checked_temperature(sampling.get("temperature"))
+    except ValueError:
+        raise RuntimeError("missing or invalid gateway temperature") from None
+    return payload, temperature_fields(request["temperature"], effective), len(ids)
+
+
+def stream_one(
+    url: str, model: str, prompt: str, max_tokens: int, ignore_eos: bool = False,
+    temperature: float = DEFAULT_TEMPERATURE, *, phase: str = "prose", slot: int = 0,
+    on_answer: Callable[[str], None] | None = None,
+) -> dict:
+    request = completion_body(model, prompt, max_tokens, ignore_eos, temperature, phase=phase, slot=slot)
+    return _stream_prepared(url, prompt, max_tokens, phase, prepare_request(url, request), on_answer)
+
+
+def _stream_prepared(
+    url: str, prompt: str, max_tokens: int, phase: str, prepared: tuple[bytes, dict, int | None],
+    on_answer: Callable[[str], None] | None = None,
+) -> dict:
+    payload, sampling, rendered_tokens = prepared
     req = urllib.request.Request(
         url,
-        data=body,
+        data=payload,
         headers={"Content-Type": "application/json"},
         method="POST",
     )
     t0 = time.perf_counter()
     first = None
-    chunks = 0
+    reasoning_chunks = 0
     chunk_times: list[float] = []
     finish_reason = None
     usage = {}
     parts = []
     done = False
     with urllib.request.urlopen(req, timeout=600) as resp:
+        gateway = getattr(resp, "headers", {}).get("x-dsv41-gateway")
+        if gateway != ("api" if rendered_tokens is not None else None):
+            raise RuntimeError("unexpected gateway route")
         for raw in resp:
             line = raw.decode("utf-8", "replace").strip()
             if not line.startswith("data:"):
@@ -256,41 +353,75 @@ def stream_one(
                 done = True
                 break
             ev = json.loads(payload)
-            if ev.get("error"):
+            if "error" in ev:
                 raise RuntimeError("server returned a streaming error")
             if ev.get("usage"):
                 usage = ev["usage"]
             choices = ev.get("choices") or []
             if not choices:
                 continue
-            finish_reason = choices[0].get("finish_reason") or finish_reason
-            delta = (choices[0].get("delta") or {}).get("content") or ""
-            if delta and first is None:
-                first = time.perf_counter()
-            if delta:
-                chunks += 1
-                chunk_times.append(time.perf_counter())
-                parts.append(delta)
+            if len(choices) != 1 or choices[0].get("index", 0) != 0:
+                raise RuntimeError("expected a single stream choice")
+            choice = choices[0]
+            finish_reason = choice.get("finish_reason") or finish_reason
+            delta = choice.get("delta") or {}
+            # The DeepSeek gateway emits reasoning_content. Direct vLLM also
+            # supports reasoning. Neither field is persisted in the receipt.
+            content = delta.get("content")
+            thoughts = (delta.get("reasoning_content"), delta.get("reasoning"))
+            if any(v is not None and not isinstance(v, str) for v in (content, *thoughts)):
+                raise RuntimeError("invalid streamed text")
+            if content or any(thoughts):
+                now = time.perf_counter()
+                if first is None:
+                    first = now
+                chunk_times.append(now)
+                if any(v and v.strip() for v in thoughts):
+                    reasoning_chunks += 1
+                if content:
+                    parts.append(content)
     t1 = time.perf_counter()
-    if first is None:
-        raise RuntimeError("no streamed content tokens")
+    if first is None or not reasoning_chunks:
+        raise RuntimeError("no streamed reasoning, thinking could not be verified")
     if not done or finish_reason not in {"length", "stop"}:
-        raise RuntimeError(f"incomplete stream or unexpected finish_reason={finish_reason!r}")
+        raise RuntimeError("incomplete stream or unexpected finish reason")
     completion = usage.get("completion_tokens")
     prompt_tokens = usage.get("prompt_tokens")
     if (
-        type(completion) is not int or not 0 < completion <= max_tokens
+        type(completion) is not int or not 1 < completion <= max_tokens
         or type(prompt_tokens) is not int or prompt_tokens <= 0
+        or (rendered_tokens is not None and prompt_tokens != rendered_tokens)
     ):
         raise RuntimeError("missing or invalid usage token counts")
+    details = usage.get("completion_tokens_details")
+    if details is not None and not isinstance(details, dict):
+        raise RuntimeError("invalid completion token details")
+    reasoning_tokens = (details or {}).get("reasoning_tokens")
+    if gateway == "api" or "reasoning_tokens" in (details or {}):
+        if type(reasoning_tokens) is not int or not 0 < reasoning_tokens <= completion:
+            raise RuntimeError("missing or invalid reasoning token count")
     content = "".join(parts)
+    reasoning_only = not content.strip()
+    if reasoning_only and finish_reason != "length":
+        raise RuntimeError("stream stopped without an answer")
+    if on_answer is not None:
+        # Quality checks see only the visible answer, outside the timed region.
+        on_answer(content)
     decode_s = t1 - first
     return {
         "_start": t0,
         "_end": t1,
+        "phase": phase,
+        "domain": "prose",
+        **sampling,
+        "thinking": True,
+        "ignore_eos": False,
+        "reasoning_chunks": reasoning_chunks,
+        "reasoning_tokens": reasoning_tokens,
+        "reasoning_only": reasoning_only,
         "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
         "output_sha256": hashlib.sha256(content.encode()).hexdigest(),
-        "flags": output_flags(content),
+        "flags": [] if reasoning_only else output_flags(content),
         "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
         "ttft_s": first - t0,
         "total_s": t1 - t0,
@@ -298,7 +429,7 @@ def stream_one(
         "completion_tokens": completion,
         "decode_s": decode_s,
         "decode_tok_s": decode_rate(completion, decode_s),
-        "chunks": chunks,
+        "chunks": len(chunk_times),
         "inter_chunk_ms": inter_chunk_ms(chunk_times),
         "finish_reason": finish_reason,
     }
@@ -319,20 +450,34 @@ def running_requests(metrics_url: str) -> int | None:
 
 def wave(
     url: str, model: str, prompt: str | list[str], max_tokens: int, concurrency: int,
-    *, temperature: float | None = 0, metrics_url: str | None = None,
+    *, phase: str = "prose", temperature: float = DEFAULT_TEMPERATURE,
+    metrics_url: str | None = None,
 ) -> tuple[list[dict], float, float]:
     distinct = isinstance(prompt, list)
     prompts = prompt if distinct else [prompt] * concurrency
-    if len(prompts) != concurrency or (distinct and len(set(prompts)) != concurrency):
-        raise ValueError("expected one distinct prompt per stream")
-    sampling = {} if temperature == 0 else {"temperature": temperature}
+    temperature = checked_temperature(temperature)
+    if (
+        concurrency < 1 or len(prompts) != concurrency
+        or any(p != prose_prompt(phase, i if distinct else 0) for i, p in enumerate(prompts))
+    ):
+        raise ValueError("expected the selected prose panel")
+    # Complete all render checks before the first stream starts. A late
+    # render must never stagger part of a measured concurrent wave.
+    prepared = {}
+    for i, p in enumerate(prompts):
+        if p not in prepared:
+            request = completion_body(model, p, max_tokens, temperature=temperature,
+                                      phase=phase, slot=i if distinct else 0)
+            prepared[p] = prepare_request(url, request)
+    if any(item[1] != prepared[prompts[0]][1] for item in prepared.values()):
+        raise RuntimeError("mixed sampling across the rendered panel")
     t0 = time.perf_counter()
     out = []
     occupancy = []
     errors: list[BaseException] = []
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
         futs = [
-            pool.submit(stream_one, url, model, p, max_tokens, not distinct, **sampling)
+            pool.submit(_stream_prepared, url, p, max_tokens, phase, prepared[p])
             for p in prompts
         ]
         if metrics_url:
@@ -344,16 +489,14 @@ def wave(
             try:
                 out.append({"slot": slot, **fut.result()})
             except Exception as exc:  # noqa: BLE001
-                print(f"stream failed: {exc}", file=sys.stderr, flush=True)
+                print(f"stream failed: {type(exc).__name__}", file=sys.stderr, flush=True)
                 errors.append(exc)
     if errors:
         raise RuntimeError(f"{len(errors)} stream(s) in the wave failed")
-    if not out:
-        raise RuntimeError("every stream in the wave failed")
+    verified_protocol(phase, out, temperature)
     if any(int(r["completion_tokens"]) == 0 for r in out):
         raise RuntimeError("a stream returned completion_tokens==0")
-    # Keep the historical wall (including client thread creation) for frozen
-    # cells. Strict throughput excludes setup and any final gauge polling.
+    # Strict throughput excludes setup and any final gauge polling.
     elapsed = time.perf_counter() - t0
     first_start = min(r.pop("_start", t0) for r in out)
     last_end = max(r.pop("_end", t0 + elapsed) for r in out)
@@ -364,7 +507,7 @@ def wave(
     ttfts = [r["ttft_s"] for r in out]
     agg = aggregate_rate(
         [int(r["completion_tokens"]) for r in out],
-        wall if distinct else elapsed,
+        wall,
         statistics.median(ttfts),
     )
     return out, wall, agg
@@ -439,9 +582,12 @@ def cell_summary(
     aggs: list[float],
     run_accs: list[dict],
     pooled_acc: dict,
+    *,
+    temperature: float = DEFAULT_TEMPERATURE,
 ) -> dict:
     """One (phase, concurrency) SUMMARY row. per_stream rows carry the
     acceptance_len of their own wave (absent when /metrics had no counters)."""
+    protocol = verified_protocol(phase, per_stream, temperature)
     accs = [a["acceptance_len"] for a in run_accs if "acceptance_len" in a]
     steps = [
         ms_per_step(r["completion_tokens"], r["decode_s"], r.get("acceptance_len"))
@@ -451,8 +597,12 @@ def cell_summary(
     gaps = [g for r in per_stream for g in r.get("inter_chunk_ms", [])]
     finish = Counter(str(r.get("finish_reason")) for r in per_stream)
     return {
-        "phase": phase,
+        **protocol,
         "concurrency": c,
+        "reasoning_only_streams": sum(r["reasoning_only"] for r in per_stream),
+        "reasoning_chunks": sum(r["reasoning_chunks"] for r in per_stream),
+        "post_eos_fraction": 0.0,
+        "per_stream_decode_tok_s": [r["decode_tok_s"] for r in per_stream],
         "median_decode_tok_s": median_key(per_stream, "decode_tok_s"),
         "median_ttft_s": median_key(per_stream, "ttft_s"),
         "median_agg_tok_s": statistics.median(aggs),
@@ -466,17 +616,6 @@ def cell_summary(
         **pct_fields([r["ttft_s"] for r in per_stream], "ttft_s"),
         **pct_fields(gaps, "inter_chunk_ms"),
         "finish_reasons": dict(sorted(finish.items())),
-    }
-
-
-def natural_fields(probe: dict, max_tokens: int) -> dict:
-    """Fields from the no-ignore_eos probe, applied to every row of a phase."""
-    natural = int(probe["completion_tokens"])
-    reason = probe.get("finish_reason")
-    return {
-        "natural_completion_tokens": natural,
-        "natural_finish_reason": reason,
-        "natural_covers_max": reason == "length" or natural >= max_tokens,
     }
 
 
@@ -501,145 +640,125 @@ def host_delta(before, after) -> dict:
     }
 
 
-def temperature_arg(value: str) -> float | None:
-    if value == "model":
-        return None
-    number = float(value)
-    if not math.isfinite(number) or number < 0:
-        raise argparse.ArgumentTypeError("expected nonnegative temperature or model")
-    return number
+def temperature_arg(value: str) -> float:
+    try:
+        return checked_temperature(float(value))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected a temperature from 0.7 to 1.0") from exc
 
 
 def main() -> int:
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(allow_abbrev=False)
     p.add_argument("--url", default="http://127.0.0.1:8000/v1/chat/completions")
     p.add_argument("--model", default="deepseek-ai/DeepSeek-V4.1-Flash-1214")
     p.add_argument("--max-tokens", type=int, default=200)
-    p.add_argument("--runs", type=int, help="Measured waves per cell (6 distinct, 3 historical)")
+    p.add_argument("--runs", type=int, help="Measured waves per cell (6 distinct, 3 repeated)")
     p.add_argument("--concurrency", type=int, nargs="+", default=[1, 2])
     p.add_argument("--distinct", action="store_true",
                    help="Fixed distinct prompts, natural EOS and one discarded warmup per cell")
     p.add_argument("--jsonl", type=Path, help="Append a receipt per measured wave")
     p.add_argument("--metrics-url", help="Override metrics endpoint, e.g. behind a gateway")
-    p.add_argument("--temperature", type=temperature_arg, default=0,
-                   help="Sampling temperature, or 'model' to use the server default")
-    p.add_argument(
-        "--phase", choices=[*PHASES, *PHASE_GROUPS], default="both"
-    )
+    p.add_argument("--temperature", type=temperature_arg, default=DEFAULT_TEMPERATURE,
+                   help="Requested prose temperature in [0.7, 1.0] (default 1.0)")
+    p.add_argument("--phase", choices=list(PHASES), default="prose")
     args = p.parse_args()
     if args.runs is None:
         args.runs = 6 if args.distinct else 3
     if min(args.runs, args.max_tokens, *args.concurrency) <= 0:
         p.error("runs, max-tokens and concurrency must be positive")
-    if args.temperature != 0 and not args.distinct:
-        p.error("sampling requires --distinct for natural EOS")
+    if args.max_tokens < 2:
+        p.error("decode needs a token after the first token")
 
-    phases = PHASE_GROUPS.get(args.phase, [args.phase])
+    phase = args.phase
     print(
-        f"url={args.url} model={args.model} max_tokens={args.max_tokens} "
-        f"runs={args.runs} concurrency={args.concurrency} phases={phases} "
-        f"distinct={args.distinct} temperature={args.temperature}",
+        f"model={args.model} max_tokens={args.max_tokens} "
+        f"runs={args.runs} concurrency={args.concurrency} phase={phase} "
+        f"distinct={args.distinct} requested_temperature={args.temperature} thinking=true domain=prose",
         flush=True,
     )
     metrics_url = args.metrics_url or args.url.split("/v1/", 1)[0] + "/metrics"
     summary = []
-    for phase in phases:
-        prompt = PHASES[phase]
-        phase_rows = []
-        for c in args.concurrency:
-            per_stream = []
-            aggs = []
-            wall_rates = []
-            peaks = []
-            run_accs = []
-            prompts = panel(phase, c) if args.distinct else prompt
-            if args.distinct:
-                wave(args.url, args.model, prompts, args.max_tokens, c, temperature=args.temperature)
-            counters_before = spec_counters(metrics_url)
-            for i in range(args.runs):
-                before = spec_counters(metrics_url)
-                start = time.time()
-                host = host_counters()
-                rows, wall, agg = wave(
-                    args.url, args.model, prompts, args.max_tokens, c,
-                    temperature=args.temperature, metrics_url=metrics_url if args.distinct else None,
-                )
-                telemetry = host_delta(host, host_counters())
-                after = spec_counters(metrics_url)
-                acc = acceptance(before, after)
-                run_accs.append(acc)
-                for r in rows:
-                    r.update(acc)
-                per_stream.extend(rows)
-                aggs.append(agg)
-                rate = wall_rate(rows, wall)
-                wall_rates.append(rate)
-                peak = rows[0].get("wave_max_running")
-                peaks.append(peak)
-                if args.jsonl:
-                    receipt = {
-                        "start_unix_s": start, "model": args.model, "phase": phase,
-                        "concurrency": c, "run": i + 1, "max_tokens": args.max_tokens,
-                        "distinct": args.distinct, "temperature": args.temperature,
-                        "ignore_eos": not args.distinct, "thinking": False,
-                        "wall_s": wall, "wall_tok_s": rate, "agg_tok_s": agg,
-                        "completion_tokens": sum(r["completion_tokens"] for r in rows),
-                        "spec_deltas": spec_deltas(before, after),
-                        "max_running": peak, "streams": rows, **acc, **telemetry,
-                    }
-                    with args.jsonl.open("a", encoding="utf-8") as f:
-                        print(json.dumps(receipt, allow_nan=False), file=f)
-                dec = ",".join(f"{r['decode_tok_s']:.2f}" for r in rows)
-                ttft = ",".join(f"{r['ttft_s']:.3f}" for r in rows)
-                step = ",".join(
-                    f"{x:.1f}"
-                    for x in (
-                        ms_per_step(r["completion_tokens"], r["decode_s"], r.get("acceptance_len"))
-                        for r in rows
-                    )
-                    if x is not None
-                )
-                print(
-                    f"phase={phase} c={c} run={i+1} wall={wall:.2f}s agg={agg:.2f} tok/s "
-                    f"per_stream=[{dec}] ttft=[{ttft}] "
-                    f"acc={acc.get('acceptance_len', float('nan')):.3f} ms_step=[{step}] "
-                    f"wall_tok_s={rate:.2f} max_running={peak} "
-                    f"busy_cores={telemetry.get('host_busy_cores', float('nan')):.2f} "
-                    f"swapout_pages={telemetry.get('pswpout_pages')}",
-                    flush=True,
-                )
-            cell = cell_summary(
-                phase, c, per_stream, aggs, run_accs,
-                acceptance(counters_before, spec_counters(metrics_url)),
-            )
-            cell.update(
-                distinct=args.distinct, temperature=args.temperature, ignore_eos=not args.distinct,
-                runs=args.runs, median_wall_tok_s=statistics.median(wall_rates),
-                run_wall_tok_s=wall_rates, run_max_running=peaks,
-                output_flags=dict(Counter(f for r in per_stream for f in r.get("flags", []))),
-            )
-            phase_rows.append(cell)
+    prompt = PHASES[phase]
+    for c in args.concurrency:
+        per_stream = []
+        aggs = []
+        wall_rates = []
+        peaks = []
+        run_accs = []
+        prompts = panel(phase, c) if args.distinct else prompt
         if args.distinct:
-            summary.extend(phase_rows)
-            continue
-        # After the measured runs, so the frozen cells keep their history.
-        probe = stream_one(args.url, args.model, prompt, args.max_tokens, ignore_eos=False)
-        nat = natural_fields(probe, args.max_tokens)
-        print(
-            f"natural phase={phase} completion_tokens={nat['natural_completion_tokens']} "
-            f"finish_reason={nat['natural_finish_reason']}",
-            flush=True,
-        )
-        for row in phase_rows:
-            row.update(nat)
-            row["post_eos_fraction"] = post_eos_fraction(
-                row["median_completion_tokens"],
-                nat["natural_completion_tokens"],
-                nat["natural_finish_reason"],
+            wave(args.url, args.model, prompts, args.max_tokens, c,
+                 phase=phase, temperature=args.temperature)
+        counters_before = spec_counters(metrics_url)
+        for i in range(args.runs):
+            before = spec_counters(metrics_url)
+            start = time.time()
+            host = host_counters()
+            rows, wall, agg = wave(
+                args.url, args.model, prompts, args.max_tokens, c,
+                phase=phase, temperature=args.temperature,
+                metrics_url=metrics_url if args.distinct else None,
             )
-        summary.extend(phase_rows)
-    print("SUMMARY", json.dumps(summary, indent=2))
-    return int(args.distinct and any(r["output_flags"] for r in summary))
+            protocol = verified_protocol(phase, rows, args.temperature)
+            telemetry = host_delta(host, host_counters())
+            after = spec_counters(metrics_url)
+            acc = acceptance(before, after)
+            run_accs.append(acc)
+            for r in rows:
+                r.update(acc)
+            per_stream.extend(rows)
+            aggs.append(agg)
+            rate = wall_rate(rows, wall)
+            wall_rates.append(rate)
+            peak = rows[0].get("wave_max_running")
+            peaks.append(peak)
+            if args.jsonl:
+                receipt = {
+                    "start_unix_s": start, "model": args.model, **protocol,
+                    "concurrency": c, "run": i + 1, "max_tokens": args.max_tokens,
+                    "distinct": args.distinct,
+                    "wall_s": wall, "wall_tok_s": rate, "agg_tok_s": agg,
+                    "completion_tokens": sum(r["completion_tokens"] for r in rows),
+                    "spec_deltas": spec_deltas(before, after),
+                    "max_running": peak, "streams": rows, **acc, **telemetry,
+                }
+                with args.jsonl.open("a", encoding="utf-8") as f:
+                    print(json.dumps(receipt, allow_nan=False), file=f)
+            dec = ",".join(f"{r['decode_tok_s']:.2f}" for r in rows)
+            ttft = ",".join(f"{r['ttft_s']:.3f}" for r in rows)
+            step = ",".join(
+                f"{x:.1f}"
+                for x in (
+                    ms_per_step(r["completion_tokens"], r["decode_s"], r.get("acceptance_len"))
+                    for r in rows
+                )
+                if x is not None
+            )
+            print(
+                f"phase={phase} c={c} run={i+1} domain=prose thinking=true "
+                f"requested_temperature={protocol['requested_temperature']} "
+                f"effective_temperature={protocol['effective_temperature']} "
+                f"temperature_source={protocol['temperature_source']} wall={wall:.2f}s agg={agg:.2f} tok/s "
+                f"per_stream=[{dec}] ttft=[{ttft}] "
+                f"acc={acc.get('acceptance_len', float('nan')):.3f} ms_step=[{step}] "
+                f"wall_tok_s={rate:.2f} max_running={peak} "
+                f"busy_cores={telemetry.get('host_busy_cores', float('nan')):.2f} "
+                f"swapout_pages={telemetry.get('pswpout_pages')}",
+                flush=True,
+            )
+        cell = cell_summary(
+            phase, c, per_stream, aggs, run_accs,
+            acceptance(counters_before, spec_counters(metrics_url)), temperature=args.temperature,
+        )
+        cell.update(
+            distinct=args.distinct,
+            runs=args.runs, median_wall_tok_s=statistics.median(wall_rates),
+            run_wall_tok_s=wall_rates, run_max_running=peaks,
+            output_flags=dict(Counter(f for r in per_stream for f in r.get("flags", []))),
+        )
+        summary.append(cell)
+    print("SUMMARY", json.dumps(summary, indent=2, allow_nan=False))
+    return int(any(r["output_flags"] for r in summary))
 
 
 if __name__ == "__main__":

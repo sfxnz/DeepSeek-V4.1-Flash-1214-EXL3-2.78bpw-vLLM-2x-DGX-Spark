@@ -1,7 +1,7 @@
 """swa_meta_batched (DSV41_SWA_META_BATCHED): kernel mirror, call plan, leader/follower routing, wiring.
 
 Host tests use stand-ins; nothing imports torch or vLLM. The kernel itself is checked bit for bit
-against the image's stock ops by kernel_study/fusion_host/swa_meta_batched_check.py (GPU, or CPU
+against the image's stock ops by tests/fixtures/swa_meta_batched_check.py (GPU, or CPU
 under TRITON_INTERPRET=1); TorchGatedTests runs that script in the image and skips on the host.
 """
 
@@ -26,7 +26,7 @@ import decode_levers as dl  # noqa: E402
 import swa_meta_batched as smb  # noqa: E402
 import swa_meta_fused as smf  # noqa: E402
 
-CHECK = ROOT / "kernel_study" / "fusion_host" / "swa_meta_batched_check.py"
+CHECK = ROOT / "tests" / "fixtures" / "swa_meta_batched_check.py"
 
 
 def kernel_body(path: Path, name: str) -> str:

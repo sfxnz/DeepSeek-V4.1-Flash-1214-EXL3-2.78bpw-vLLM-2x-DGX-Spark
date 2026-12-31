@@ -3,7 +3,7 @@
 #
 #   python3 kit/render.py            rewrite the generated blocks in place
 #   python3 kit/render.py --check    exit 1 with a unified diff if any block is stale
-#   python3 kit/render.py --strict   also exit 1 when a measured row has no evidence file
+#   python3 kit/render.py --strict   accepted for compatibility. Evidence is always required
 #
 # recipe.yaml is the source of truth. Nothing outside these markers is touched:
 #   run.sh     # BEGIN generated from recipe.yaml - edit recipe.yaml and run kit/render.py
@@ -18,6 +18,8 @@
 # defaults rows may use {NAME} placeholders for serve.env values. Needs python3 and PyYAML.
 import argparse
 import difflib
+import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -30,10 +32,9 @@ DEFAULT_LINE = re.compile(r'^([A-Z][A-Z0-9_]*)="\$\{\1:-.*\}"$')
 PLACEHOLDER = re.compile(r"\{([A-Z][A-Z0-9_]*)\}")
 DEFAULTS_HEADER = ["| Setting | Value |", "|---|---|"]
 MEASURED_HEADER = [
-    "| Phase | Concurrency | Decode tok/s (median per stream) | Aggregate tok/s | TTFT p50 |",
+    "| Phase | Concurrency | Decode tok/s (mean per stream) | Aggregate tok/s | TTFT p50 |",
     "|---|---|---:|---:|---:|",
 ]
-NO_EVIDENCE = ("", "null", "~")  # BaseLoader keeps `null` as the string "null"
 
 
 def md_markers(name):
@@ -108,25 +109,71 @@ def render_readme(text, recipe):
     return "\n".join(lines)
 
 
-def evidence_gaps(recipe, repo):
-    none, missing = [], []
-    for r in recipe["measured"]["decode"].get("rows") or []:
-        label = f"measured.decode {r['phase']} c={r['concurrency']}"
-        path = r.get("evidence", "")
-        if path in NO_EVIDENCE:
-            none.append(label)
-        elif not (repo / path).exists():
-            missing.append(f"{label}: {path}")
-    return none, missing
+def _unique_fields(items):
+    record = dict(items)
+    if len(record) != len(items):
+        raise ValueError("duplicate decode evidence field")
+    return record
+
+
+def check_decode(recipe, repo):
+    """Show only matched, successful, non-greedy prose with thinking enabled."""
+    seen = set()
+    for row in recipe["measured"]["decode"].get("rows") or []:
+        file = (repo / row["evidence"]).resolve()
+        if not file.is_relative_to(repo.resolve()) or not file.is_file():
+            raise ValueError("expected local decode evidence")
+        raw = json.loads(file.read_text(), object_pairs_hook=_unique_fields)
+        if not isinstance(raw, dict):
+            raise ValueError("expected a decode object")
+        budget = raw.get("max_tokens")
+        if (type(budget) is not int or budget < 1 or row.get("max_tokens") != str(budget)
+                or type(raw.get("fill_to_max")) is not bool
+                or row.get("fill_to_max") != str(raw["fill_to_max"]).lower()):
+            raise ValueError("missing or mismatched output budget or fill policy")
+        n = int(row["concurrency"])
+        temperature = raw["temperature"]
+        if (raw["bench_id"] != "llm-decode" or raw["status"] != "succeeded"
+                or not isinstance(raw["run_id"], str) or not raw["run_id"].strip()
+                or row["run_id"] != raw["run_id"]
+                or raw["model"] != "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+                or row["phase"] != "prose" or raw["domain"] != "prose" or row["domain"] != "prose"
+                or type(temperature) not in (int, float) or not 0.7 <= temperature <= 1.0
+                or temperature != float(row["temperature"]) or raw["thinking"] is not True
+                or row["thinking"] != "true" or n <= 0 or n in seen):
+            raise ValueError("invalid or repeated decode protocol")
+        if "effective_temperature" in raw:
+            effective = raw["effective_temperature"]
+            if type(effective) not in (int, float) or not 0.7 <= effective <= 1.0:
+                raise ValueError("effective temperature outside sampled prose")
+        if not isinstance(raw["levels"], list) or any(not isinstance(x, dict) for x in raw["levels"]):
+            raise ValueError("invalid concurrency levels")
+        seen.add(n)
+        level, = (x for x in raw["levels"] if x["level"] == n)
+        counts = ("level", "streams_ok", "streams_total", "completion_tokens")
+        if (any(type(level.get(k)) is not int for k in counts)
+                or level["streams_ok"] != n or level["streams_total"] != n
+                or level["completion_tokens"] > n * budget
+                or any(type(level.get(k)) not in (int, float) for k in ("ttft_ms", "stream_tok_s", "aggregate_tok_s"))
+                or level["completion_tokens_source"] != "usage" or level["completion_tokens"] <= n):
+            raise ValueError("incomplete streams or unverified usage")
+        for key, number in (("decode", level["stream_tok_s"]), ("aggregate", level["aggregate_tok_s"]),
+                            ("ttft_p50", level["ttft_ms"] / 1000)):
+            if not math.isfinite(number) or number <= 0 or not math.isclose(float(row[key]), number, rel_tol=0, abs_tol=1e-12):
+                raise ValueError(f"mismatched {key} for concurrency {n}")
 
 
 def main():
     ap = argparse.ArgumentParser(description="Regenerate run.sh and README.md blocks from recipe.yaml.")
     ap.add_argument("--check", action="store_true", help="print a diff and exit 1 instead of writing")
-    ap.add_argument("--strict", action="store_true", help="a row without an evidence file is an error")
+    ap.add_argument("--strict", action="store_true", help="retained for compatibility, evidence is always checked")
     args = ap.parse_args()
     repo = Path(__file__).resolve().parent.parent
     recipe = yaml.load((repo / "recipe.yaml").read_text(), Loader=yaml.BaseLoader)
+    try:
+        check_decode(recipe, repo)
+    except (KeyError, TypeError, ValueError, OSError, OverflowError) as exc:
+        sys.exit(f"render: invalid decode evidence ({exc})")
     renderers = {
         "run.sh": lambda text: render_run_sh(text, recipe["serve"]["env"]),
         "README.md": lambda text: render_readme(text, recipe),
@@ -143,15 +190,8 @@ def main():
         else:
             (repo / name).write_text(new)
             print(f"render: wrote {name}")
-    none, missing = evidence_gaps(recipe, repo)
-    for label in none:
-        print(f"render: no evidence yet: {label}")
-    for label in missing:
-        print(f"render: WARNING evidence file missing: {label}")
     if stale:
         sys.exit("render: generated blocks are stale. Run: python3 kit/render.py")
-    if args.strict and (none or missing):
-        sys.exit("render: --strict: every measured row needs an existing evidence file")
 
 
 if __name__ == "__main__":

@@ -114,7 +114,7 @@ def build(calib: Path, targets: dict, seed: int, min_images: int, cap: int = DEF
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--calib", default="/home/sfxnz/projects/data/dsv41-1214/calib/calib.jsonl")
+    ap.add_argument("--calib", default=f"{Path.home()}/projects/data/dsv41-1214/calib/calib.jsonl")
     ap.add_argument("--out", required=True)
     ap.add_argument("--seed", type=int, default=1017)
     ap.add_argument("--min-images", type=int, default=4)

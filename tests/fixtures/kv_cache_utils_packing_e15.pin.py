@@ -1,6 +1,6 @@
 # Pinned from image dsv41-flash-exl3-sm121:e15-kbits (vLLM 0.1.dev20904+g179dd0fa9, the 0909 base),
 # vllm/v1/core/kv_cache_utils.py lines 1901-2072: _approximate_gcd and _get_packed_kv_cache_groups, verbatim
-# (extracted copy: /home/sfxnz/projects/data/dsv41-1017/perf2/src/vllm-e15). docker/patch/kv_packed_groups.py
+# (extracted copy: src/vllm-e15). docker/patch/kv_packed_groups.py
 # (DSV41_KV_PACKED_GROUPS) rewrites this region; tests/test_kv_packed_groups.py checks its anchors here.
 # --- excerpt ---
 def _approximate_gcd(values: Sequence[int], *, lower_bound: int | None = None) -> int:

@@ -160,6 +160,26 @@ class WiringTests(unittest.TestCase):
                     self.assertIs(candidate, prior if missing is None else None)
                     self.assertEqual(loader.call_args_list, [mock.call(tc.SPLIT_TAG), mock.call(tc.E23_TAG)])
 
+    def test_gu128_dispatch_requires_matching_binary(self):
+        for requested in (0, 1, 2):
+            with self.subTest(mode=requested), mock.patch.dict(
+                tc.os.environ, DSV41_MOE_PREFILL_GU128=str(requested)
+            ), mock.patch.dict(sys.modules, {"torch": types.ModuleType("torch")}), \
+                    mock.patch.object(tc, "_ext_mod", None), mock.patch.dict(tc._STATE, rmix_policy=None), \
+                    mock.patch.object(tc, "_runtime_prebuilt") as loader:
+                legacy = types.SimpleNamespace(ABI=1)
+                loader.return_value = legacy
+                if requested:
+                    with self.assertRaisesRegex(RuntimeError, "GU128 mode"):
+                        tc.ext()
+                    legacy.gu128_mode = lambda: 3 - requested
+                    with self.assertRaisesRegex(RuntimeError, "GU128 mode"):
+                        tc.ext()
+                    legacy.gu128_mode = lambda: requested
+                self.assertIs(tc.ext(), legacy)
+                loader.assert_called_with(tc.SPLIT_TAG, allow_e23=requested == 0)
+
+    @mock.patch.dict(tc.os.environ, DSV41_MOE_PREFILL_GU128="0")
     def test_switching_to_split_cannot_reuse_a_stock_extension(self):
         old = types.SimpleNamespace(ABI=1)
         partial = types.SimpleNamespace(ABI=1, moe_prefill_tc_rmix_split=object)

@@ -8,17 +8,17 @@ if [[ ! "$STOP_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
   exit 1
 fi
 case "${1:-}" in
-  '' | --gateway-only | --failed-launch) ;;
+  '' | --gateway-only | --failed-launch | --failed-audit) ;;
   *) echo "Usage: ./stop.sh" >&2; exit 2 ;;
 esac
 
-# The launching shell holds this lock while calling the two internal modes.
+# The launching shell holds this lock while calling the internal modes.
 if [[ -z "${1:-}" && -d "$RUN_STATE" ]]; then
   exec 8>>"$RUN_STATE/launch.lock"
   flock -n 8 || { echo "A launch or shutdown is still in progress." >&2; exit 1; }
 fi
 launch_id=""
-if [[ "${1:-}" == --failed-launch ]]; then
+if [[ "${1:-}" == --failed-launch || "${1:-}" == --failed-audit ]]; then
   launch_id="${DSV41_LAUNCH_ID:?Missing startup identity}"
 elif [[ -f "$RUN_STATE/launch_id" ]]; then
   launch_id="$(<"$RUN_STATE/launch_id")"
@@ -32,6 +32,22 @@ elif [[ -f "$RUN_STATE/launch_id" ]]; then
     GATEWAY_CONTAINER_NAME="${GATEWAY_CONTAINER_NAME:-${settings[2]}}"
     SERVED_NAME="${SERVED_NAME:-${settings[3]}}"
     ORCHESTRATE="${ORCHESTRATE:-${settings[4]}}"
+    if [[ "${settings[4]}" == auto && "${1:-}" != --gateway-only &&
+          ( "$ORCHESTRATE" != auto || "${ROLE:-}" == worker ||
+            ( -n "${WORKER_HOST:-}" && "$WORKER_HOST" != "${settings[5]}" ) ) ]]; then
+      echo "Settings differ from the active two-node launch. No containers stopped." >&2
+      exit 1
+    fi
+    # An unrelated ambient name could make a live rank look absent.
+    # Reject differences before touching the gateway or either GPU.
+    if [[ -z "${1:-}" && (
+          -z "${settings[1]}" || -z "${settings[2]}" || -z "${settings[3]}" ||
+          "$CONTAINER_NAME" != "${settings[1]}" || "$GATEWAY_CONTAINER_NAME" != "${settings[2]}" ||
+          "$SERVED_NAME" != "${settings[3]}" || "$ORCHESTRATE" != "${settings[4]}" ||
+          ( "$ORCHESTRATE" != auto && "$ORCHESTRATE" != 0 ) ) ]]; then
+      echo "Launch settings conflict. Check launch_config and unset conflicting shell variables. No containers stopped." >&2
+      exit 1
+    fi
     WORKER_HOST="${WORKER_HOST:-${settings[5]}}"
   fi
 fi
@@ -47,7 +63,18 @@ ORCHESTRATE="${ORCHESTRATE:-auto}"
 if [[ -z "${WORKER_HOST:-}" && -f "$RUN_STATE/worker_host" ]]; then
   WORKER_HOST="$(tr -d '[:space:]' <"$RUN_STATE/worker_host")"
 fi
-WORKER_HOST="${WORKER_HOST:-spark2}"
+# Recorded launches already have a scope. Keep local detection for legacy starts.
+worker="${WORKER_HOST:-}"
+worker="${worker##*@}"
+if [[ -z "$launch_id" && -z "${ROLE:-}" && -n "$worker" && "${worker,,}" == "$(hostname -s | tr '[:upper:]' '[:lower:]')" ]]; then
+  ROLE=worker
+fi
+if [[ "$ORCHESTRATE" == auto && "${ROLE:-}" != worker && "${1:-}" != --gateway-only ]]; then
+  if [[ -z "${WORKER_HOST:-}" || "$WORKER_HOST" == -* || "$WORKER_HOST" =~ [[:space:][:cntrl:]] ]]; then
+    echo "Set WORKER_HOST to one worker SSH destination." >&2
+    exit 1
+  fi
+fi
 
 # Bind a name to a full Docker ID once. The label identifies one invocation,
 # including when two checkouts share a model, image, container name and ports.
@@ -195,7 +222,7 @@ if [[ "${1:-}" == --gateway-only ]]; then exit 0; fi
 
 resolve_owned "$CONTAINER_NAME" rank "$SERVED_NAME" local "${1:-}"
 drain_engine "$owned_port" "${1:-}"
-if [[ "$ORCHESTRATE" != auto || "$(hostname -s | tr '[:upper:]' '[:lower:]')" == spark2* ]]; then
+if [[ "$ORCHESTRATE" != auto || "${ROLE:-}" == worker ]]; then
   stop_owned "$owned_id" "$CONTAINER_NAME" local
   exit 0
 fi

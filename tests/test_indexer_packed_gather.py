@@ -172,7 +172,8 @@ class PackedIndexerGather(unittest.TestCase):
             self.assertEqual(rewrite.call_args_list, [
                 call(attn, workspace.patch_gather_source), call(sparse, workspace.patch_logits_source)
             ] * 2)
-            self.assertEqual(log.getvalue().count(workspace.LOG_ENGAGED), 2)
+            self.assertEqual(log.getvalue().count("dsv41: indexer sources prepared"), 2)
+            self.assertNotIn(workspace.LOG_ENGAGED, log.getvalue())
 
 
 if __name__ == "__main__":

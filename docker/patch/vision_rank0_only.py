@@ -2,13 +2,13 @@
 
 Under MM_ENCODER_TP_MODE=data, stock vLLM loads all 925.58 MiB (0.904 GiB) of
 DeepseekV4ViT + DeepseekV4Aligner onto BOTH TP ranks, eating directly into bottleneck
-spark2's UMA headroom (3.85 GiB soak min).
+worker's UMA headroom (3.85 GiB soak min).
 
 With DSV41_VISION_RANK0_ONLY=1 (TP world_size > 1, vision enabled):
-  1. Rank 0 (spark1): keeps full DeepseekV4ViT + DeepseekV4Aligner (disable_tp=True
+  1. Rank 0 (head): keeps full DeepseekV4ViT + DeepseekV4Aligner (disable_tp=True
      under MM_ENCODER_TP_MODE=data) and sets self.use_data_parallel = False so ALL
      images execute locally on rank 0 with zero internal ViT TP collectives.
-  2. Rank 1 (spark2): stubs DeepseekV4ViT and DeepseekV4Aligner during __init__
+  2. Rank 1 (worker): stubs DeepseekV4ViT and DeepseekV4Aligner during __init__
      (0 bytes allocated!), skips shard-1 pure-vision local NVMe read in odirect_loader,
      and filters vision.*/aligner.* keys in load_weights.
   3. embed_multimodal: rank 0 runs Vision + Aligner + _build_image_span locally and
@@ -33,7 +33,8 @@ extra NVMe reads when a rank handles several images for lower peak memory.
 Lazy shard resolution scans every safetensors shard for vision./aligner. tensors. The
 1214 pack spreads vision weights over mixed shards (only model-00001 is pure), so
 returning just the boot-skipped pure shard was incomplete and produced gibberish on
-1214. The scan covers both pure and mixed shards for every lazy mode.
+1214. The first image scans both pure and mixed shards with direct header reads
+where supported. This avoids refilling the file cache after weight loading.
 
 Env: DSV41_VISION_RANK0_ONLY=1 selects rank-0-only; DSV41_VISION_LAZY_LOAD=1
 (run.sh default) selects lazy loading in either mode; both 0 keeps stock
@@ -77,7 +78,7 @@ def enabled(env=None) -> bool:
 
 
 def lazy_enabled(env=None) -> bool:
-    """Wave 2: also avoid holding 925.55 MiB Vision+Aligner resident on rank 0 (spark1) at boot."""
+    """Wave 2: also avoid holding 925.55 MiB Vision+Aligner resident on rank 0 (head) at boot."""
     env = os.environ if env is None else env
     if not enabled(env):
         return False
@@ -123,9 +124,9 @@ def is_pure_vision_shard(path: str) -> bool:
 def should_skip_local_shard(path: str) -> bool:
     """Called by odirect_loader on rem_files (after _coload_agree) to skip pure vision shard.
 
-    - With DSV41_VISION_RANK0_ONLY=1 alone: skips on rank > 0 (spark2).
+    - With DSV41_VISION_RANK0_ONLY=1 alone: skips on rank > 0 (worker).
     - With DSV41_VISION_LAZY_LOAD=1 as well: skips on BOTH rank 0 and rank > 0 at boot
-      (reclaiming 925.55 MiB on BOTH spark1 and spark2), recording shard path for on-demand O_DIRECT.
+      (reclaiming 925.55 MiB on BOTH head and worker), recording shard path for on-demand O_DIRECT.
     - With DSV41_VISION_LAZY_LOAD=1 (rank-0-only off): skips on BOTH ranks and records
       the pure shard for the per-rank on-demand load.
     """
@@ -166,20 +167,55 @@ class _TensorInfo(NamedTuple):
     end: int
 
 
+def _header_end(path, length, size):
+    if len(length) != 8:
+        raise ValueError(f"Truncated header in {Path(path).name}")
+    base = 8 + struct.unpack("<Q", length)[0]
+    if base > size:
+        raise ValueError(f"Truncated header in {Path(path).name}")
+    return base
+
+
+def _vision_header(path):
+    """Read the header without evicting pages already cached by other readers."""
+    if getattr(os, "O_DIRECT", 0) and hasattr(os, "preadv"):
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+            try:
+                size = os.fstat(fd).st_size
+                # A short file can end in the first aligned window. Never parse
+                # the zero-filled tail of a short read as checkpoint metadata.
+                with _read_direct_window(fd, 0, max(8, min(size, _ALIGN))) as page:
+                    base = _header_end(path, page[:8], size)
+                    raw = page[8:base]
+                if base > _ALIGN:
+                    with _read_direct_window(fd, _ALIGN, base) as tail:
+                        raw += tail[:base - _ALIGN]
+            finally:
+                os.close(fd)
+        except OSError:
+            # Unsupported direct I/O or a short read. Retry the whole header.
+            pass
+        else:
+            return size, base, json.loads(raw)
+
+    with open(path, "rb") as fh:
+        if hasattr(os, "POSIX_FADV_RANDOM"):
+            try:
+                os.posix_fadvise(fh.fileno(), 0, 0, os.POSIX_FADV_RANDOM)
+            except OSError:
+                pass
+        size = os.fstat(fh.fileno()).st_size
+        base = _header_end(path, fh.read(8), size)
+        return size, base, json.loads(fh.read(base - 8))
+
+
 def _vision_entries(paths):
     """Index only vision entries. A missed mixed shard can leave an entire ViT block uninitialized."""
     entries = []
     seen = set()
     for path in paths:
-        with open(path, "rb") as fh:
-            size = os.fstat(fh.fileno()).st_size
-            length = fh.read(8)
-            if len(length) != 8:
-                raise ValueError(f"Truncated header in {Path(path).name}")
-            base = 8 + struct.unpack("<Q", length)[0]
-            if base > size:
-                raise ValueError(f"Truncated header in {Path(path).name}")
-            header = json.loads(fh.read(base - 8))
+        size, base, header = _vision_header(path)
         for name, meta in header.items():
             if not name.startswith(VISION_SKIP_PREFIXES):
                 continue
@@ -499,7 +535,7 @@ def install() -> str:
 
         if tp_rank == 0:
             if lazy_enabled():
-                # Wave 2: stub Vision+Aligner at boot on rank 0 (spark1) too (-925.55 MiB reclaimed!).
+                # Wave 2: stub Vision+Aligner at boot on rank 0 (head) too (-925.55 MiB reclaimed!).
                 # image_start/image_end/image_newline (60 KiB) stay resident; Vision+Aligner stream
                 # on-demand from model-00001 via O_DIRECT (~80 ms) and free immediately after encoding.
                 orig_vit = vl_model.DeepseekV4ViT
@@ -536,7 +572,7 @@ def install() -> str:
             print("dsv41: vision rank0-only: rank 0 owns full Vision+Aligner (local encode + RoCE broadcast)", flush=True)
             return
 
-        # Rank > 0 (spark2): stub DeepseekV4ViT & DeepseekV4Aligner before allocation -> 0 B Vision CUDA alloc.
+        # Rank > 0 (worker): stub DeepseekV4ViT & DeepseekV4Aligner before allocation -> 0 B Vision CUDA alloc.
         orig_vit = vl_model.DeepseekV4ViT
         orig_aligner = vl_model.DeepseekV4Aligner
         vl_model.DeepseekV4ViT = _EmptyVisionStub

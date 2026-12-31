@@ -7,7 +7,7 @@ DSpark draft experts stay source-format from backbone layer 40.
 
 Codebook is a named pair (marker suffix, p2b cb). MCG is cb=1. MUL1 is cb=2.
 The Sept rebuild tools default to MUL1 and p2b cb=2 exists so a later pack
-can use it. spark1+spark2 measured MUL1 + cb=2 at 23.52 vs 27.98 prose
+can use it. head+worker measured MUL1 + cb=2 at 23.52 vs 27.98 prose
 decode. The 1214 pack (tools/build_pack_1214.py) is MCG.
 A pack-only swap without cb=2 drops native p2b onto generic exl3_moe.
 

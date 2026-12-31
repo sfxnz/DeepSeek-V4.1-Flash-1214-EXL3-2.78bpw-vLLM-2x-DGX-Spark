@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Run docker/patch/sitecustomize.py on the host with stub patch modules.
 
-The host has no vLLM, so every real patch block fails its import and is
-skipped. Stubs placed first on sys.path record which gated installs ran.
+The child resolves both the patch tree and installed package paths inside
+a temporary directory. Only the selected test modules are available.
 """
 from __future__ import annotations
 
@@ -29,12 +29,20 @@ def run_site(stubs: list[str], **env: str) -> str:
     with tempfile.TemporaryDirectory() as d:
         for name in stubs:
             (Path(d) / f"{name}.py").write_text(STUB.format(name=name))
+        # Avoid the image's installed site patches even inside the real serving image.
+        script = Path(d) / "test_site.py"
+        source = SITE.read_text()
+        for directory in ("/opt/dsv41-patch", "/usr/local/lib/python3.12/dist-packages"):
+            if directory not in source:
+                raise AssertionError("Review the changed site package layout")
+            source = source.replace(directory, str(Path(d) / Path(directory).name))
+        script.write_text(source)
         code = (
             "import runpy, sys; sys.path.insert(0, sys.argv[1]); "
             "runpy.run_path(sys.argv[2], run_name='sitecustomize')"
         )
         r = subprocess.run(
-            [sys.executable, "-S", "-c", code, d, str(SITE)],
+            [sys.executable, "-IS", "-c", code, d, str(script)],
             env={"PATH": os.environ.get("PATH", ""), **env},
             capture_output=True,
             text=True,
@@ -48,12 +56,7 @@ def run_site(stubs: list[str], **env: str) -> str:
 ENGRAM = ["engram_cpu_hash", "engram_defer"]
 
 
-def setUpModule() -> None:
-    # Inside the image the real blocks would rewrite dist-packages files.
-    if Path("/usr/local/lib/python3.12/dist-packages/vllm").exists():
-        raise unittest.SkipTest("vLLM install present; sitecustomize would patch it")
-
-
+# No installed vLLM package is visible to the isolated child.
 class EngramCpuHashDeferGateTests(unittest.TestCase):
     """R20/R24 reverted levers: no text install unless one is enabled."""
 

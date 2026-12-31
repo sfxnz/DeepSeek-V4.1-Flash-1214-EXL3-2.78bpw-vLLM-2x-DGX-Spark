@@ -153,7 +153,7 @@ class Prefetcher:
 class EngramTable:
     """Row gather from `layers.L.engram.embed.{weight,scale}` (fp8 rows + E8M0 scales) on disk."""
 
-    def __init__(self, ckpt: Checkpoint, layer: int, threads: int = 64):  # ~130K random rows/s on spark2 NVMe
+    def __init__(self, ckpt: Checkpoint, layer: int, threads: int = 64):  # ~130K random rows/s on worker NVMe
         self.ckpt = ckpt
         self.parts = {}
         for kind in ("weight", "scale"):

@@ -260,7 +260,7 @@ def _load_prebuilt(tag: str):
 
 # Audited pair of kernel source tags. The added entry point leaves the e23
 # ABI unchanged. Never use the older binary for a different source revision
-# or when split-index arithmetic is requested.
+# or when split-index arithmetic or 128-row worklists are requested.
 SPLIT_TAG = "490637a6ed96"
 E23_TAG = "f6b5294540f7"
 
@@ -293,7 +293,9 @@ def ext(*, require_split: bool = False):
             import torch  # noqa: F401  (the extension links against libtorch)
 
             tag = source_tag()
-            mod = _runtime_prebuilt(tag, allow_e23=not need_split)
+            # The e23 fallback has no GU128 entry point. It silently ran
+            # only 64-row tiles even when the launcher requested hybrid.
+            mod = _runtime_prebuilt(tag, allow_e23=not need_split and not gu128_enabled())
             if mod is None:
                 print(f"dsv41: moe prefill tc: no prebuilt kernel for {tag}, compiling (1-2 min)", flush=True)
                 jit_root = os.environ.get("DSV41_JIT_CACHE_DIR", "").strip()
@@ -303,6 +305,10 @@ def ext(*, require_split: bool = False):
                 raise RuntimeError(f"unexpected kernel ABI {getattr(mod, 'ABI', None)}")
             if need_split and not _has_split(mod):
                 raise RuntimeError("mixed-K split entry point unavailable")
+            if gu128_enabled():
+                mode = getattr(mod, "gu128_mode", None)
+                if not callable(mode) or mode() != gu128_mode():
+                    raise RuntimeError("compiled GU128 mode does not match requested dispatch")
             _ext_mod = mod
         return _ext_mod
 
@@ -635,14 +641,14 @@ def install() -> str:
                 backend = "split" if split else "compat"
                 module = getattr(mod, "__name__", "unknown")
                 print(f"{LOG_ENGAGED} (rmix fixed={int(fixed)} fp16_dn={int(half)} "
-                      f"backend={backend} tile={tile if fixed else 'all'} module={module})", flush=True)
+                      f"backend={backend} tile={tile if fixed else 'all'} module={module} gu128={gu128_mode()})", flush=True)
                 return True
             if not torch.isfinite(out).all():
                 _disarm("rmix self-check produced non-finite values")
                 return False
             _STATE["verify_left"] = 0
             if callable(getattr(mod, "gu128_mode", None)):
-                gu128_tag = gu128_mode()
+                gu128_tag = mod.gu128_mode()
             else:
                 gu128_tag = int(gu128_enabled() and callable(getattr(mod, "gu128_enabled", None)))
             print(f"dsv41: moe prefill tc self-check ok (rmix 3-bucket fp8=1 gu128={gu128_tag} finite check)", flush=True)

@@ -412,6 +412,13 @@ def arm(runner, env) -> str:
         f"masked rows reuse their anchor's experts in {len(routers)} MoE layers)",
         flush=True,
     )
+    if env.get("DSV41_ORDERED_INDEX", "0") == "1":
+        try:
+            from ordered_index49 import arm as _arm_ordered_index49
+        except (ImportError, AttributeError, TypeError, ValueError):
+            print("dsv41: ordered index49 DISABLED import", flush=True)
+        else:
+            _arm_ordered_index49(runner, state)
     if env.get("DSV41_ROUTE_TRAFFIC", "0") not in ("", "0"):
         try:
             import route_traffic

@@ -1,17 +1,14 @@
 """O_DIRECT double-buffered safetensors shard loader + DSpark/target shard index filtering.
 
-Eliminates Linux buffered-I/O page-cache contention (648 MB/s + 5.5 GiB swap-out on spark1)
-by reading non-Engram shards sequentially via O_DIRECT pread(2) into two reusable 128 MiB
-page-aligned anonymous mmap buffers (256 MiB fixed UMA footprint, 0 bytes Linux page cache),
-overlapped with GPU weight copies on a 1-thread I/O worker.
+Reads selected windows through O_DIRECT pread(2) into two reusable 128 MiB
+page-aligned buffers. One I/O worker overlaps reads with GPU weight copies.
 
 Also filters safetensors shards via model.safetensors.index.json:
 - DSparkDeepseekV4ForCausalLM opens only shards containing `mtp.*` (3 of 48 shards, ~-22 s).
 - DeepseekV41ForCausalLM skips shards containing ONLY `mtp.*` (dropped by vl_model mapper).
 
-Engram shards (containing `.engram.embed.weight` / `.engram.embed.scale`) and shards with
-single tensors > 128 MiB (e.g. embed.weight 1.32 GB, lm_head.weight 341 MB) or unsupported
-filesystems fall back transparently to stock safe_open.
+Oversized tensors use dedicated mappings. Unsupported direct I/O can switch
+to safe_open before the first yield. An incomplete read aborts the load.
 
 Env: DSV41_ODIRECT_LOAD=1 (default on in run.sh; 0 = stock iterator).
 DSV41_POST_LOAD_PINNED_TRIM=1 returns unused pinned pages after DSpark loading.
@@ -241,22 +238,50 @@ class _ODirectUnsupported(Exception):
     pass
 
 
+class _DirectUnavailable(OSError):
+    """Only a direct open or a pread without any progress can signal this."""
+
+
+_UNSUPPORTED_DIRECT = (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP)
+
+
+def _open_direct(path, o_direct):
+    try:
+        return os.open(path, os.O_RDONLY | o_direct)
+    except OSError as exc:
+        if exc.errno in _UNSUPPORTED_DIRECT:
+            raise _DirectUnavailable(exc.errno, os.strerror(exc.errno)) from exc
+        raise
+
+
+def _check_direct_size(path_or_fd, file_size):
+    if os.stat(path_or_fd).st_size != file_size:
+        raise OSError(errno.EIO, "Safetensors size changed after header validation")
+
+
 def _pread_all(fd: int, buf_addr: int, count: int, offset: int, file_size: int) -> int:
-    """Read up to `count` bytes (4096-aligned for O_DIRECT) at `offset` into `buf_addr`."""
+    """Read the entire planned window excluding only its final page padding."""
+    if count < 0 or offset < 0 or count % ALIGN or offset % ALIGN:
+        raise ValueError("Invalid direct read window")
+    want = min(count, file_size - offset)
+    if want < 0 or count - want >= ALIGN:
+        raise OSError(errno.EIO, "Direct read window exceeds padded shard size")
     libc = _get_libc()
-    want = min(count, max(0, file_size - offset))
     done = 0
     while done < want:
-        # Keep remaining count 4096-aligned for O_DIRECT; kernel clamps at EOF.
-        rem_aligned = ((count - done + ALIGN - 1) // ALIGN) * ALIGN
-        n = libc.pread(fd, ctypes.c_void_p(buf_addr + done), ctypes.c_size_t(rem_aligned), ctypes.c_longlong(offset + done))
+        # Never round up the remainder. The destination has exactly count bytes.
+        n = libc.pread(fd, ctypes.c_void_p(buf_addr + done), ctypes.c_size_t(count - done),
+                       ctypes.c_longlong(offset + done))
         if n < 0:
             err = ctypes.get_errno()
             if err == errno.EINTR:
                 continue
+            if not done and err in _UNSUPPORTED_DIRECT:
+                raise _DirectUnavailable(err, os.strerror(err))
             raise OSError(err, os.strerror(err))
-        if n == 0:
-            break
+        if not n or done + n > want or (done + n < want and n % ALIGN):
+            raise OSError(errno.EIO, f"Incomplete or inconsistent direct read at {offset}: "
+                          f"got {done + n}, expected {want} bytes")
         done += n
     return done
 
@@ -316,7 +341,7 @@ def iter_shard_odirect(
     win_size: int = WIN_SIZE,
 ):
     """Yield (name, torch.Tensor) from one safetensors shard via double-buffered O_DIRECT."""
-    data_base, _has_engram, entries = parse_safetensors_header(st_file)
+    data_base, _has_engram, entries, file_size = _read_safetensors_header(st_file)
 
     import torch
 
@@ -339,12 +364,12 @@ def iter_shard_odirect(
         raise _ODirectUnsupported("O_DIRECT unavailable")
 
     try:
-        fd = os.open(st_file, os.O_RDONLY | o_direct)
-    except OSError as exc:
+        fd = _open_direct(st_file, o_direct)
+    except _DirectUnavailable as exc:
         raise _ODirectUnsupported(f"open O_DIRECT failed: {exc}") from exc
 
     try:
-        file_size = os.fstat(fd).st_size
+        _check_direct_size(fd, file_size)
         chunks = _plan_chunks(data_base, filtered, file_size, win_size=win_size)
         if not chunks:
             return
@@ -358,8 +383,12 @@ def iter_shard_odirect(
         def _read_big(w_start: int, w_end: int) -> mmap.mmap:
             sz = ((w_end - w_start + ALIGN - 1) // ALIGN) * ALIGN
             bm = mmap.mmap(-1, sz)
-            addr = ctypes.addressof(ctypes.c_char.from_buffer(bm))
-            _pread_all(fd, addr, w_end - w_start, w_start, file_size)
+            try:
+                addr = ctypes.addressof(ctypes.c_char.from_buffer(bm))
+                _pread_all(fd, addr, w_end - w_start, w_start, file_size)
+            except BaseException:
+                bm.close()
+                raise
             return bm
 
         # Read chunk 0 synchronously first so EINVAL (unsupported FS) triggers clean fallback
@@ -371,9 +400,7 @@ def iter_shard_odirect(
                 cur_big = _read_big(w0_start, w0_end)
             else:
                 _read_chunk(0, w0_start, w0_end)
-        except OSError as exc:
-            if cur_big is not None:
-                cur_big.close()
+        except _DirectUnavailable as exc:
             raise _ODirectUnsupported(f"O_DIRECT pread failed: {exc}") from exc
 
         next_fut = None
@@ -655,6 +682,8 @@ def _iter_pair_coload(
     o_direct = getattr(os, "O_DIRECT", 0)
     fd = os.open(my_meta["path"], os.O_RDONLY | o_direct)
     try:
+        _check_direct_size(fd, my_fsize)
+
         def _read_chunk(slot: int, w_start: int, w_end: int) -> int:
             return _pread_all(fd, buf_addrs[slot], w_end - w_start, w_start, my_fsize)
 
@@ -824,7 +853,11 @@ def _try_setup_coload(
     # Probe O_DIRECT on the first eligible shard before starting NCCL P2P.
     o_direct_ok = False
     try:
-        probe_fd = os.open(eligible[0]["path"], os.O_RDONLY | o_direct)
+        # Report invalidated plans while both ranks still have a common vote.
+        # Recheck each opened data descriptor when its turn arrives.
+        for meta in eligible:
+            _check_direct_size(meta["path"], meta["file_size"])
+        probe_fd = _open_direct(eligible[0]["path"], o_direct)
         try:
             probe_buf = mmap.mmap(-1, ALIGN)
             try:
@@ -835,8 +868,12 @@ def _try_setup_coload(
                 probe_buf.close()
         finally:
             os.close(probe_fd)
-    except OSError:
+    except _DirectUnavailable:
         o_direct_ok = False
+    except Exception:
+        # Use the existing planning vote. Neither rank may enter P2P on a hard fault.
+        _coload_agree(tp_group, [], None)
+        raise
 
     if not _coload_agree(tp_group, eligible, o_direct_ok):
         return None

@@ -100,7 +100,7 @@ class DraftLookupPlanTests(unittest.TestCase):
         self.assertEqual(calls[0][1]["vllm_max_batch_size"], 16)
         self.assertEqual(calls[0][1]["vllm_num_speculative_tokens"], 5)
 
-    def test_dynamic_constant_or_failed_lookup_falls_back_to_filter_only(self) -> None:
+    def test_dynamic_constant_lookup_uses_filter_only_and_errors_propagate(self) -> None:
         spec = SimpleNamespace(
             uses_dynamic_speculative_decoding=lambda: True,
             num_speculative_tokens_per_batch_size=[[1, 4, 5]],
@@ -119,16 +119,15 @@ class DraftLookupPlanTests(unittest.TestCase):
         def broken(*a, **k):
             raise RuntimeError("bad schedule")
 
-        lookup, filter_only = dspark_per_batch_draft.draft_lookup_plan(
-            spec,
-            max_num_reqs=8,
-            k_max=5,
-            num_query_per_req=5,
-            sample_from_anchor=True,
-            build_lookup=broken,
-        )
-        self.assertTrue(filter_only)
-        self.assertEqual(lookup, [0] + [5] * 8)
+        with self.assertRaisesRegex(RuntimeError, "bad schedule"):
+            dspark_per_batch_draft.draft_lookup_plan(
+                spec,
+                max_num_reqs=8,
+                k_max=5,
+                num_query_per_req=5,
+                sample_from_anchor=True,
+                build_lookup=broken,
+            )
 
     def test_anchor_sampling_disabled_never_builds_dynamic_lookup(self) -> None:
         spec = SimpleNamespace(

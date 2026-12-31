@@ -1,5 +1,5 @@
 # Pinned read-only from the vLLM tree of image dsv41-flash-exl3-sm121:e15-kbits
-# (extracted to /home/sfxnz/projects/data/dsv41-1017/perf2/src/vllm-e15, 0909 build g179dd0fa9).
+# (extracted to src/vllm-e15, 0909 build g179dd0fa9).
 # Verbatim excerpts that docker/patch/decoder_replay.py wraps or relies on; each is
 # preceded by '# ---- <file>:<line> <Class.>name'. Not importable: tests read it with ast.
 

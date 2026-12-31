@@ -25,8 +25,13 @@ import os
 import random
 import re
 import struct
+import sys
 import unittest
+import weakref
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 MOD_PATH = ROOT / "docker/patch/dense_gemv_mxfp6.py"
@@ -151,6 +156,224 @@ class EnvAndInertHookTests(unittest.TestCase):
                 os.environ["DSV41_DENSE_MXFP6"] = old_mx6
             if old_mx4 is not None:
                 os.environ["DSV41_DRAFT_MXFP4"] = old_mx4
+
+
+class DraftHeadScratchTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = _load(MOD_PATH, "dense_gemv_mxfp6")
+        self.tile = SimpleNamespace(device="cuda:0")
+        self.head = self.mod._ArmedMx6(
+            (5120, 64640), "lm_head", 64640, 5120, 512, False, self.tile, [], []
+        )
+        self.model = SimpleNamespace(lm_head=SimpleNamespace(_dsv41_mxfp6=self.head))
+        self.cuda = SimpleNamespace(is_current_stream_capturing=lambda: False)
+        torch_stub = patch.dict(sys.modules, torch=SimpleNamespace(cuda=self.cuda))
+        torch_stub.start()
+        self.addCleanup(torch_stub.stop)
+
+    def test_draft_conversion_releases_linear_buffers_and_caches_only_packed_head(self):
+        class Scratch:
+            pass
+
+        m = self.mod
+        refs = []
+        packed = object()
+
+        def unpack(tile, *, swizzle_128x4):
+            self.assertIs(tile, self.tile)
+            self.assertFalse(swizzle_128x4)
+            weight, scales = Scratch(), Scratch()
+            refs.extend((weakref.ref(weight), weakref.ref(scales)))
+            return weight, scales
+
+        def pack(weight, scales):
+            self.assertIs(weight, refs[0]())
+            self.assertIs(scales, refs[1]())
+            return packed, dict(n=64640, k=5120, kc=512)
+
+        ext = SimpleNamespace(plan_grid_mxfp4=lambda *args: 1)
+        with patch.object(m, "unpack_to_mxfp8", unpack), patch.object(m, "pack_mxfp4", pack), \
+                patch.object(m, "_ext", return_value=ext), patch.object(m, "_log"):
+            state = m._ensure_draft_lmhead_mx4(self.model)
+            self.assertIs(state.w_tile, packed)
+            self.assertTrue(state.is_mx4)
+            self.assertIs(m._ensure_draft_lmhead_mx4(self.model), state)
+            self.assertEqual([ref() for ref in refs], [None, None])
+            self.assertEqual(m._UNPACK_WS._w_bufs, {})
+            self.assertEqual(m._UNPACK_WS._sc_bufs, {})
+
+    def test_packed_mx4_source_preserves_its_unpack_format(self):
+        m = self.mod
+        self.head.is_mx4 = True
+        with patch.object(m, "unpack_mxfp4_to_mxfp8", return_value=("w", "s")) as unpack, \
+                patch.object(m, "pack_mxfp4") as pack:
+            m._pack_draft_lmhead_mx4(self.head)
+            unpack.assert_called_once_with(self.tile, swizzle_128x4=False)
+            pack.assert_called_once_with("w", "s")
+
+    def test_capture_skips_conversion_and_preserves_shared_fallback_views(self):
+        m = self.mod
+        self.cuda.is_current_stream_capturing = lambda: True
+        views = (object(), object())
+        with patch.dict(os.environ, {"DSV41_DRAFT_MXFP4": "1"}), \
+                patch.object(m, "_pack_draft_lmhead_mx4") as convert, \
+                patch.object(m._UNPACK_WS, "get_views", return_value=views) as get_views, \
+                patch.object(m, "unpack_to_mxfp8", return_value=views) as unpack:
+            self.assertIsNone(m.apply_draft_lmhead_local(self.model, object()))
+            self.assertFalse(hasattr(self.model, "_dsv41_draft_lmhead_mx4"))
+            convert.assert_not_called()
+            self.assertIs(self.head.materialize_mxfp8(), views)
+            get_views.assert_called_once_with("cuda:0", 64640, 5120, swizzle_128x4=True)
+            unpack.assert_called_once_with(self.tile, out_w=views[0], out_sc=views[1], swizzle_128x4=True)
+
+
+class TransientLmUnpackTests(unittest.TestCase):
+    class Buffer:
+        """A metadata-only CUDA buffer with its own object identity."""
+
+        def __init__(self, shape, *, dtype, device):
+            self.shape, self.dtype, self.device = shape, dtype, device
+
+        def numel(self):
+            return math.prod(self.shape)
+
+        def view(self, *args):
+            return self
+
+        def __getitem__(self, key):
+            return self
+
+        def t(self):
+            return self
+
+    def setUp(self):
+        m = self.mod = _load(MOD_PATH, "dense_gemv_mxfp6")
+        self.capturing = False
+        self.current_device = "cuda:1"
+
+        @contextmanager
+        def device(value):
+            previous = self.current_device
+            self.current_device = value
+            try:
+                yield
+            finally:
+                self.current_device = previous
+
+        def is_capturing():
+            self.assertEqual(self.current_device, self.tile.device)
+            return self.capturing
+
+        cuda = SimpleNamespace(is_current_stream_capturing=is_capturing, device=device)
+        self.torch = SimpleNamespace(cuda=cuda, empty=self.Buffer, uint8="u8", float8_e4m3fn="f8")
+        torch_stub = patch.dict(sys.modules, torch=self.torch)
+        torch_stub.start()
+        self.addCleanup(torch_stub.stop)
+        log = patch.object(m, "_log")
+        self.log = log.start()
+        self.addCleanup(log.stop)
+        self.tile = SimpleNamespace(device="cuda:0", shape=(4040, 10, 6400), is_cuda=True,
+                                    is_contiguous=lambda: True, dtype="u8", contiguous=lambda: self.tile)
+        self.head = m._ArmedMx6((5120, 64640), "lm_head", 64640, 5120, 512, False,
+                               self.tile, [], [], freed_fp8=True)
+        self.layer = SimpleNamespace(weight=SimpleNamespace(device="cuda:0"),
+                                     tp_rank=0, tp_size=2, num_embeddings_per_partition=64640)
+        m._shape_state[self.head.key] = "ok"
+
+    def arm(self, flag="1"):
+        m = self.mod
+        with patch.dict(os.environ, {m.ENV_TRANSIENT_LM_UNPACK: flag, m.ENV_FLAG: "1"}), \
+                patch.object(m, "_arm_layer", return_value=self.head):
+            self.assertTrue(m.prepare_lmhead_from_dg(None, self.layer, None))
+        return self.head.transient_lm
+
+    def test_opt_in_requires_verified_tp2_target_and_live_mx6_format(self):
+        self.assertIsNone(self.arm("0"))
+        self.assertIsNone(self.arm("yes"))
+        for target, attrs in (
+            (self.head, dict(key=(5120, 1792), name="draft_lm_head", is_mx4=True,
+                             freed_fp8=False, k=4096, n=64624, kc=256)),
+            (self.layer, dict(tp_size=1, tp_rank=2, num_embeddings_per_partition=129280,
+                              _dsv41_is_draft_layer=True)),
+            (self.tile, dict(shape=(4040, 10, 4352), dtype="f8", device="cuda:1",
+                             is_cuda=False, is_contiguous=lambda: False)),
+        ):
+            for key, val in attrs.items():
+                with self.subTest(key=key), patch.object(target, key, val, create=not hasattr(target, key)):
+                    self.assertIsNone(self.arm())
+        with patch.dict(self.mod._shape_state, {}, clear=True):
+            self.assertIsNone(self.arm())
+        self.layer.tp_rank = 1
+        self.assertIsNotNone(self.arm())
+        self.log.assert_called_with(self.mod.LOG_TRANSIENT_LM_ARMED)
+
+    def test_eager_mm_consumes_swizzled_views_then_releases_both(self):
+        m = self.mod
+        state = self.arm()
+        refs = []
+        q, s = SimpleNamespace(shape=(495, 5120)), object()
+        output = self.Buffer((495, 64640), dtype="bf16", device="cuda:0")
+
+        def unpack(tile, w, sc, swizzle):
+            self.assertIs(tile, self.tile)
+            self.assertTrue(swizzle)
+            self.assertEqual((w.shape, sc.shape), ((64640, 5120), (64640 * 160,)))
+            refs.extend([weakref.ref(w), weakref.ref(sc)])
+
+        def gemm(a, b, sf_a, sf_b, *, out_dtype, backend):
+            self.assertEqual((a, b, sf_a, sf_b), (q, refs[-2](), s, refs[-1]()))
+            self.assertEqual((out_dtype, backend), ("bf16", "auto"))
+            return output
+
+        modules = {
+            "flashinfer": SimpleNamespace(mm_mxfp8=gemm),
+            "vllm.model_executor.layers.quantization.utils.mxfp8_utils": SimpleNamespace(
+                mxfp8_e4m3_quantize=lambda x, is_sf_swizzled_layout: (q, s)),
+            "prefill_mxfp8_cudnn": SimpleNamespace(_STATE={}, DEFAULT_MIN_M=512,
+                                                   select_mm_backend=lambda *a, **kw: "auto"),
+        }
+        ext = SimpleNamespace(unpack_mxfp6_to_mxfp8=unpack)
+        with patch.dict(sys.modules, modules), patch.object(m, "_ext", return_value=ext):
+            for inputs in (dict(x2d=object()), dict(q=q, s=s)):
+                out = m._fallback_unpacked_mm(self.head, orig_shape=(495, 5120),
+                                              out_dtype="bf16", bias=None, **inputs)
+                self.assertIs(out, output)
+                self.assertTrue(all(ref() is None for ref in refs))
+        self.assertEqual(len(refs), 4)
+        self.assertIsNone(state.capture_views)
+        self.assertEqual((m._UNPACK_WS._w_bufs, m._UNPACK_WS._sc_bufs), ({}, {}))
+        self.assertEqual([c.args[0] for c in self.log.call_args_list],
+                         [m.LOG_TRANSIENT_LM_ARMED, m.LOG_TRANSIENT_LM_USED])
+
+    def test_capture_after_eager_keeps_smaller_graph_pointers_and_owns_stable_views(self):
+        m = self.mod
+        state = self.arm()
+        ws = m._UNPACK_WS
+        prev = ws.get_views("cuda:0", 16384, 1280)
+        ext = SimpleNamespace(unpack_mxfp6_to_mxfp8=lambda *args: None)
+        with patch.object(m, "_ext", return_value=ext):
+            state.unpack(self.head)
+            self.assertIsNone(state.capture_views)
+            self.capturing = True
+            retained = state.unpack(self.head)
+            self.assertEqual(self.current_device, "cuda:1")
+            self.assertEqual(retained, state.capture_views)
+            with patch.object(self.torch, "empty", side_effect=AssertionError("unexpected growth")):
+                for self.capturing in (False, True):
+                    self.assertEqual(state.unpack(self.head), retained)
+                    self.assertEqual(ws.get_views("cuda:0", 16384, 1280), prev)
+
+    def test_full_warm_workspace_is_reused_during_eager_and_capture(self):
+        m = self.mod
+        state = self.arm()
+        warm = m._UNPACK_WS.get_views("cuda:0", self.head.n, self.head.k)
+        ext = SimpleNamespace(unpack_mxfp6_to_mxfp8=lambda *args: None)
+        with patch.object(m, "_ext", return_value=ext), \
+                patch.object(self.torch, "empty", side_effect=AssertionError("duplicate allocation")):
+            for self.capturing in (False, True, False):
+                self.assertEqual(state.unpack(self.head), warm)
+        self.assertIsNone(state.capture_views)
+        self.log.assert_called_once_with(m.LOG_TRANSIENT_LM_ARMED)
 
 
 class FormatCodecTests(unittest.TestCase):

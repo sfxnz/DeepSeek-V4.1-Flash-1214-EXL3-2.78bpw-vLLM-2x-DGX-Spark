@@ -41,12 +41,96 @@ ENGAGED = """\
 (Worker_TP0 pid=618) INFO 09-22 12:03:56 [breakable_cudagraph.py:290] Breakable CUDA graph enabled
 (Worker_TP0 pid=618) dsv41: engram gather v2 self-check bit-exact (r=120)
 [dsv41-prefill-empty-cache] skipped #1 (longest seq 9000, MemAvailable 3.1 GiB)
-dsv41: packed indexer gather armed, prefill logits release armed (gather rewritten, logits rewritten)
+dsv41: packed indexer gather armed, prefill logits release armed, loaded capture guard verified (gather rewritten, logits rewritten)
 dsv41: chat encoder 1214 parity engaged (encoding rewritten, tokenizer rewritten)
 """
 
 
+class PrefixEditAuditTests(unittest.TestCase):
+    def setUp(self):
+        self.env = dict(DEFAULT_ENV, NNODES="2", DSV41_PREFIX_EDIT_REPLAY="1", DSV41_PATCH_STRICT="1",
+                        DSV41_PREFIX_END_FALLBACK="1", DSV41_PREFILL_DSPARK_SLICE="1",
+                        DSV41_DECODER_REPLAY_ROWS="4334", PREFIX_CACHE_RETENTION_INTERVAL="0",
+                        DSV41_PREFILL_DSPARK_SLICE_MIN_TOKENS="256")
+        self.head = ("dsv41: prefix-end fallback armed\n"
+                     "(EngineCore pid=123) dsv41: prefix edit replay armed W=4334 exact_tail=2048\n"
+                     "(EngineCore pid=123) dsv41: prefix edit replay validated W=4334 exact_tail=2048 "
+                     "retention=0 min_tokens=256\n")
+        self.draft = ("dsv41: prefix edit draft armed W=4334 exact_tail=2048\n"
+                      "dsv41: prefix edit draft validated W=4334 exact_tail=2048 retention=0 min_tokens=256\n")
+        self.logs = {"head": ENGAGED + self.head + self.draft, "worker": ENGAGED + self.draft}
+
+    def test_zero_and_periodic_retention(self):
+        self.assertEqual(ea.audit(self.logs, self.env), [])
+        # A worker importer can arm the scheduler class but has no scheduler.
+        copies = self.head.splitlines()[1] + "\n" + self.draft.splitlines()[0] + "\n"
+        logs = dict(self.logs, worker=copies + self.logs["worker"])
+        self.assertEqual(ea._check_prefix_edit(logs, self.env), [])
+        cfg = dict(self.env, DSV41_DECODER_REPLAY_ROWS="6638", PREFIX_CACHE_RETENTION_INTERVAL="4096")
+        logs = {rank: text.replace("retention=0", "retention=4096").replace("4334", "6638").replace("2048", "4352")
+                for rank, text in logs.items()}
+        self.assertEqual(ea._check_prefix_edit(logs, cfg), [])
+        self.assertTrue(ea._check_prefix_edit(logs, self.env))
+
+    def test_both_draft_workers_and_one_scheduler(self):
+        problems = ea.audit(dict(self.logs, worker=self.logs["worker"].replace("min_tokens=256", "min_tokens=64")),
+                            self.env)
+        self.assertTrue(any("worker: expected one dsv41: prefix edit draft validated" in p for p in problems))
+        for rank in ("head", "worker"):
+            self.assertTrue(ea._check_prefix_edit({rank: self.logs[rank]}, self.env))
+            for line in self.logs[rank].splitlines():
+                if "dsv41: prefix edit " in line:
+                    changed = dict(self.logs, **{rank: self.logs[rank].replace(line, "")})
+                    self.assertTrue(ea._check_prefix_edit(changed, self.env), (rank, line))
+        self.assertTrue(ea._check_prefix_edit(dict(self.logs, worker=self.logs["head"]), self.env))
+        self.assertTrue(ea._check_prefix_edit(dict(self.logs, head=self.logs["worker"]), self.env))
+        self.assertTrue(ea._check_prefix_edit(dict(self.logs, worker=ENGAGED, gateway=self.draft), self.env))
+        self.assertTrue(ea._check_prefix_edit(self.logs, DEFAULT_ENV))
+        self.assertEqual(ea._check_prefix_edit({"head": ENGAGED, "worker": ENGAGED}, DEFAULT_ENV), [])
+
+    def test_reject_mismatched_or_ambiguous_receipts(self):
+        for rank, text in self.logs.items():
+            for key, bad in (("W=4334", "W=43340"), ("exact_tail=2048", "exact_tail=2049"),
+                             ("retention=0", "retention=128"), ("min_tokens=256", "min_tokens=2560")):
+                logs = dict(self.logs, **{rank: text.replace(key, bad, 1)})
+                self.assertTrue(ea._check_prefix_edit(logs, self.env), (rank, key))
+            for line in text.splitlines():
+                if "dsv41: prefix edit " in line:
+                    extra = line if "validated" in line else line.replace("4334", "2670")
+                    self.assertTrue(ea._check_prefix_edit(dict(self.logs, **{rank: text + extra}), self.env))
+        backwards = "\n".join(reversed(self.draft.splitlines()))
+        self.assertTrue(ea._check_prefix_edit(dict(self.logs, worker=backwards), self.env))
+
+    def test_reject_bad_launch_settings_and_stale_patch_tree(self):
+        for key, value in (("DSV41_PREFIX_EDIT_REPLAY", "2"), ("DSV41_PATCH_STRICT", "0"),
+                           ("DSV41_PREFIX_END_FALLBACK", "0"), ("DSV41_PREFILL_DSPARK_SLICE", "0"),
+                           ("DSV41_DECODER_REPLAY_ROWS", "2670"), ("DSV41_PREFILL_DSPARK_SLICE_MIN_TOKENS", "0"),
+                           ("PREFIX_CACHE_RETENTION_INTERVAL", "128"), ("PREFIX_CACHE_RETENTION_INTERVAL", "-128"),
+                           ("PREFIX_CACHE_RETENTION_INTERVAL", "257"), ("NNODES", "1"),
+                           ("DSV41_KV_PACKED_GROUPS", "0"), ("BLOCK_SIZE", "128")):
+            self.assertTrue(ea._check_prefix_edit(self.logs, dict(self.env, **{key: value})))
+        for key in ("DSV41_DECODER_REPLAY_ROWS", "PREFIX_CACHE_RETENTION_INTERVAL",
+                    "DSV41_PREFILL_DSPARK_SLICE_MIN_TOKENS"):
+            self.assertTrue(ea._check_prefix_edit(self.logs, {k: v for k, v in self.env.items() if k != key}))
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("prefix_end_fallback.py", "prefill_dspark_slice.py"):
+                (Path(tmp) / name).write_text('LOG_ENGAGED = "old patch"\n')
+            self.assertTrue(ea._check_prefix_edit(self.logs, dict(self.env, DSV41_PATCH_DIR=tmp)))
+
+
 class MarkerSourceTests(unittest.TestCase):
+    def test_prefix_duplicate_recycling_requires_the_head_pool(self):
+        marks = ea.markers(ea.PATCH_DIR / "prefix_recycle.py")
+        armed = marks["LOG_ENGAGED"][0] + "\n"
+        refused = marks["LOG_DISARMED"][0] + "\n"
+        env = dict(DEFAULT_ENV, DSV41_PREFIX_RECYCLE_DUPLICATES="1")
+        logs = {"head": ENGAGED, "worker": ENGAGED}
+        self.assertFalse(ea.audit(logs, DEFAULT_ENV))
+        self.assertTrue(ea.audit(logs, env))
+        self.assertTrue(ea.audit(dict(logs, worker=ENGAGED + armed), env))
+        self.assertTrue(ea.audit(dict(logs, head=ENGAGED + refused), env))
+        self.assertFalse(ea.audit(dict(logs, head=ENGAGED + armed), env))
+
     def test_fair_prefill_requires_the_scheduler_process(self):
         markers = ea.markers(ea.PATCH_DIR / "fair_prefill.py")
         armed = markers["LOG_ENGAGED"][0] + "\n"
@@ -125,6 +209,14 @@ class GatewayAuditTests(unittest.TestCase):
         # A vLLM rank needs no gateway line, and the gateway log needs no patch marker.
         self.assertEqual(ea.audit({"head": ENGAGED, "gateway": GATEWAY_ENGAGED}, env), [])
 
+    def test_parallel_tokenizer_requires_the_gateway_receipt(self) -> None:
+        armed = "\ndsv41-gateway: parallel tokenizer armed workers="
+        env = dict(DEFAULT_ENV, API_GATEWAY="1", DSV41_GATEWAY_TOKEN_WORKERS="4")
+        for receipt, ok in (("", False), ("4", True), ("2", True), ("5", False),
+                            ("1", False), ("3.5", False), ("4\nparallel tokenizer disabled", False)):
+            logs = {"head": ENGAGED + armed + "4", "gateway": GATEWAY_ENGAGED + armed + receipt}
+            self.assertEqual(not ea.audit(logs, env), ok, receipt)
+
     def test_gate_off_expects_no_gateway(self) -> None:
         for env in (DEFAULT_ENV, dict(DEFAULT_ENV, API_GATEWAY="0")):
             self.assertEqual(ea.audit({"head": ENGAGED}, env), [])
@@ -154,6 +246,17 @@ class AuditTests(unittest.TestCase):
     def test_benign_prefill_skip_is_not_a_disarm(self) -> None:
         self.assertEqual(ea.audit({"head": ENGAGED}, DEFAULT_ENV), [])
 
+    def test_transient_unpack_armed_on_both_ranks(self):
+        env = dict(DEFAULT_ENV, DSV41_TRANSIENT_LM_UNPACK="1")
+        armed = ENGAGED + "transient MXFP6 lm_head unpack armed\n"
+        logs = {"head": armed, "worker": armed}
+        self.assertEqual(ea.audit(logs, env), [])
+        for rank in logs:
+            problems = ea.audit({**logs, rank: ENGAGED}, env)
+            self.assertEqual(len(problems), 1, problems)
+            self.assertTrue(problems[0].startswith(rank))
+            self.assertIn("transient MXFP6 lm_head unpack armed", problems[0])
+
     def test_packed_gather_requires_both_ranks(self):
         missing = ENGAGED.replace("dsv41: packed indexer gather armed", "")
         stale = ENGAGED.replace(", prefill logits release armed", "")
@@ -164,6 +267,30 @@ class AuditTests(unittest.TestCase):
                 self.assertEqual(len(problems), 1, problems)
                 self.assertTrue(problems[0].startswith(rank))
                 self.assertIn("packed indexer gather", problems[0])
+
+    def test_indexer_capture_guard_receipt_cannot_move_between_ranks(self):
+        marker, = ea.markers(ea.PATCH_DIR / "indexer_workspace.py")["LOG_ENGAGED"]
+        old = ENGAGED.replace(", loaded capture guard verified", "")
+        self.assertNotIn(marker, old)
+        for stale, other in (("head", "worker"), ("worker", "head")):
+            logs = {stale: old, other: ENGAGED + marker + "\n"}
+            self.assertEqual(ea.audit(logs, DEFAULT_ENV),
+                             [f"{stale}: missing {marker!r} (indexer_workspace.py)"])
+
+    def test_indexer_capture_guard_uses_the_selected_patch_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            selected = Path(tmp) / "patch"
+            shutil.copytree(ea.PATCH_DIR, selected, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            file = selected / "indexer_workspace.py"
+            marker, = ea.markers(file)["LOG_ENGAGED"]
+            override = marker + ", selected tree"
+            file.write_text(file.read_text().replace(marker, override))
+            env = dict(DEFAULT_ENV, DSV41_PATCH_DIR=str(selected))
+            selected_log = ENGAGED.replace(marker, override)
+            logs = {"head": selected_log, "worker": ENGAGED}
+            self.assertEqual(ea.audit(logs, env),
+                             [f"worker: missing {override!r} (indexer_workspace.py)"])
+            self.assertEqual(ea.audit(dict(logs, worker=selected_log), env), [])
 
     def test_missing_marker_names_rank_and_patch(self) -> None:
         log = ENGAGED.replace("dsv41: lm_head mxfp8 enabled", "")
@@ -220,13 +347,11 @@ class AuditTests(unittest.TestCase):
 
         spec = SimpleNamespace(uses_dynamic_speculative_decoding=lambda: True,
                                num_speculative_tokens_per_batch_size=[])
-        with redirect_stdout(io.StringIO()) as output:
-            lookup, filter_only = tiers.draft_lookup_plan(
+        with redirect_stdout(io.StringIO()) as output, self.assertRaisesRegex(ValueError, "invalid schedule"):
+            tiers.draft_lookup_plan(
                 spec, max_num_reqs=16, k_max=5, num_query_per_req=5,
                 sample_from_anchor=True, build_lookup=bad_lookup,
             )
-        self.assertTrue(filter_only)
-        self.assertEqual(lookup, [0] + [5] * 16)
         env = dict(DEFAULT_ENV, DSV41_DSPARK_PER_BATCH_DRAFT="1")
         log = ENGAGED + tiers.LOG_ENGAGED + " (filter-only, uniform k=5, max_num_reqs=16)\n"
         self.assertEqual(ea.audit({"head": log}, env), [])
@@ -564,6 +689,18 @@ class RmixAuditTests(unittest.TestCase):
         cfg["quantization_config"]["expert_bits_per_expert"]["4"]["gu"] = [3, 2, 4]
         self.assertTrue(ea.audit(logs, env, cfg))
 
+    def test_mixed_worklist_policy_matches_each_rank(self) -> None:
+        cfg, dispatch = self.receipts()
+        env = dict(COOP, NNODES="2", DSV41_MOE_PREFILL_TC="1", DSV41_MOE_PREFILL_GU128="1")
+        receipt = f"{moe_prefill_tc.LOG_ENGAGED} (rmix 3-bucket fp8=1 gu128=1 finite check)\n"
+        logs = dict.fromkeys(("head", "worker"), ENGAGED + dispatch + receipt)
+        self.assertEqual(ea.audit(logs, env, cfg), [])
+        for rank in logs:
+            for bad in (receipt.replace("gu128=1", "gu128=0"), receipt + receipt, ""):
+                stale = {**logs, rank: ENGAGED + dispatch + bad}
+                self.assertIn(f"{rank}: expected one mixed-K prefill self-check with gu128=1",
+                              ea.audit(stale, env, cfg))
+
     def test_split_receipts_match_the_staged_kernel_on_both_ranks(self) -> None:
         cfg, dispatch = self.receipts()
         with tempfile.TemporaryDirectory() as d:
@@ -576,7 +713,7 @@ class RmixAuditTests(unittest.TestCase):
             env = dict(COOP, NNODES="2", DSV41_PATCH_DIR=str(staged), DSV41_MOE_PREFILL_TC="1",
                        DSV41_MOE_RMIX_FP16_DN="1")
             receipt = (f"{moe_prefill_tc.LOG_ENGAGED} (rmix fixed=0 fp16_dn=1 backend=split "
-                       f"tile=all module={moe_prefill_tc.MODULE_PREFIX}{new})\n")
+                       f"tile=all module={moe_prefill_tc.MODULE_PREFIX}{new} gu128=0)\n")
             logs = dict.fromkeys(("head", "worker"), ENGAGED + dispatch + receipt)
             self.assertEqual(ea.audit(logs, env, cfg), [])
             for rank in logs:

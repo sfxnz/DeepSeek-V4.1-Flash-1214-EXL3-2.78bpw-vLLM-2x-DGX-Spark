@@ -316,6 +316,8 @@ class MainWiringTests(unittest.TestCase):
                 self.assertEqual(rc, 0, buf.getvalue())
                 res = json.loads(out.read_text())
                 nll = res["components"]["nll"]
+                self.assertIn("tools/prose_gate.py", res["nll_scope"])
+                self.assertIn(res["nll_scope"], buf.getvalue())
                 self.assertEqual(nll["tokens_scored"], 40 * (40 - q.NLL_SKIP))
                 self.assertAlmostEqual(nll["mean_nll"], 0.5)
                 self.assertNotIn("repeat_abs_delta", nll)   # quick scores once

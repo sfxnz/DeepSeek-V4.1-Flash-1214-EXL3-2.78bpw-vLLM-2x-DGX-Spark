@@ -93,6 +93,7 @@ PATCHES = {
     "decoder_replay.py": {"DSV41_DECODER_REPLAY_ROWS": "2670"},  # other W: disarm markers only
     "prefix_end_fallback.py": {"DSV41_PREFIX_END_FALLBACK": "1"},
     "prefix_reply_retain.py": {"DSV41_PREFIX_REPLY_RETAIN": "1"},
+    "prefix_recycle.py": {"DSV41_PREFIX_RECYCLE_DUPLICATES": "1"},
     "fair_prefill.py": {"DSV41_SCHED_FAIR_PREFILL": "1"},
     "sched_prefill_cap.py": {"DSV41_SCHED_PREFILL_CAP": "2048"},  # every process; other caps: disarm markers only
     "asymmetric_embedding.py": {"DSV41_ASYM_EMBED": "1"},
@@ -118,6 +119,7 @@ PATCHES = {
     "prefill_dspark_slice.py": None,  # disarm markers only (engages on prefill calls)
     "ttft_early_token0.py": None,  # disarm markers only (engages on first-token requests)
     "dspark_fast_draft.py": None,  # disarm markers only (engages on first eager draft)
+    "dspark_aux_only.py": {"DSV41_DSPARK_AUX_ONLY": "1"},
     "dspark_block2.py": {"DSV41_DSPARK_BLOCK2": "1"},
     "sam_draft_ext.py": None,  # disarm markers only (opt-in SAM extension)
 }
@@ -127,6 +129,7 @@ HEAD_ONLY_PATCHES = frozenset({
     "head_inproc.py",
     "prefix_end_fallback.py",
     "prefix_reply_retain.py",
+    "prefix_recycle.py",
     "fair_prefill.py",
     "sched_prefill_cap.py",
     "startup_kv_planner_fast.py",
@@ -321,6 +324,10 @@ def expectations(env) -> tuple[list[tuple[str, str]], list[str]]:
             expected.extend((name, m) for m in found["LOG_ENGAGED"])
             if name == "head_inproc.py":
                 expected.append((name, HEAD_WAKEUP))
+    if env.get("DSV41_TRANSIENT_LM_UNPACK") == "1":
+        name = "dense_gemv_mxfp6.py"
+        marker = "LOG_TRANSIENT_LM_ARMED"
+        expected.append((name, constants(patch_dir / name, (marker,))[marker]))
     fixed = env.get("DSV41_MOE_RMIX_FIXED", "0") or "0"
     half = env.get("DSV41_MOE_RMIX_FP16_DN", "0") or "0"
     if "1" in (fixed, half):
@@ -357,7 +364,8 @@ def _check_rmix_prefill(logs: dict[str, str], env) -> list[str]:
     for name in source["SOURCES"]:
         digest.update((patch_dir / name).read_bytes())
     module = source["MODULE_PREFIX"] + digest.hexdigest()[:12]
-    pattern = re.compile(re.escape(policy) + tile + re.escape(f" module={module})"))
+    gu = env.get("DSV41_MOE_PREFILL_GU128", "0")
+    pattern = re.compile(re.escape(policy) + tile + re.escape(f" module={module} gu128={gu})"))
     required = ("head",) if env.get("NNODES") == "1" else ("head", "worker")
     problems = []
     observed = set()
@@ -375,12 +383,149 @@ def _check_rmix_prefill(logs: dict[str, str], env) -> list[str]:
     return problems
 
 
+def _check_prefix_edit(logs: dict[str, str], env) -> list[str]:
+    """Verify the scheduler and both draft workers after a real warmup admission."""
+    flag = env.get("DSV41_PREFIX_EDIT_REPLAY") or "0"
+    if flag == "0":
+        return [f"{rank}: unexpected prefix edit replay with the option off"
+                for rank, text in logs.items() if rank != GATEWAY_RANK and "dsv41: prefix edit " in text]
+    if (flag != "1" or env.get("NNODES", "2") != "2" or env.get("TP", "2") != "2"
+            or env.get("SPEC", "dspark") != "dspark" or env.get("BLOCK_SIZE", "64") != "64"
+            or env.get("DSV41_KV_PACKED_GROUPS", "1") != "1"
+            or any(env.get(k) != "1" for k in ("DSV41_PATCH_STRICT", "DSV41_PREFIX_END_FALLBACK",
+                                                "DSV41_PREFILL_DSPARK_SLICE"))):
+        return ["invalid prefix edit replay launch settings"]
+    try:
+        rows, interval, minimum = (int(env[k]) for k in (
+            "DSV41_DECODER_REPLAY_ROWS", "PREFIX_CACHE_RETENTION_INTERVAL",
+            "DSV41_PREFILL_DSPARK_SLICE_MIN_TOKENS",
+        ))
+    except (KeyError, TypeError, ValueError):
+        return ["missing or invalid prefix edit replay configuration"]
+    # Zero intentionally disables periodic checkpoints. A 128-token interval
+    # would retain every block. Eighteen downstream SWA transitions cost 127 rows each.
+    if rows <= 2670 or minimum < 1 or interval < 0 or interval == 128 or interval % 128:
+        return ["unsupported prefix edit replay window, retention or draft slice minimum"]
+    geometry = f"W={rows} exact_tail={rows - 18 * 127}"
+    required = {
+        "LOG_EDIT_ARMED": geometry,
+        "LOG_EDIT_VALIDATED": f"{geometry} retention={interval} min_tokens={minimum}",
+    }
+    patch_dir = _patch_dir(env)
+    problems = [f"{rank}: missing log for prefix edit replay" for rank in ("head", "worker") if rank not in logs]
+    for name in ("prefix_end_fallback.py", "prefill_dspark_slice.py"):
+        found = constants(patch_dir / name, required)
+        if not all(isinstance(found.get(key), str) and found[key] for key in required):
+            problems.append(f"{name}: missing prefix edit replay markers in the selected patch tree")
+            continue
+        for rank in ("head", "worker"):
+            if rank not in logs:
+                continue
+            text = logs[rank]
+            # The scheduler module may also be imported by a worker. Only
+            # the head runs the scheduler and validates an admission.
+            import_only = name in HEAD_ONLY_PATCHES and rank == "worker"
+            for key, suffix in required.items():
+                marker = found[key]
+                receipts = [line.partition(marker)[2].strip() for line in text.splitlines() if marker in line]
+                if import_only and key == "LOG_EDIT_VALIDATED":
+                    if receipts:
+                        problems.append(f"{rank}: unexpected scheduler validation for prefix edit replay")
+                elif key == "LOG_EDIT_ARMED":
+                    # Several processes can import the same patch on one host.
+                    if (not receipts and not import_only) or any(r != suffix for r in receipts):
+                        problems.append(f"{rank}: expected {marker} {suffix}")
+                elif receipts != [suffix]:
+                    problems.append(f"{rank}: expected one {marker} {suffix}")
+            if not import_only and 0 <= text.find(found["LOG_EDIT_VALIDATED"]) < text.find(found["LOG_EDIT_ARMED"]):
+                problems.append(f"{rank}: {name} validated before arming")
+    return problems
+
+
+def check_ordered_index(logs: dict[str, str], flag: str, patch_dir: Path = PATCH_DIR) -> list[str]:
+    """Check complete model logs at startup and again after a workload."""
+    prefix = "dsv41: ordered index49 "
+    if flag in ("", "0"):
+        return [f"{rank}: unexpected ordered index activity with the option off"
+                for rank, text in logs.items() if prefix in text]
+    if flag != "1":
+        return ["DSV41_ORDERED_INDEX must be 0 or 1"]
+    src = patch_dir / "ordered_index49.py"
+    try:
+        if (src.is_symlink() or not src.is_file()
+                or hashlib.sha256(src.read_bytes()).hexdigest() != "320fa058949613e02d194f559e6f6eefa040d8f969088961ed94fcdd14d31d67"):
+            return ["ordered index source mismatch"]
+    except OSError:
+        return ["cannot read ordered index source"]
+    marks = constants(src, ("_ARMED", "_CAPTURE"))
+    expected = [marks["_ARMED"], marks["_CAPTURE"]]
+    problems = [f"{rank}: ordered index markers outside model ranks"
+                for rank, text in logs.items() if rank not in ("head", "worker") and prefix in text]
+    for rank in ("head", "worker"):
+        text = logs.get(rank, "")
+        # A later BYPASS, a fallback, a retry or an extra receipt invalidates the run.
+        actual = [re.sub(r"\x1b\[[0-9;]*m", "", line[line.index(prefix):]).strip()
+                  for line in text.splitlines() if prefix in line]
+        if text.count(prefix) != 2 or actual != expected:
+            problems.append(f"{rank}: expected one ordered index scratch pass followed by full source capture")
+    return problems
+
+
+def _check_compact_uma(logs: dict[str, str], env, patch_dir: Path) -> list[str]:
+    """Verify the ordered DSpark and target pack receipts on both ranks."""
+    if env.get("DSV41_COMPACT_UMA", "0") != "1":
+        return []
+    required = ("DSV41_TRANSIENT_LM_UNPACK", "DSV41_DSPARK_AUX_ONLY",
+                "DSV41_DENSE_MXFP6", "DSV41_DENSE_MXFP6_FREE_FP8")
+    problems = []
+    if any(env.get(key) != "1" for key in required):
+        problems.append("compact UMA requires the dense, transient and auxiliary settings")
+    path = patch_dir / "dense_gemv_mxfp6.py"
+    data = constants(path, ("LOG_WOA_STREAM", "LOG_TRANSIENT_LM_USED", "LOG_TRANSIENT_LM_ARMED"))
+    aux, = markers(patch_dir / "dspark_aux_only.py")["LOG_ENGAGED"]
+    marker = data["LOG_WOA_STREAM"]
+    for rank, key in enumerate(("head", "worker")):
+        text = logs.get(key, "")
+        if not text:
+            problems.append(f"{key}: missing compact UMA startup log")
+            continue
+        prefix = f"[dense-gemv-mxfp6] rank{rank} "
+        # Fail closed if the model layout, boot order or stream assignment changed.
+        start = prefix + marker
+        actual = [line.partition(start)[2].strip() for line in text.splitlines() if marker in line]
+        if actual != ["local"] * 3 + ["handoff"] * 40 or text.count(marker) != 43:
+            problems.append(f"{key}: expected three local WO_A packs followed by forty stream handoffs")
+        for label in ("LOG_TRANSIENT_LM_ARMED", "LOG_TRANSIENT_LM_USED"):
+            if text.count(data[label]) != 1 or text.count(prefix + data[label]) != 1:
+                problems.append(f"{key}: expected one {data[label]} receipt")
+        amounts = re.findall(re.escape(aux + " taps=(37, 38, 39) released_bytes=") + r"([1-9][0-9]*)$", text, re.M)
+        if text.count(aux) != 1 or len(amounts) != 1 or int(amounts[0]) % (5120 * 4 * 2):
+            problems.append(f"{key}: expected one verified DSpark buffer release")
+    return problems
+
+
 def audit(logs: dict[str, str], env, pack_config: dict | None = None) -> list[str]:
     """Problems found in {rank: log text}; empty means every rank engaged."""
     expected, disarm = expectations(env)
     patch_dir = _patch_dir(env)
     problems, per_k, rmix = _coverage(pack_config, env, patch_dir)
     problems.extend(_check_rmix_prefill(logs, env))
+    problems.extend(_check_prefix_edit(logs, env))
+    problems.extend(_check_compact_uma(logs, env, patch_dir))
+    problems.extend(check_ordered_index(logs, env.get("DSV41_ORDERED_INDEX", "0"), patch_dir))
+    # Verify the selected worklist policy on each rank, including e23
+    # images where a legacy binary could silently override hybrid mode.
+    if (rmix and env.get("DSV41_MOE_PREFILL_TC") == "1"
+            and "DSV41_MOE_PREFILL_GU128" in env
+            and "1" not in (env.get("DSV41_MOE_RMIX_FIXED"), env.get("DSV41_MOE_RMIX_FP16_DN"))):
+        gu = env["DSV41_MOE_PREFILL_GU128"]
+        expected_gu = f"(rmix 3-bucket fp8=1 gu128={gu} finite check)"
+        marker, = markers(patch_dir / "moe_prefill_tc.py")["LOG_ENGAGED"]
+        for rank, text in logs.items():
+            if rank != GATEWAY_RANK:
+                checks = [line.partition(marker)[2].strip() for line in text.splitlines() if marker in line]
+                if gu not in ("0", "1", "2") or checks != [expected_gu]:
+                    problems.append(f"{rank}: expected one mixed-K prefill self-check with gu128={gu}")
     mask = env.get("DSV41_DSPARK_RESIDENT", "0")
     if mask not in ("", "0"):
         parts = mask.split(":")
@@ -422,6 +567,15 @@ def audit(logs: dict[str, str], env, pack_config: dict | None = None) -> list[st
                 problems.append(f"{rank}: missing log for {binding} rmix audit")
     expected = expected + per_k
     if all(env.get(k, "") == v for k, v in GATEWAY_GATE.items()):
+        # The parallel path falls back on changed artifacts. A strict launch
+        # that explicitly requested workers must expose the effective count.
+        requested = env.get("DSV41_GATEWAY_TOKEN_WORKERS", "1")
+        if requested and requested != "1":
+            log = logs.get(GATEWAY_RANK, "")
+            found = re.findall(r"dsv41-gateway: parallel tokenizer armed workers=([0-9]+)[ \t]*$", log, re.M)
+            if (not requested.isascii() or not requested.isdecimal() or len(found) != 1
+                    or not 1 < int(found[0]) <= int(requested) or "parallel tokenizer disabled" in log):
+                problems.append(f"{GATEWAY_RANK}: parallel tokenizer did not arm")
         for marker in markers(GATEWAY_SRC)["LOG_ENGAGED"]:
             if marker not in logs.get(GATEWAY_RANK, ""):
                 problems.append(f"{GATEWAY_RANK}: missing {marker!r} (gateway/{GATEWAY_SRC.name})")

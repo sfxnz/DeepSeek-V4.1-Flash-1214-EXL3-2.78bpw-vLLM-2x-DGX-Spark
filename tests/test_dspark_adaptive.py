@@ -14,7 +14,7 @@ With torch + triton + the source tree: the e15 layout and rejection kernels
 run under the Triton CPU interpreter, masked k=5 vs truncated k' = m.
 
   python3 -m unittest tests.test_dspark_adaptive -q
-  DSV41_VLLM_SRC=/home/sfxnz/projects/data/dsv41-1214/perf2/src/vllm-e15 python3 -m unittest tests.test_dspark_adaptive -q
+  DSV41_VLLM_SRC=$HOME/projects/data/dsv41-1214/perf2/src/vllm-e15 python3 -m unittest tests.test_dspark_adaptive -q
   docker run --rm --network none --memory 8g --cpus 4 -v "$PWD":/w -w /w/tests --entrypoint python3 \\
     dsv41-flash-exl3-sm121:e15-kbits -m unittest test_dspark_adaptive -q
 """
@@ -172,13 +172,11 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(fwd["DSV41_DSPARK_TAU"], "")
         self.assertEqual(fwd["DSV41_DSPARK_VERIFY_MAX"], "")
 
-    def test_bench_has_the_c5_code_cell(self) -> None:
+    def test_bench_uses_prose_for_performance(self) -> None:
         spec = importlib.util.spec_from_file_location("bench_decode", ROOT / "bench_decode.py")
         bench = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(bench)
-        self.assertIn("LRU cache", bench.PHASES["code"])
-        self.assertIn("code", bench.PHASE_GROUPS["all"])
-        self.assertEqual(bench.PHASE_GROUPS["both"], ["prose", "structured"])  # frozen cells unchanged
+        self.assertEqual(set(bench.PHASES), {"prose", "prose_long", "sampled_prose"})
 
     def test_audit_expects_the_armed_line_on_every_rank_when_on(self) -> None:
         self.assertEqual(ea.PATCHES["dspark_adaptive.py"], {"DSV41_DSPARK_ADAPTIVE": "1"})

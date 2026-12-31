@@ -72,6 +72,10 @@ def cubin_candidates(tag: str, arch: str, env=None) -> list[Path]:
 
 
 def _disarm(reason: str) -> None:
+    if _STATE.get("rs2_bound"):
+        # A local fallback here could skip a later ReduceScatter on this
+        # rank. It can also repeat an in-place update of the residual.
+        raise RuntimeError("mHC failure during TP2 prefill")
     if _STATE["armed"]:
         print(f"dsv41: mhc prefill fused DISABLED -> {reason}", flush=True)
     _STATE["armed"] = False
@@ -364,6 +368,8 @@ def _self_check(x, residual, post_mix, res_mix, pre_mix, fn, hc_scale, hc_base,
         li_rms = float((li_ref.float() - gm[3].float()).pow(2).mean().sqrt() / li_ref.float().pow(2).mean().sqrt().clamp_min(1e-12))
         np_err = float((np_ref - gm[4]).abs().max())
         if not (res_ok and p_err <= 2e-3 and c_err <= 2e-3 and np_err <= 2e-3 and li_rms <= 2e-3):
+            if _STATE.get("rs2_bound"):
+                raise RuntimeError("mHC mega verification failed during TP2 prefill")
             _STATE["mega_ok"] = False
             print(f"dsv41: mhc prefill mega self-check failed (res_ok={res_ok}, p={p_err:.2e}, c={c_err:.2e}, np={np_err:.2e}, li_rms={li_rms:.2e}); post_li stays", flush=True)
         else:

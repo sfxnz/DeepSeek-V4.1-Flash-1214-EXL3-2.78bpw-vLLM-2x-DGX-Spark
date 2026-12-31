@@ -34,7 +34,7 @@ try:
 except ImportError:
     HAVE_TORCH = False
 
-HEADERS_1017 = Path("/home/sfxnz/projects/data/dsv41-1214/recipe-tooling/src-headers-1017")
+HEADERS_1017 = Path(f"{Path.home()}/projects/data/dsv41-1214/recipe-tooling/src-headers-1017")
 ALLOC_K2 = {str(n): [2, 2] for n in range(40)}
 ALLOC_270 = {str(n): ([3, 3] if n < 28 else [2, 2]) for n in range(40)}
 NBYTES = {"I8": 1, "U8": 1, "BF16": 2, "F16": 2, "F32": 4, "I16": 2, "I32": 4, "F8_E4M3": 1, "F8_E8M0": 1}
@@ -152,7 +152,7 @@ class PlanTests(unittest.TestCase):
         self.assertAlmostEqual(plan["rank"]["total_gib"], 97.73, delta=0.05)
         self.assertAlmostEqual(plan["hessian_bytes_per_layer"] / 1e9, 48.4, delta=0.1)
         self.assertEqual(set(plan["linked_files"]), {f"model-000{n:02d}-of-00048.safetensors" for n in (1, 2, 44, 45, 46, 47, 48)})
-        self.assertEqual(len(plan["nodes"]["spark1"]["units"]) + len(plan["nodes"]["spark2"]["units"]), 41)
+        self.assertEqual(len(plan["nodes"]["head"]["units"]) + len(plan["nodes"]["worker"]["units"]), 41)
 
     def test_plan_cli_dry_run(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -167,15 +167,15 @@ class PlanTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertIn("routed bpw (trellis, param-weighted): 2.7000", proc.stdout)
                 self.assertIn("per rank (TP=2)", proc.stdout)
-                self.assertIn("spark2:", proc.stdout)
+                self.assertIn("worker:", proc.stdout)
                 self.assertFalse((Path(d) / "out").exists(), "a dry run writes nothing")
 
     def test_node_split_meets_in_the_middle(self) -> None:
         units = {f"{n:05d}": {} for n in range(3, 44)}
         cost = {u: 1.0 for u in units}
         split = bp.node_split(units, cost)
-        self.assertEqual(split["spark1"] + split["spark2"], sorted(units))
-        self.assertLessEqual(abs(len(split["spark1"]) - len(split["spark2"])), 1)
+        self.assertEqual(split["head"] + split["worker"], sorted(units))
+        self.assertLessEqual(abs(len(split["head"]) - len(split["worker"])), 1)
 
 
 def _rows(group: str, k: int, rel: float, proxy=None, n: int = 4) -> list[dict]:
@@ -300,15 +300,15 @@ class StateTests(unittest.TestCase):
             self.assertIsNotNone(store.read("DONE"))
 
     def test_launch_argv_is_campaign_safe(self) -> None:
-        argv = bp.launch_argv("spark2", "desc", alloc="/a.json", hessians="/h", state_host="spark1",
-                              gpu_lock="/home/sfxnz/projects/data/dsv41-1214/spark2-gpu.lock")
+        argv = bp.launch_argv("worker", "desc", alloc="/a.json", hessians="/h", state_host="head",
+                              gpu_lock="/tmp/worker-gpu.lock")
         self.assertIn("--rm", argv)
-        self.assertEqual(argv[argv.index("--name") + 1], "dsv41-1214-build-spark2")
+        self.assertEqual(argv[argv.index("--name") + 1], "dsv41-1214-build-worker")
         self.assertEqual(argv[argv.index("--memory") + 1], "32g")
         self.assertIn("/h:/h:ro", argv)
         self.assertIn("--wait-hessians", argv)
         self.assertEqual(argv[argv.index("--hessian-mode") + 1], "real")
-        ident = bp.launch_argv("spark1", "asc", alloc="/a.json", hessians=None, hessian_mode="identity")
+        ident = bp.launch_argv("head", "asc", alloc="/a.json", hessians=None, hessian_mode="identity")
         self.assertNotIn("--hessians", ident)
         self.assertEqual(ident[ident.index("--network") + 1], "none")
 
@@ -338,13 +338,13 @@ class AssembleTests(unittest.TestCase):
                 write_st(out / "shards" / info["file"], {k: (dt, sh, 0) for k, (dt, sh) in lay.items()})
                 f = out / "shards" / info["file"]
                 gate = {"ok": True, "groups": {"gu": {"relerr_mean": 0.1}, "d": {"relerr_mean": 0.2}}}
-                store.write(f"done/{u}.json", json.dumps({"kind": info["kind"], "file": info["file"], "node": "spark1",
+                store.write(f"done/{u}.json", json.dumps({"kind": info["kind"], "file": info["file"], "node": "head",
                                                           "size": f.stat().st_size, "sha256": bp.sha256_file(f),
                                                           "gate": gate, "rows": [{"tensor": "t", "relerr": 0.1}]}))
             bp.refresh_manifest(store, units, alloc, {"revision": "test-rev"})
             buf = io.StringIO()
             with redirect_stdout(buf):
-                rc = bp.main(["assemble", "--out", str(out), "--src", str(src), "--node", "spark1", "--hub", str(hub)])
+                rc = bp.main(["assemble", "--out", str(out), "--src", str(src), "--node", "head", "--hub", str(hub)])
             self.assertEqual(rc, 0)
             snap = hub / bp.PACK_DIR / "snapshots" / "test-rev"
             cfg = json.loads((snap / "config.json").read_text())["quantization_config"]
@@ -364,7 +364,7 @@ class AssembleTests(unittest.TestCase):
             os.unlink(snap / "model-00003-of-00048.safetensors")
             (out / "shards" / "model-00003-of-00048.safetensors").write_bytes(b"x")
             with self.assertRaises(SystemExit), redirect_stdout(io.StringIO()):
-                bp.main(["assemble", "--out", str(out), "--src", str(src), "--node", "spark1", "--hub", str(hub)])
+                bp.main(["assemble", "--out", str(out), "--src", str(src), "--node", "head", "--hub", str(hub)])
 
 
 @unittest.skipUnless(HAVE_TORCH, "torch + safetensors (run in dsv41-quant151)")

@@ -586,9 +586,14 @@ class SwaFp8AllGatherTests(unittest.TestCase):
             def __mul__(self, other: "_Arr") -> "_Arr":
                 return _Arr(self.arr * other.arr)
 
+        tp_device_group = object()
+        tp = SimpleNamespace(world_size=2, device_group=tp_device_group)
+        parallel = SimpleNamespace(get_tp_group=lambda: tp)
         reduced_peer_val = [1]
 
         def _fake_all_reduce(tensor: _Arr, op=None, group=None) -> None:
+            self.assertIs(group, tp_device_group)
+            self.assertEqual(op, "MIN")
             tensor.arr[...] = min(int(tensor.arr.item()), reduced_peer_val[0])
 
         fake_dist = SimpleNamespace(
@@ -605,7 +610,10 @@ class SwaFp8AllGatherTests(unittest.TestCase):
             tensor=lambda vals, dtype=None, device=None: _Arr(np.array(vals, dtype=np.float32)),
             distributed=fake_dist,
         )
-        with mock.patch.dict(sys.modules, {"torch": fake_torch}):
+        with mock.patch.dict(sys.modules, {
+            "torch": fake_torch,
+            "vllm.distributed.parallel_state": parallel,
+        }):
             # 1 BF16 ULP (0.015625) at magnitude 2.0 passes (previously disarmed rank 0 only)
             ref = _Arr(np.full((64, 64), 2.0, dtype=np.float32))
             out_1ulp = _Arr(ref.arr.copy())

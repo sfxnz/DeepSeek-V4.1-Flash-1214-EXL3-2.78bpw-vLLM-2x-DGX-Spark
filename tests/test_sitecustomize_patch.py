@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SITE = ROOT / "docker/patch/sitecustomize.py"
-HELPERS = ("_PatchSkip", "_PatchAbsent", "_patch", "_rewrite", "_sm120_rewrite", "_PATCH_STRICT", "_VLLM")
+HELPERS = ("_PairedPatchFailure", "_paired_hook", "_PatchSkip", "_PatchAbsent", "_patch", "_rewrite", "_sm120_rewrite", "_PATCH_STRICT", "_VLLM")
 REQUIRED = {
     "persistent_topk",
     "kpool_persistent_topk",
@@ -30,11 +30,15 @@ REQUIRED = {
     "native_indexer_decode",
     "indexer_packed_gather",
     "indexer_adaptive",
+    "indexer_short_context",
+    "dspark_aux_only",
     "chat_encoder_1214",
     "kv_packed_groups",
     "indexer_expanded_lazy",
     "indexer_ragged_decode",
     "image_16bit_gray",
+    "vision_media_budget",
+    "vision_patch_budget",
     "priority_graphs",
     "rope_runtime",
     "head_inproc",

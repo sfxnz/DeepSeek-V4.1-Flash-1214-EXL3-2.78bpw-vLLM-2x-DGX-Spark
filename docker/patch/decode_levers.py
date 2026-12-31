@@ -409,6 +409,9 @@ def install(env=None) -> None:
         try:
             step(env)
         except Exception as exc:  # noqa: BLE001 - optional levers can fail independently
+            if (getattr(exc, "_dsv41_paired_patch_failure", False)
+                    or (name == "dspark-per-batch-draft" and env.get("DSV41_DSPARK_PER_BATCH_DRAFT") == "1")):
+                raise
             if name == "moe-prefill-tc" and "1" in (
                     env.get("DSV41_RMIX_REQUIRED"), env.get("DSV41_MOE_RMIX_FIXED"),
                     env.get("DSV41_MOE_RMIX_FP16_DN")):

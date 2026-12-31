@@ -27,11 +27,11 @@ Never breaks a step: all hook errors are swallowed after first report.
 Hold while a prompt is in flight (DSV41_PREFILL_EMPTY_CACHE_HOLD=1, perf2).
 The torch profile of the perf2 baseline 16K prefill (boot B0c; numbers in
 perf2/prefill-mem/) shows the cost of a release. Chunk 1 mapped 82 x 20 MiB
-expandable-segment pages (1,640 MiB) in 3.9 s of cuMemCreate on spark1
+expandable-segment pages (1,640 MiB) in 3.9 s of cuMemCreate on head
 (median 15.9 ms, max 341 ms per page: kernel reclaim and swap at low
-MemFree; the uncontended path is 0.6-1 ms per page). spark2 took 0.9 s for
+MemFree; the uncontended path is 0.6-1 ms per page). worker took 0.9 s for
 the same pages. Chunk 2 mapped nothing. The B0c 64K prompt (8 chunks)
-released 0.7-1.8 GiB at 6 chunk boundaries on spark1 and 4 on spark2 before
+released 0.7-1.8 GiB at 6 chunk boundaries on head and 4 on worker before
 its last chunk (a MemAvailable saw-tooth), and each following chunk mapped
 the pages again. A release
 between two chunks of one prompt cannot lower the next chunk's peak: the
@@ -80,7 +80,7 @@ kernels 6.7+ with vm.percpu_pagelist_high_fraction=0 each CPU's list is
 auto-tuned up to 1/8 of the zone split over the CPUs (774 MiB per CPU on a
 Spark); those pages are free but are not counted in MemFree / MemAvailable,
 and go back to the buddy lists only when an allocation enters direct reclaim.
-perf2 FINAL, spark1, 64K prefills: MemAvailable 1,724 MiB with 4,123 MiB on
+perf2 FINAL, head, 64K prefills: MemAvailable 1,724 MiB with 4,123 MiB on
 the lists in the same second. =0 compares MemAvailable alone. The step line
 keeps "MemAvailable X GiB action A" (raw; the campaign parsers read it) and
 appends "lists Y GiB available Z GiB".

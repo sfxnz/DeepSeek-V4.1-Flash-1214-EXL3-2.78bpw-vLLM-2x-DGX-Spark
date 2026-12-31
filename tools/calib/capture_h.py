@@ -14,7 +14,7 @@ bit-identically: same rows, same per-layer seeds, same GEMM shapes.
 
 Checkpoint layout: STATE/ckpt-LL/row_RRRR.safetensors + meta.json; STATE/CURRENT.json names the newest
 (written last, atomically). Older checkpoints this tool wrote are removed after the switch.
-Run inside dsv41-quant151 (GPU). Full calib in one pass (spark2, data/dsv41-1214/hess/RUNS.txt): peak GPU
+Run inside dsv41-quant151 (GPU). Full calib in one pass (worker, data/dsv41-1214/hess/RUNS.txt): peak GPU
 62.5 GiB, MemAvailable >= 36 GiB; ~40 s per layer (Engram layers ~150 s) + ~30 s per captured layer
 (48.4 GB written); checkpoint 17 GB, saved in ~15 s, loaded in ~5 s.
 """
@@ -38,7 +38,7 @@ import cli  # noqa: E402
 from hooks import HESSIAN_FORMAT, HessianV1, RoutingStats, drop_page_cache, save_safetensors  # noqa: E402
 from native import Hooks  # noqa: E402
 
-CALIB = Path("/home/sfxnz/projects/data/dsv41-1214/calib/calib.jsonl")
+CALIB = Path(f"{Path.home()}/projects/data/dsv41-1214/calib/calib.jsonl")
 CKPT_FORMAT = "dsv41-stream-ckpt-v1"
 
 

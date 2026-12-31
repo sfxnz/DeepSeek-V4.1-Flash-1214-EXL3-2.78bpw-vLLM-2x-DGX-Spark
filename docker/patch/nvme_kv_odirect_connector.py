@@ -4,7 +4,7 @@ Extends multi-turn KV capacity beyond 128 GB UMA (up to 100M+ tokens on local NV
   - Contiguous 4 KiB-aligned per-session slabs combining ALL hybrid memory allocator (HMA)
     uniform-page groups (MLA + SWA + Indexer) into one file per prefix per TP rank.
   - True Linux O_DIRECT pread/pwrite using page-aligned mmap buffers -> 0 B Linux page-cache
-    pollution (protecting spark1/spark2 UMA headroom; verified 50.4 ms 256K restore and
+    pollution (protecting head/worker UMA headroom; verified 50.4 ms 256K restore and
     mincore=[0,0,0] in Perf7 #37).
   - Bounded NVMe disk quota with deterministic LRU eviction.
 
